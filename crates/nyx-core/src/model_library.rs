@@ -118,6 +118,19 @@ pub fn rows(p: &Profile, bench: &BenchCache, on_disk: impl Fn(&LocalModel) -> bo
     rows_from(ls::local_models(), p, bench, on_disk)
 }
 
+/// [`rows`] for platform `key`: a model whose engine has no build there is
+/// left out, unless it is on disk and can be removed.
+pub fn rows_on(
+    key: Option<&str>,
+    p: &Profile,
+    bench: &BenchCache,
+    on_disk: impl Fn(&LocalModel) -> bool,
+) -> Vec<Row> {
+    let mut rows = rows(p, bench, on_disk);
+    rows.retain(|r| r.on_disk || crate::tool_engine::runs_on(r.model.kind, key));
+    rows
+}
+
 fn rows_from(
     catalog: &'static [LocalModel],
     p: &Profile,
@@ -485,6 +498,39 @@ mod tests {
     const BIG: &str = "gemma-4-26b-a4b-it-abliterated-q4_k";
     const MID: &str = "gemma-4-e4b-it-abliterated-q4_k";
     const MID_DRAFT: &str = "gemma-4-e4b-it-abliterated-mtp";
+
+    #[test]
+    fn a_platform_is_offered_only_models_it_has_an_engine_for() {
+        let count = |key: Option<&str>, tab: ModelTab| {
+            rows_on(key, &pc(8_192, 500_000), &BenchCache::new(), |_| false)
+                .iter()
+                .filter(|r| r.tab() == tab)
+                .count()
+        };
+        assert_eq!(count(Some("linux-x86_64"), ModelTab::Image), 4);
+        assert_eq!(count(Some("macos-aarch64"), ModelTab::Image), 4);
+        assert_eq!(count(Some("macos-x86_64"), ModelTab::Image), 0);
+        assert_eq!(count(Some("macos-x86_64"), ModelTab::Voice), 1);
+        assert_eq!(count(Some("linux-aarch64"), ModelTab::Voice), 0);
+        assert_eq!(count(None, ModelTab::Image), 0);
+        assert_eq!(
+            count(Some("macos-x86_64"), ModelTab::Chat),
+            count(Some("linux-x86_64"), ModelTab::Chat)
+        );
+        // One already downloaded stays listed, so it can be removed.
+        let kept = rows_on(
+            Some("macos-x86_64"),
+            &pc(8_192, 500_000),
+            &BenchCache::new(),
+            |m| m.id == "wan2.2-ti2v-5b-q4_k_m",
+        );
+        let image: Vec<&str> = kept
+            .iter()
+            .filter(|r| r.tab() == ModelTab::Image)
+            .map(|r| r.model.id)
+            .collect();
+        assert_eq!(image, ["wan2.2-ti2v-5b-q4_k_m"]);
+    }
 
     #[test]
     fn every_row_is_on_its_tab_and_a_draft_model_fits_as_its_chat_model_does() {

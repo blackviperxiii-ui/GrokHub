@@ -3908,6 +3908,8 @@ export interface LibraryRow {
   about: string;
   bucket?: LocalBucket;
   state: LibraryRowState;
+  /** The model's files are here and only its engine is missing. */
+  needsEngine?: boolean;
 }
 
 export interface LibraryQueueOffer {

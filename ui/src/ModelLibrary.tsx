@@ -60,9 +60,14 @@ function rowSizeLabel(line: string): string | null {
 
 function removeRowQuestion(row: LibraryRow): string {
   const size = rowSizeLabel(row.line);
-  return size
-    ? `Remove ${row.name}? ${size}. You can download it again.`
-    : `Remove ${row.name}? You can download it again.`;
+  return [
+    `Remove ${row.name}?`,
+    size && `${size}.`,
+    row.state === "inUse" && "It's in use, so it stops first and Local AI goes back to Auto.",
+    "You can download it again.",
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 /** Strip raw scanner `"Blocked:"` prefixes so users only see friendly copy. */
@@ -115,8 +120,9 @@ export interface LibraryFocus {
 
 /** Download models: every catalog model by tab, with the best lineup for this PC.
  * `focus` opens the tab holding that model and marks its row; nothing
- * downloads until its Download button is pressed. */
-export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
+ * downloads until its Download button is pressed. `onChanged` runs after
+ * models on disk changed. */
+export function ModelLibrary({ focus, onChanged }: { focus?: LibraryFocus; onChanged?: () => void } = {}) {
   const [view, setView] = useState<LibraryView | null>(null);
   const [status, setStatus] = useState<LibraryStatus | null>(null);
   const [tab, setTab] = useState("Chat");
@@ -134,6 +140,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const [hfNote, setHfNote] = useState<string | null>(null);
   const [hfError, setHfError] = useState<string | null>(null);
   const [hfBusy, setHfBusy] = useState(false);
+  const [hfFetching, setHfFetching] = useState(false);
   const [showAll, setShowAll] = useState(false);
   /** Optimistic: Download lineup clicked before the worker status arrives. */
   const [lineupBusy, setLineupBusy] = useState(false);
@@ -219,6 +226,11 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       setBusyIds((prev) => prev.filter((item) => item !== id));
     }
   };
+  const removeRow = async (id: string): Promise<boolean> => {
+    const ok = await runRow(id, () => removeLibraryModel(id));
+    if (ok) onChanged?.();
+    return ok;
+  };
   const startLineup = () => {
     if (!view?.lineup?.ids.length || lineupBusy) return;
     setLineupBusy(true);
@@ -253,6 +265,11 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     );
   };
 
+  const changedRef = useRef(onChanged);
+  useEffect(() => {
+    changedRef.current = onChanged;
+  }, [onChanged]);
+
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
@@ -275,6 +292,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       }
       // The worker stopped: rows changed on disk, so read them again.
       if (!next.running) {
+        changedRef.current?.();
         const seq = ++seqRef.current;
         getModelLibrary().then(
           (fresh) => {
@@ -314,6 +332,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const open = view.tabs.find((t) => t.label === tab) ?? view.tabs[0];
   const isTooSlowHidden = (row: LibraryRow) =>
     row.bucket === "tooSlow" &&
+    !row.needsEngine &&
     row.state !== "downloading" &&
     row.state !== "inUse" &&
     row.state !== "downloaded" &&
@@ -329,13 +348,16 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   /** Where the one progress bar and Cancel go while a download runs: the
    * active row when this tab shows it, else the lineup card, else a queue
    * card of its own, so Cancel is always on the page. */
-  const barPlace: "row" | "lineup" | "queue" | null = !jobActive
+  const hfJobHere = hfFetching && status.job?.id.startsWith("hf:") === true;
+  const barPlace: "row" | "lineup" | "queue" | "hf" | null = !jobActive
     ? null
-    : rowShowsActiveJob
+    : hfJobHere
+      ? "hf"
+      : rowShowsActiveJob
       ? "row"
-      : lineup
-        ? "lineup"
-        : "queue";
+        : lineup
+          ? "lineup"
+          : "queue";
   const progressLine = status.job
     ? status.job.line.replace(/^Downloading\s+/i, "Downloading ")
     : "Starting lineup download…";
@@ -382,10 +404,39 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       }
       return null;
     }
+    const remove = () =>
+      confirmRemove?.kind === "row" && confirmRemove.id === row.id ? (
+        <ConfirmRow
+          question={confirmRemove.question}
+          action="Remove"
+          busy={rowBusy}
+          onConfirm={() => {
+            void removeRow(row.id).then((ok) => {
+              if (ok) setConfirmRemove(null);
+            });
+          }}
+          onCancel={() => setConfirmRemove(null)}
+        />
+      ) : (
+        <button
+          type="button"
+          className="quiet"
+          disabled={rowBusy}
+          onClick={() =>
+            setConfirmRemove({
+              kind: "row",
+              id: row.id,
+              question: removeRowQuestion(row),
+            })
+          }
+        >
+          Remove {row.name}
+        </button>
+      );
     switch (row.state) {
       case "download":
-      case "resume":
-        return (
+      case "resume": {
+        const fetchButton = (
           <button
             type="button"
             className="quiet"
@@ -396,35 +447,17 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
             {row.state === "resume" ? `Resume ${row.name}` : `Download ${row.name}`}
           </button>
         );
-      case "downloaded":
-        return confirmRemove?.kind === "row" && confirmRemove.id === row.id ? (
-          <ConfirmRow
-            question={confirmRemove.question}
-            action="Remove"
-            busy={rowBusy}
-            onConfirm={() => {
-              void runRow(row.id, () => removeLibraryModel(row.id)).then((ok) => {
-                if (ok) setConfirmRemove(null);
-              });
-            }}
-            onCancel={() => setConfirmRemove(null)}
-          />
-        ) : (
-          <button
-            type="button"
-            className="quiet"
-            disabled={rowBusy}
-            onClick={() =>
-              setConfirmRemove({
-                kind: "row",
-                id: row.id,
-                question: removeRowQuestion(row),
-              })
-            }
-          >
-            Remove {row.name}
-          </button>
+        if (!row.needsEngine) return fetchButton;
+        if (confirmRemove?.kind === "row" && confirmRemove.id === row.id) return remove();
+        return (
+          <div className="card-buttons">
+            {fetchButton}
+            {remove()}
+          </div>
         );
+      }
+      case "downloaded":
+        return remove();
       case "downloading":
         return barPlace === "row" && status.job?.id === row.id
           ? queueBar(row.id, `${row.name} download progress`, "local-draft-progress")
@@ -432,7 +465,12 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       case "queued":
         return <p className="note">Queued.</p>;
       case "inUse":
-        return <p className="note">In use.</p>;
+        return (
+          <>
+            <p className="note">In use.</p>
+            {remove()}
+          </>
+        );
       case "wontRun":
         return null;
     }
@@ -476,6 +514,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     const [first] = paths;
     if (!first) return;
     setHfBusy(true);
+    setHfFetching(true);
     setHfError(null);
     setHfNote("Starting download…");
     let live = true;
@@ -486,12 +525,14 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       const said = await downloadHfGguf(repo, first);
       live = false;
       setHfNote(said);
+      reload();
     } catch (err) {
       live = false;
       setHfNote(null);
       setHfError(errorText(err));
     } finally {
       unlisten?.();
+      setHfFetching(false);
       setHfBusy(false);
     }
   };
@@ -511,7 +552,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           className="quiet"
           aria-label={`Remove ${row.name} from the coding slot`}
           disabled={busy}
-          onClick={() => void runRow(row.id, () => removeLibraryModel(row.id))}
+          onClick={() => void removeRow(row.id)}
         >
           Remove
         </button>
@@ -567,7 +608,8 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
         className: "lineup-role-busy",
       };
     }
-    const downloaded = role.includes("(downloaded)") || row?.state === "downloaded" || row?.state === "inUse";
+    const downloaded =
+      role.includes("(downloaded)") || row?.state === "downloaded" || row?.state === "inUse" || row?.needsEngine;
     return {
       text: role,
       className: downloaded ? "lineup-role-downloaded" : "lineup-role-needed",
@@ -915,7 +957,9 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
               )}
             </div>
           )}
-          {(hfError || hfNote) && (
+          {barPlace === "hf" ? (
+            queueBar("hf", "Hugging Face download progress")
+          ) : (hfError || hfNote) && (
             <p className={hfError ? "note error" : "note"} role="status">
               {hfError ? cleanErrorText(hfError) : hfNote}
             </p>
