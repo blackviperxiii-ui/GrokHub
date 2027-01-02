@@ -1,4 +1,4 @@
-import { useEffectEvent, useLayoutEffect, useState, type FocusEvent, type KeyboardEvent } from "react";
+import { useEffectEvent, useLayoutEffect, useState, type FocusEvent, type KeyboardEvent, type RefObject } from "react";
 import type { StripChip } from "../../Chips";
 import { dialogOpen } from "../../chatKeys";
 
@@ -31,15 +31,17 @@ export function chipSlotOf(event: {
 }
 
 /** Alt+1..3 tap `chips` while `on`; with Shift too, the text only goes in the
- * box. Pass the chips on screen: a key never taps one that is out of sight. */
+ * box. Pass the chips on screen: a key never taps one that is out of sight,
+ * nor one in a `row` on a hidden page (Chat stays mounted behind the others). */
 export function useSlotKeys(
   chips: readonly StripChip[],
   on: boolean,
   onTap: (chip: StripChip, tap: ChipTap) => void,
+  row: RefObject<HTMLElement | null>,
 ) {
   const onKey = useEffectEvent((event: globalThis.KeyboardEvent) => {
     const slot = chipSlotOf(event);
-    if (slot === null || !chips[slot] || dialogOpen()) return;
+    if (slot === null || !chips[slot] || dialogOpen() || row.current?.closest("[hidden]")) return;
     event.preventDefault();
     onTap(chips[slot], { insert: event.shiftKey, byKey: true });
   });

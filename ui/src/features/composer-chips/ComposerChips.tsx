@@ -104,7 +104,7 @@ export function ComposerChips({
       .map((c) => c.id),
     ...(overflow.length > 0 ? [MORE_ID] : []),
   ]);
-  useSlotKeys(chips.slice(0, shown), keys && !busy, tap);
+  useSlotKeys(chips.slice(0, shown), keys && !busy, tap, root);
 
   // New chips, or a busy flip that swaps the side buttons: plan before paint.
   // Always a fresh object, so the effect after it runs for every change.

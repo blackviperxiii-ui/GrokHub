@@ -84,6 +84,7 @@ import {
 import { copyText } from "./features/clipboard/copyText";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
+import { chipDraft } from "./features/composer-chips/chipDraft";
 import { HiddenChipNote } from "./features/composer-chips/HiddenChipNote";
 import { ChatTabs } from "./ChatTabs";
 import { emptyParked, parkItems, type ParkedRun } from "./features/chat-runs/sessionRuns";
@@ -4392,7 +4393,7 @@ function ChatInner({
     const typed = draft.trim() !== "";
     if (typed || insert || (chip.id.startsWith("reply-") && !sendReplyChips)) {
       boxUntyped.current = [...boxUntyped.current, chip.value];
-      const next = appendDraft(draft, as && !typed ? `/plan ${chip.value}` : chip.value);
+      const next = chipDraft(draft, as && !typed ? { id: chip.id, value: `/plan ${chip.value}` } : chip);
       setDraft(next);
       window.requestAnimationFrame(() => {
         composerRef.current?.focus();
