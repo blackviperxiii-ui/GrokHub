@@ -341,33 +341,47 @@ pub fn visible_chat(messages: &[(String, String)]) -> Vec<ChatView> {
 pub fn visible_chat_refs<'a>(
     messages: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Vec<ChatView> {
+    chat_views(messages, TEXT_FILE_CAP)
+}
+
+/// [`visible_chat_refs`] with every message whole, for a saved copy.
+pub(crate) fn whole_chat_refs<'a>(
+    messages: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<ChatView> {
+    chat_views(messages, usize::MAX)
+}
+
+fn chat_views<'a>(
+    messages: impl IntoIterator<Item = (&'a str, &'a str)>,
+    cap: usize,
+) -> Vec<ChatView> {
     let mut out = Vec::new();
     let mut stretch: Vec<(&str, &str)> = Vec::new();
     let mut ask = "";
     for (role, content) in messages {
         if role == "user" && !is_workload_user(content) {
-            emit_stretch(&mut out, &stretch, ask);
+            emit_stretch(&mut out, &stretch, ask, cap);
             stretch.clear();
             ask = content;
             out.push(ChatView {
                 kind: ChatKind::User,
                 title: String::new(),
-                body: view_text(content).to_string(),
+                body: view_text(content, cap).to_string(),
             });
         } else {
             stretch.push((role, content));
         }
     }
-    emit_stretch(&mut out, &stretch, ask);
+    emit_stretch(&mut out, &stretch, ask, cap);
     out
 }
 
 /// Display prefix. Transcript messages may hold `IMAGE_FILE_CAP`; views must not.
-fn view_text(s: &str) -> &str {
-    if s.len() <= TEXT_FILE_CAP {
+fn view_text(s: &str, cap: usize) -> &str {
+    if s.len() <= cap {
         return s;
     }
-    let mut end = TEXT_FILE_CAP;
+    let mut end = cap;
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
@@ -391,7 +405,7 @@ pub fn refresh_last_stretch(views: &mut Vec<ChatView>, messages: &[(&str, &str)]
     };
     let ask = messages[user_i].1;
     views.truncate(view_i + 1);
-    emit_stretch(views, &messages[user_i + 1..], ask);
+    emit_stretch(views, &messages[user_i + 1..], ask, TEXT_FILE_CAP);
     view_i + 1
 }
 
@@ -404,7 +418,7 @@ fn hop_is_work(rest: &str) -> bool {
 fn timeline_ends_on_work(parts: &[crate::turn_timeline::TurnPart]) -> bool {
     for part in parts.iter().rev() {
         if let crate::turn_timeline::TurnPart::Say(body) = part {
-            return hop_is_work(view_text(body));
+            return hop_is_work(view_text(body, TEXT_FILE_CAP));
         }
     }
     false
@@ -421,8 +435,8 @@ fn push_thought(out: &mut Vec<ChatView>, body: String) {
     });
 }
 
-fn emit_stretch(out: &mut Vec<ChatView>, stretch: &[(&str, &str)], ask: &str) {
-    let ask = view_text(ask);
+fn emit_stretch(out: &mut Vec<ChatView>, stretch: &[(&str, &str)], ask: &str, cap: usize) {
+    let ask = view_text(ask, TEXT_FILE_CAP);
     let teach = crate::recipe::user_asks_gui_help(ask) && !crate::recipe::user_asks_guide_only(ask);
     let mut last_final: Option<String> = None;
     let mut last_was_work = false;
@@ -438,7 +452,7 @@ fn emit_stretch(out: &mut Vec<ChatView>, stretch: &[(&str, &str)], ask: &str) {
         if message_origin(role, content) == MessageOrigin::Cabin {
             settle_reply(out, &mut last_final, last_was_work);
             last_was_work = false;
-            let body = visible_assistant(view_text(content));
+            let body = visible_assistant(view_text(content, cap));
             if !body.is_empty() {
                 out.push(ChatView {
                     kind: ChatKind::Result,
@@ -460,11 +474,11 @@ fn emit_stretch(out: &mut Vec<ChatView>, stretch: &[(&str, &str)], ask: &str) {
                     }
                     last_was_work = false;
                 }
-                emit_turn(out, parts);
+                emit_turn(out, parts, cap);
                 continue;
             }
         }
-        let content = view_text(content);
+        let content = view_text(content, cap);
         if role == "user" && teach {
             if let Some(label) = crate::recipe::hands_step_label(content) {
                 out.push(ChatView {
@@ -530,7 +544,7 @@ fn settle_reply(out: &mut Vec<ChatView>, last_final: &mut Option<String>, last_w
 
 /// A timeline turn paints the way it streamed: each thought, each run of
 /// tools as one row, and each reply as its own bubble.
-fn emit_turn(out: &mut Vec<ChatView>, parts: Vec<crate::turn_timeline::TurnPart>) {
+fn emit_turn(out: &mut Vec<ChatView>, parts: Vec<crate::turn_timeline::TurnPart>, cap: usize) {
     use crate::turn_timeline::{encode_tool_rows, tool_group_label, TurnPart};
     let mut tools = Vec::new();
     let flush = |out: &mut Vec<ChatView>, tools: &mut Vec<crate::turn_timeline::ToolRow>| {
@@ -552,14 +566,14 @@ fn emit_turn(out: &mut Vec<ChatView>, parts: Vec<crate::turn_timeline::TurnPart>
         match part {
             TurnPart::Tool(row) => tools.push(row),
             TurnPart::Thought(body) => {
-                let thought = scrub_thought(view_text(&body));
+                let thought = scrub_thought(view_text(&body, cap));
                 if !thought.is_empty() {
                     flush(out, &mut tools);
                     push_thought(out, thought);
                 }
             }
             TurnPart::Say(body) => {
-                let raw = view_text(&body);
+                let raw = view_text(&body, cap);
                 let prose = visible_assistant(raw);
                 if !prose.is_empty() {
                     flush(out, &mut tools);

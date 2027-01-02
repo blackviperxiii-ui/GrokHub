@@ -1,0 +1,1 @@
+- Print Lab: the downloaded mesh worker now reads 3MF files and places split dowels inside solid material.

@@ -32,12 +32,29 @@ describe("SideCards", () => {
     const onDismiss = vi.fn();
     const done = side({ live: false, answer: "It's on 8080." });
     render(<SideCards sides={[done]} onStop={() => {}} onTell={onTell} onDismiss={onDismiss} />);
+    expect(screen.queryByRole("button", { name: "Show full reply" })).toBeNull();
     expect(screen.getByText("It's on 8080.")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Tell the main task" }));
     await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(onTell).toHaveBeenCalledWith(done);
     expect(onDismiss).toHaveBeenCalledWith(done);
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+
+  it("says a long answer is cut and expands it on request", async () => {
+    const onTell = vi.fn();
+    const answer = `${"word ".repeat(14_000)}\n\nThe very end.`;
+    const done = side({ live: false, answer });
+    const { container } = render(<SideCards sides={[done]} onStop={() => {}} onTell={onTell} onDismiss={() => {}} />);
+    const shown = container.querySelector(".side-answer")!;
+    expect(shown.textContent).not.toContain("The very end.");
+    expect(screen.getByText("This reply is long, so only the start is shown.")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Tell the main task" }));
+    expect(onTell.mock.calls[0][0].answer).toBe(answer);
+    await userEvent.click(screen.getByRole("button", { name: "Show full reply" }));
+    expect(shown.textContent).toContain("The very end.");
+    await userEvent.click(screen.getByRole("button", { name: "Show less" }));
+    expect(shown.textContent).not.toContain("The very end.");
   });
 
   it("a failed side answer says so and can only be dismissed", () => {

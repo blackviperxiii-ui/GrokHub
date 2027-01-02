@@ -5,11 +5,13 @@
 //! comes back with `yes`. The memory, learning, skill and ledger commands
 //! run here too: a read answers with a notice, a change asks first.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nyx_agent::harness::ChangeKind;
 use nyx_agent::perm::ConfigGuard;
 
+use crate::projects::chat::Attached;
+use crate::skills::Row;
 use crate::slash::{Effect, Op};
 use crate::{history, projects};
 
@@ -22,7 +24,7 @@ pub struct Ctx<'a> {
     pub config_dir: &'a Path,
     /// The chat the line was typed in, when the page says which.
     pub conversation_id: Option<&'a str>,
-    /// The folder the chat works in now.
+    /// The app's folder; a chat with a project attached works in its own.
     pub bound: &'a str,
     /// Which chats a paired browser may see; `None` on this computer.
     pub owned: Option<&'a dyn Fn(&str) -> bool>,
@@ -71,8 +73,88 @@ fn saved(cx: &Ctx, id: &str) -> Result<nyx_agent::SessionInfo, String> {
     nyx_agent::load_session(id).map_err(|_| NO_CHAT.to_string())
 }
 
+/// The folder memory and skill commands act in: the one `/remember` writes
+/// to in this chat. `/forget <topic>` refuses to fall back to the app's
+/// folder when the chat's own is missing.
+fn work_folder(op: &Op, cx: &Ctx) -> Result<PathBuf, String> {
+    let attached = cx
+        .conversation_id
+        .map_or(Ok(None), |id| projects::chat::attached(cx.config_dir, id));
+    let deletes = matches!(op, Op::Forget { topic: Some(_), .. });
+    match attached {
+        Ok(Some(Attached::Here(path))) => Ok(path),
+        Ok(Some(Attached::Missing(path))) if deletes => Err(format!(
+            "This chat's attached project folder is missing ({}). Reconnect it or detach it first.",
+            path.display()
+        )),
+        Err(e) if deletes => Err(e),
+        _ => Ok(crate::agent::workspace_for(cx.bound)),
+    }
+}
+
+/// The desktop chat whose own project `/project` acts on.
+pub fn project_chat<'a>(cx: &Ctx<'a>) -> Option<&'a str> {
+    cx.conversation_id
+        .filter(|id| cx.owned.is_none() && !id.trim().is_empty())
+}
+
+/// The chat's attached folder as the project list spells it, or `""`.
+fn project_bound(config_dir: &Path, id: &str) -> Result<String, String> {
+    let Some(Attached::Here(path) | Attached::Missing(path)) =
+        projects::chat::attached(config_dir, id)?
+    else {
+        return Ok(String::new());
+    };
+    let plain = nyx_core::paths::plain_path(&path)
+        .to_string_lossy()
+        .into_owned();
+    let home = std::env::var("HOME").ok();
+    let row = projects::load(config_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| n.kind == nyx_core::ProjectKind::Project)
+        .find(|n| {
+            projects::is_open(&n.path, &plain)
+                || Path::new(&nyx_core::expand_project_root(&n.path, home.as_deref()))
+                    .canonicalize()
+                    .is_ok_and(|real| real == path)
+        });
+    Ok(row.map_or(plain, |n| n.path))
+}
+
+/// The skill `want` names: an exact name or trigger first, then the
+/// hyphenated form of a name, preferring one this chat can run.
+fn find_skill<'a>(rows: &'a [Row], want: &str, code_session: bool) -> Option<&'a Row> {
+    let exact = rows.iter().find(|r| {
+        r.name.eq_ignore_ascii_case(want)
+            || r.trigger
+                .trim()
+                .trim_start_matches('/')
+                .eq_ignore_ascii_case(want)
+    });
+    exact.or_else(|| {
+        let slug = nyx_core::skill_dir_name(want);
+        if slug.is_empty() {
+            return None;
+        }
+        let named = || {
+            rows.iter()
+                .filter(|r| nyx_core::skill_dir_name(&r.name) == slug)
+        };
+        named()
+            .find(|r| {
+                r.on && if code_session {
+                    r.source != crate::skills::Source::Chat
+                } else {
+                    !crate::slash::is_code_only_skill(r)
+                }
+            })
+            .or_else(|| named().next())
+    })
+}
+
 pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
-    let work = crate::agent::workspace_for(cx.bound);
+    let work = work_folder(&op, cx)?;
     match op {
         Op::Rename(title) => {
             let id = chat(cx)?;
@@ -136,11 +218,12 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             let info = saved(cx, chat(cx)?)?;
             let pairs = nyx_agent::transcript_pairs(&info);
             let turns = nyx_core::visible_turn_count(&pairs);
-            let tokens = nyx_core::estimate_messages(&pairs);
+            let (tokens, window) = info.context_fill(cx.config_dir);
+            let small = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
             notice(format!(
                 "{turns} {} · {tokens} tokens · {}%",
                 if turns == 1 { "turn" } else { "turns" },
-                nyx_core::context_percent(tokens, nyx_core::CONTEXT_BUDGET_TOKENS)
+                nyx_core::context_percent(small(tokens), small(window))
             ))
         }
         Op::Usage => {
@@ -266,7 +349,13 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             let _config = ConfigGuard::set(cx.config_dir);
             let id = cx.conversation_id.filter(|id| !id.is_empty());
             Ok(Applied {
-                effect: crate::learn_skill::run(cx.config_dir, &work, id, &rest)?,
+                effect: crate::learn_skill::run(
+                    cx.config_dir,
+                    &work,
+                    cx.owned.is_none(),
+                    id,
+                    &rest,
+                )?,
                 workspace: None,
             })
         }
@@ -278,13 +367,7 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             if !cx.code_session && nyx_agent::is_vstack_skill_name(want) {
                 return Err(format!("/{want} is only available in Code."));
             }
-            let row = page.rows.iter().find(|r| {
-                r.name.eq_ignore_ascii_case(want)
-                    || r.trigger
-                        .trim()
-                        .trim_start_matches('/')
-                        .eq_ignore_ascii_case(want)
-            });
+            let row = find_skill(&page.rows, want, cx.code_session);
             match row {
                 Some(r) if !cx.code_session && crate::slash::is_code_only_skill(r) => {
                     Err(format!("/{} is only available in Code.", r.name))
@@ -342,13 +425,7 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             }
             let home = nyx_core::user_home();
             let page = crate::skills::load(cx.config_dir, &work, home.as_deref());
-            let row = page.rows.iter().find(|r| {
-                r.name.eq_ignore_ascii_case(want)
-                    || r.trigger
-                        .trim()
-                        .trim_start_matches('/')
-                        .eq_ignore_ascii_case(want)
-            });
+            let row = find_skill(&page.rows, want, cx.code_session);
             match row {
                 Some(r) if !cx.code_session && crate::slash::is_code_only_skill(r) => {
                     Err(format!("/{} is only available in Code.", r.name))
@@ -363,7 +440,7 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                     let slash = if r.trigger.trim().starts_with('/') {
                         r.trigger.trim().to_string()
                     } else {
-                        format!("/{}", r.name)
+                        crate::slash::skill_command(&r.name)
                     };
                     let mut prompt = nyx_core::skill_use_in_chat_prompt(&slash, &r.name);
                     let args = args.trim();
@@ -422,7 +499,19 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             Err("That command runs the engine, so the app starts it.".into())
         }
         Op::Project(op) => {
-            let done = projects::run(cx.config_dir, cx.bound, op)?;
+            let bound = match project_chat(cx) {
+                Some(id) => {
+                    let own = project_bound(cx.config_dir, id)?;
+                    // A relative path still starts from the folder in use.
+                    if own.is_empty() && matches!(op, projects::Op::Bind(_)) {
+                        cx.bound.to_string()
+                    } else {
+                        own
+                    }
+                }
+                None => cx.bound.to_string(),
+            };
+            let done = projects::run(cx.config_dir, &bound, op)?;
             if let Some(prompt) = done.ask {
                 return confirm(prompt, "/project delete yes");
             }
@@ -447,6 +536,17 @@ pub fn goal_pin(config_dir: &Path) -> String {
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .and_then(|app| app.get("goalPin")?.as_str().map(str::to_string))
         .unwrap_or_default()
+}
+
+/// The pinned goal as a chat's model reads it: one line, masked and capped
+/// also when another writer saved it.
+pub fn goal_for_chat(config_dir: &Path) -> String {
+    let pin = goal_pin(config_dir);
+    let line = pin.split_whitespace().collect::<Vec<_>>().join(" ");
+    nyx_core::redact_secret_words(&line)
+        .chars()
+        .take(GOAL_PIN_MAX)
+        .collect()
 }
 
 /// The most of a goal that is pinned: one line, not a page.
@@ -572,6 +672,7 @@ fn privacy_text(config_dir: &Path) -> String {
 fn brief_text(config_dir: &Path) -> String {
     #[derive(serde::Deserialize, Default)]
     struct Saved {
+        #[serde(rename = "latestMd", alias = "latest_md")]
         latest_md: Option<String>,
     }
     std::fs::read_to_string(config_dir.join("systems_brief.json"))
@@ -1273,14 +1374,101 @@ mod tests {
     }
 
     #[test]
-    fn learn_path_outside_workspace_is_refused() {
+    fn learn_path_outside_workspace_is_refused_for_a_browser() {
         let h = home("learn-escape");
-        let err = go(&h, "/learn /etc").expect_err("escape");
+        let bound = h.ws.display().to_string();
+        let owned = |_: &str| true;
+        let err = run(
+            Op::LearnSkill("/etc".into()),
+            &Ctx {
+                config_dir: &h.config,
+                conversation_id: None,
+                bound: &bound,
+                owned: Some(&owned),
+                code_session: false,
+            },
+        )
+        .expect_err("escape");
         assert!(
             err.to_ascii_lowercase().contains("workspace")
                 || err.to_ascii_lowercase().contains("escape"),
             "{err}"
         );
+        let _ = std::fs::remove_dir_all(h.config.parent().expect("root"));
+    }
+
+    #[test]
+    fn learn_reads_a_path_outside_the_workspace_typed_on_this_computer() {
+        let h = home("learn-outside");
+        let root = h.config.parent().expect("root").to_path_buf();
+        let file = root.join("harbor.md");
+        std::fs::write(
+            &file,
+            "# Harbor\n\n1. Open the tide table\n2. Mark the low water\n3. Save the chart\n",
+        )
+        .unwrap();
+        let full = file.display().to_string();
+        for typed in [full.clone(), format!("\"{full}\""), "../harbor.md".into()] {
+            let asked = go(&h, &format!("/learn {typed}")).expect("confirm");
+            let Effect::Confirm { prompt, .. } = asked else {
+                panic!("expected confirm, got {asked:?}");
+            };
+            assert!(prompt.contains("Mark the low water"), "{typed}: {prompt}");
+        }
+        let missing = go(&h, "/learn ../nowhere.md").expect_err("missing");
+        assert!(missing.starts_with("Can't read "), "{missing}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_counts_the_live_chat_against_the_routed_models_window() {
+        use nyx_agent::{ContentPart, InputItem, Usage};
+        use nyx_core::model_registry::{store::save_registry, ModelMeta, ModelRecord, Registry};
+        let h = home("context");
+        let model = "openrouter/vendor/small";
+        let mut registry = Registry::default();
+        registry.models.insert(
+            model.into(),
+            ModelRecord {
+                meta: ModelMeta {
+                    id: model.into(),
+                    context_length: Some(20_000),
+                    ..ModelMeta::default()
+                },
+                ..ModelRecord::default()
+            },
+        );
+        save_registry(&h.config, &registry).expect("registry");
+        let say = |role: &str, text: String| InputItem::Message {
+            role: role.into(),
+            content: vec![ContentPart::InputText(text)],
+        };
+        let id = "shell-context-live";
+        let usage = Usage::default();
+        // 40,000 bytes with the role names: 10,000 tokens.
+        let items = [
+            say("user", "a".repeat(19_996)),
+            say("assistant", "b".repeat(19_991)),
+        ];
+        nyx_agent::record_turn(id, "/work", "grok-4.7", &items, &usage, "", "ask").unwrap();
+        nyx_agent::append_turn_route(id, "m-1", model, "openrouter/chat", None, None).unwrap();
+        let bound = h.ws.display().to_string();
+        let cx = Ctx {
+            config_dir: &h.config,
+            conversation_id: Some(id),
+            bound: &bound,
+            owned: None,
+            code_session: false,
+        };
+        let context = || text(run(Op::Context, &cx).map(|a| a.effect));
+        assert_eq!(context(), "1 turn · 10000 tokens · 50%");
+        let kept = [
+            say("user", "c".repeat(3_996)),
+            say("assistant", "d".repeat(3_991)),
+        ];
+        nyx_agent::record_compaction(id, "/work", "grok-4.7", &kept, &usage, "").unwrap();
+        let after = context();
+        assert!(after.ends_with(" · 2000 tokens · 10%"), "{after}");
         let _ = std::fs::remove_dir_all(h.config.parent().expect("root"));
     }
 
@@ -1309,5 +1497,58 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_skill_with_a_multi_word_name_runs_from_the_menu() {
+        let h = home("skill-words");
+        crate::skills::create(&h.config, &h.ws, None, "Clip trimmer", "Trim video clips")
+            .expect("skill");
+        let hits = slash::hits_with(
+            "/cli",
+            false,
+            Some(slash::HitsCtx {
+                config_dir: &h.config,
+                workspace: &h.ws,
+                home: None,
+                code_session: false,
+            }),
+        );
+        let cmds: Vec<&str> = hits.iter().map(|hit| hit.cmd.as_str()).collect();
+        assert_eq!(cmds, ["/clip-trimmer"]);
+        let turn = |text: &str| {
+            Ok(Effect::Mode {
+                mode: "chat",
+                text: Some(text.to_string()),
+            })
+        };
+        assert_eq!(go(&h, &hits[0].insert), turn("/clip-trimmer"));
+        assert_eq!(
+            go(&h, "/clip-trimmer the intro"),
+            turn("/clip-trimmer the intro")
+        );
+        assert_eq!(
+            go(&h, "/skill clip-trimmer"),
+            turn("Follow skill Clip trimmer")
+        );
+    }
+
+    #[test]
+    fn brief_shows_what_the_digest_writer_saved() {
+        let h = home("brief-writer");
+        crate::journal::add(&h.config, "Should the ferry leave earlier?").expect("question");
+        let mut radar = nyx_core::release_radar::load(&h.config);
+        radar.on = false;
+        nyx_core::release_radar::save(&h.config, &radar).expect("radar off");
+        // Sunday 2026-11-15 12:00 on this computer's clock.
+        let offset = i64::from(crate::scheduler::os_offset()) * 60_000;
+        let sunday_noon = (1_794_744_000_000_i64 - offset) as u64;
+        crate::pulse_digests::run_due(&h.config, sunday_noon);
+        let shown = text(go(&h, "/brief"));
+        assert!(
+            shown.starts_with("# Weekly systems briefing\n\nWeek of 2026-11-15."),
+            "{shown}"
+        );
+        assert!(shown.contains("Should the ferry leave earlier?"), "{shown}");
     }
 }

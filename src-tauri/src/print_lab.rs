@@ -604,10 +604,11 @@ pub fn preview_bytes(config_dir: &Path, name: Option<&str>) -> Result<Vec<u8>, S
 }
 
 /// Copy a regular STL/3MF/OBJ/GLB/G-code file under 128 MiB into the Print Lab folder.
+/// A different model with the same name stays, and an identical one is reused.
 pub fn import_model(config_dir: &Path, src: &Path) -> Result<ModelFile, String> {
-    let Some(format) = format_of(src) else {
+    if format_of(src).is_none() {
         return Err("Print Lab opens STL, 3MF, OBJ, GLB and G-code files.".into());
-    };
+    }
     let name = src
         .file_name()
         .and_then(|n| n.to_str())
@@ -620,10 +621,7 @@ pub fn import_model(config_dir: &Path, src: &Path) -> Result<ModelFile, String> 
         return Err("That model path isn't allowed.".into());
     }
     let bytes = read_import_bytes(src)?;
-    let dir = models_folder(config_dir)?;
-    let dest = dir.join(name);
-    std::fs::write(&dest, bytes).map_err(|e| format!("Couldn't save the model: {e}"))?;
-    Ok(library::model_file(name.to_string(), format, &dest, None))
+    library::import_reusing(config_dir, &library::import_name(name), &bytes)
 }
 
 fn read_import_bytes(path: &Path) -> Result<Vec<u8>, String> {
@@ -855,10 +853,15 @@ fn ensure_mesh_worker(app: &AppHandle, config_dir: &Path) -> Result<(), String> 
     .map(|_| ())
 }
 
-fn validate_mesh_request(dir: &Path, name: &str, build: [f64; 3]) -> Result<(), String> {
+fn check_build_volume(build: [f64; 3]) -> Result<(), String> {
     if !build.iter().all(|d| d.is_finite() && *d > 0.0) {
         return Err("Printer build volume must have three positive finite dimensions.".into());
     }
+    Ok(())
+}
+
+fn validate_mesh_request(dir: &Path, name: &str, build: [f64; 3]) -> Result<(), String> {
+    check_build_volume(build)?;
     let path = library::library_path(dir, name)?;
     if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > PREVIEW_MAX_BYTES {
         return Err("This model is too large to inspect in the viewport.".into());
@@ -936,17 +939,21 @@ pub(crate) async fn print_lab_repair_mesh(
     .map_err(|e| e.to_string())?
 }
 
-/// Split a Print Lab model that exceeds the build volume of the printer in use.
+/// Split a Print Lab model that exceeds `build_volume_mm`, or the build volume
+/// of the printer in use when none is given.
 #[tauri::command]
 pub(crate) async fn print_lab_split(
     app: AppHandle,
     state: State<'_, ShellState>,
     name: String,
+    build_volume_mm: Option<[f64; 3]>,
 ) -> Result<SplitOutcome, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        split_retrying_missing_worker(&dir, &name, || ensure_mesh_worker(&app, &dir))
+        split_retrying_missing_worker(&dir, &name, build_volume_mm, || {
+            ensure_mesh_worker(&app, &dir)
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -957,16 +964,17 @@ pub(crate) async fn print_lab_split(
 fn split_retrying_missing_worker(
     config_dir: &Path,
     name: &str,
+    build: Option<[f64; 3]>,
     ensure: impl FnOnce() -> Result<(), String>,
 ) -> Result<SplitOutcome, String> {
-    match split_named_model(config_dir, name) {
+    match split_named_model(config_dir, name, build) {
         Ok(outcome) => Ok(outcome),
         Err(why)
             if !nyx_core::print3d::mesh_worker::worker_ready(config_dir)
                 && why.contains(nyx_core::print3d::mesh_worker::MISSING) =>
         {
             ensure()?;
-            split_named_model(config_dir, name)
+            split_named_model(config_dir, name, build)
         }
         Err(why) => Err(why),
     }
@@ -1058,7 +1066,20 @@ pub(crate) async fn blender_status(state: State<'_, ShellState>) -> Result<Statu
         .map_err(|e| e.to_string())
 }
 
-pub fn split_named_model(config_dir: &Path, name: &str) -> Result<SplitOutcome, String> {
+pub fn split_named_model(
+    config_dir: &Path,
+    name: &str,
+    build: Option<[f64; 3]>,
+) -> Result<SplitOutcome, String> {
+    split_named_model_with(config_dir, name, build, split_on_host)
+}
+
+fn split_named_model_with(
+    config_dir: &Path,
+    name: &str,
+    build: Option<[f64; 3]>,
+    split: impl FnOnce(&SplitJob) -> Result<SplitOutcome, String>,
+) -> Result<SplitOutcome, String> {
     let input = safe_model_path(config_dir, name)?;
     if !input.is_file() {
         return Err("That model isn't in the Print Lab folder.".into());
@@ -1068,9 +1089,15 @@ pub fn split_named_model(config_dir: &Path, name: &str) -> Result<SplitOutcome, 
         .and_then(|s| s.to_str())
         .unwrap_or("model");
     let output_dir = models_dir(config_dir).join("splits").join(stem);
-    let build = session::build_volume(config_dir)?;
+    let build = match build {
+        Some(build) => {
+            check_build_volume(build)?;
+            build
+        }
+        None => session::build_volume(config_dir)?,
+    };
     let job = SplitJob::new(input, output_dir, config_dir.to_path_buf(), build);
-    let outcome = split_on_host(&job)?;
+    let outcome = split(&job)?;
     match outcome.not_split() {
         Some(why) => Err(why),
         None => Ok(outcome),
@@ -1327,9 +1354,13 @@ mod tests {
 
     /// A 400 x 40 x 40 mm bar, longer than the K2 Plus.
     fn bar_stl() -> Vec<u8> {
+        bar_of(400.0)
+    }
+
+    fn bar_of(length: f32) -> Vec<u8> {
         let corner = |i: usize| {
             [
-                if i & 1 == 0 { 0.0f32 } else { 400.0 },
+                if i & 1 == 0 { 0.0f32 } else { length },
                 if i & 2 == 0 { 0.0 } else { 40.0 },
                 if i & 4 == 0 { 0.0 } else { 40.0 },
             ]
@@ -1369,7 +1400,7 @@ mod tests {
         std::fs::create_dir_all(&models).unwrap();
         std::fs::write(models.join("bar.stl"), bar_stl()).unwrap();
         let real = nyx_core::test_support::mesh_worker::python_with_mesh_packages().is_some();
-        match split_named_model(&dir, "bar.stl") {
+        match split_named_model(&dir, "bar.stl", None) {
             Ok(got) => {
                 assert!(got.parts.len() >= 2, "{}", got.parts.len());
                 assert!(!got.purchased);
@@ -1391,11 +1422,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Cuts every model in two and leaves its working files, as the worker does.
+    struct TwoParts;
+
+    impl nyx_core::print3d::SplitDrivers for TwoParts {
+        fn designer(&mut self, _: &SplitJob) -> Result<Option<SplitOutcome>, String> {
+            Ok(None)
+        }
+        fn orca(&mut self, _: &SplitJob) -> Result<Option<SplitOutcome>, String> {
+            Ok(None)
+        }
+        fn manifold(&mut self, job: &SplitJob) -> Result<Option<SplitOutcome>, String> {
+            let out = job.output_dir.join("manifold");
+            std::fs::create_dir_all(out.join("_work/cut_00")).unwrap();
+            std::fs::write(out.join("_work/cut_00/part_a.stl"), bar_of(150.0)).unwrap();
+            let parts = ["part_00.stl", "part_01.stl"].map(|name| {
+                let path = out.join(name);
+                std::fs::write(&path, bar_of(150.0)).unwrap();
+                nyx_core::print3d::SplitPart {
+                    path,
+                    extents_mm: [150.0, 40.0, 40.0],
+                    fits: true,
+                }
+            });
+            Ok(Some(SplitOutcome {
+                route: nyx_core::print3d::SplitRoute::ManifoldPlane,
+                skipped: Vec::new(),
+                parts: parts.into(),
+                connectors: 2,
+                copilot: None,
+                purchased: false,
+            }))
+        }
+        fn easy_slice(&mut self, _: &SplitJob) -> Result<Option<SplitOutcome>, String> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn split_uses_the_volume_it_is_given_and_lists_only_the_parts() {
+        let dir = temp_dir("split-volume");
+        let models = models_folder(&dir).unwrap();
+        std::fs::write(models.join("bar.stl"), bar_of(300.0)).unwrap();
+        let split = |build| {
+            split_named_model_with(&dir, "bar.stl", build, |job| {
+                nyx_core::print3d::split_oversized(job, &mut TwoParts)
+            })
+        };
+        // Without a volume the K2 Plus in use decides, and the bar fits it.
+        assert_eq!(session::build_volume(&dir).unwrap(), [350.0; 3]);
+        assert_eq!(
+            split(None).unwrap().route,
+            nyx_core::print3d::SplitRoute::AlreadyFits
+        );
+
+        let got = split(Some([220.0, 220.0, 250.0])).unwrap();
+        assert_eq!(got.route, nyx_core::print3d::SplitRoute::ManifoldPlane);
+        let listed: Vec<String> = list_models(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "bar.stl",
+                "splits/bar/manifold/part_00.stl",
+                "splits/bar/manifold/part_01.stl"
+            ]
+        );
+        assert_eq!(
+            split(Some([220.0, 0.0, 250.0])).unwrap_err(),
+            "Printer build volume must have three positive finite dimensions."
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn importing_another_model_with_a_taken_name_keeps_both() {
+        let dir = temp_dir("import-twice");
+        let src = temp_dir("import-twice-src");
+        let import = |folder: &str, name: &str, bytes: &[u8]| {
+            let folder = src.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(name), bytes).unwrap();
+            import_model(&dir, &folder.join(name)).unwrap().name
+        };
+        assert_eq!(import("a", "part.stl", b"first"), "part.stl");
+        assert_eq!(import("b", "part.stl", b"second"), "part (2).stl");
+        assert_eq!(import("a", "part.stl", b"first"), "part.stl");
+        assert_eq!(import("b", "part.stl", b"second"), "part (2).stl");
+        assert_eq!(preview_bytes(&dir, Some("part.stl")).unwrap(), b"first");
+        assert_eq!(
+            preview_bytes(&dir, Some("part (2).stl")).unwrap(),
+            b"second"
+        );
+        assert_eq!(list_models(&dir).unwrap().len(), 2);
+        #[cfg(unix)]
+        {
+            assert_eq!(import("a", " lid: v2?.stl", b"x"), "lid_ v2_.stl");
+            assert_eq!(import("a", "con.gcode.3mf", b"x"), "con_model.gcode.3mf");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
     #[test]
     fn split_of_a_missing_model_does_not_download_the_worker() {
         let dir = temp_dir("split-missing");
         let mut downloaded = false;
-        let err = split_retrying_missing_worker(&dir, "nope.stl", || {
+        let err = split_retrying_missing_worker(&dir, "nope.stl", None, || {
             downloaded = true;
             Ok(())
         })

@@ -1,7 +1,8 @@
 //! Battle.net games on this PC, read from disk only.
 //!
 //! On Windows the Battle.net app keeps its install list in
-//! `C:\ProgramData\Battle.net\Agent\product.db`. On Linux, Battle.net runs
+//! `C:\ProgramData\Battle.net\Agent\product.db`, and on macOS in
+//! `/Users/Shared/Battle.net/Agent/product.db`. On Linux, Battle.net runs
 //! inside a Wine prefix (plain Wine, Lutris, Bottles, Heroic, Faugus, or a
 //! Steam non-Steam shortcut through Proton), so the same file sits under that
 //! prefix's `drive_c`. Each prefix found is read the same way, and the
@@ -45,6 +46,7 @@ pub fn product_name(code: &str) -> Option<&'static str> {
         "wow" => "World of Warcraft",
         "wow_classic" => "World of Warcraft Classic",
         "wow_classic_era" => "World of Warcraft Classic Era",
+        "wowf" => "World of Warcraft: Forever",
         "wow_classic_ptr" | "wowt" | "wowxptr" | "wow_beta" | "wowz" => {
             "World of Warcraft (test realm)"
         }
@@ -53,8 +55,8 @@ pub fn product_name(code: &str) -> Option<&'static str> {
         "osi" => "Diablo II: Resurrected",
         "d3" | "diablo3" => "Diablo III",
         "anbs" => "Diablo Immortal",
-        "hs_beta" => "Hearthstone",
-        "heroes" => "Heroes of the Storm",
+        "hs_beta" | "hsb" => "Hearthstone",
+        "heroes" | "hero" => "Heroes of the Storm",
         "s1" => "StarCraft Remastered",
         "s2" => "StarCraft II",
         "w3" => "Warcraft III: Reforged",
@@ -72,7 +74,7 @@ pub fn product_name(code: &str) -> Option<&'static str> {
 }
 
 pub fn is_wow_product(code: &str) -> bool {
-    code == "wow" || code.starts_with("wow_") || code.starts_with("wowt") || code == "wowz"
+    matches!(code, "wow" | "wowf" | "wowz") || code.starts_with("wow_") || code.starts_with("wowt")
 }
 
 /// Steam app id when this Battle.net product is also sold on Steam, so the
@@ -121,10 +123,10 @@ pub fn blizzard_cover_urls(product: &str, tall: bool) -> &'static [&'static str]
         ("d3" | "diablo3", false) => D3_WIDE,
         ("anbs", true) => ANBS_TALL,
         ("anbs", false) => ANBS_WIDE,
-        ("hs_beta", true) => HS_TALL,
-        ("hs_beta", false) => HS_WIDE,
-        ("heroes", true) => HEROES_TALL,
-        ("heroes", false) => HEROES_WIDE,
+        ("hs_beta" | "hsb", true) => HS_TALL,
+        ("hs_beta" | "hsb", false) => HS_WIDE,
+        ("heroes" | "hero", true) => HEROES_TALL,
+        ("heroes" | "hero", false) => HEROES_WIDE,
         ("s1", true) => S1_TALL,
         ("s1", false) => S1_WIDE,
         ("s2", true) => S2_TALL,
@@ -576,11 +578,12 @@ pub fn looks_like_wow(dir: &Path) -> bool {
     dir.join(".build.info").is_file() || !wow_flavors(dir).is_empty()
 }
 
-/// The games one `product.db` and the default folders on one Windows drive
-/// root give. `map` turns a Windows path into a path on this machine.
+/// The games one `product.db` and the default WoW folders under one drive
+/// root give. `map` turns a path the database lists into one on this machine.
 fn games_from(
     db: &Path,
     drive_root: &Path,
+    wow_dirs: &[&str],
     prefix: Option<&Path>,
     map: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> Vec<BnetGame> {
@@ -602,7 +605,7 @@ fn games_from(
             }
         }
     }
-    for rel in WOW_DEFAULT_DIRS {
+    for rel in wow_dirs {
         let dir = join_rel(drive_root, rel);
         if looks_like_wow(&dir) && !out.iter().any(|g| g.install == dir) {
             out.push(BnetGame {
@@ -631,6 +634,7 @@ pub fn find_in_prefixes(prefixes: &[PathBuf]) -> Vec<BnetGame> {
         out.extend(games_from(
             &join_rel(&drive_c, AGENT_DB),
             &drive_c,
+            &WOW_DEFAULT_DIRS,
             Some(prefix),
             &map,
         ));
@@ -653,6 +657,28 @@ pub fn find_on_windows(drive_root: &Path) -> Vec<BnetGame> {
     dedupe(games_from(
         &join_rel(drive_root, AGENT_DB),
         drive_root,
+        &WOW_DEFAULT_DIRS,
+        None,
+        &map,
+    ))
+}
+
+const MAC_AGENT_DB: &str = "Users/Shared/Battle.net/Agent/product.db";
+const MAC_WOW_DIRS: [&str; 1] = ["Applications/World of Warcraft"];
+
+/// Battle.net games on a Mac whose file system root is `root` (`/`). The
+/// database lists absolute paths such as `/Applications/Hearthstone`.
+pub fn find_on_macos(root: &Path) -> Vec<BnetGame> {
+    let map = |listed: &str| {
+        let rest = listed.strip_prefix('/')?;
+        let mut path = root.to_path_buf();
+        path.extend(rest.split('/').filter(|s| !s.is_empty()));
+        Some(path)
+    };
+    dedupe(games_from(
+        &join_rel(root, MAC_AGENT_DB),
+        root,
+        &MAC_WOW_DIRS,
         None,
         &map,
     ))
@@ -688,13 +714,18 @@ pub fn detect() -> Vec<BnetGame> {
             .unwrap_or_else(|| PathBuf::from("C:\\"));
         return find_on_windows(&drive);
     }
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Vec::new();
+    let mut games = if cfg!(target_os = "macos") {
+        find_on_macos(Path::new("/"))
+    } else {
+        Vec::new()
     };
-    let libraries = crate::steam::detect_root()
-        .map(|root| crate::steam::library_folders(&root))
-        .unwrap_or_default();
-    find_in_prefixes(&wine_prefixes(&home, &libraries))
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let libraries = crate::steam::detect_root()
+            .map(|root| crate::steam::library_folders(&root))
+            .unwrap_or_default();
+        games.extend(find_in_prefixes(&wine_prefixes(&home, &libraries)));
+    }
+    dedupe(games)
 }
 
 // ---------------------------------------------------------------- flavors
@@ -708,6 +739,8 @@ pub enum WowFlavor {
     /// Burning Crusade Classic Anniversary, in `_anniversary_`.
     Anniversary,
     ClassicEra,
+    /// WoW Forever (`wowf`), in `_forever_`.
+    Forever,
     Ptr,
     /// The experimental PTR.
     Xptr,
@@ -718,11 +751,12 @@ pub enum WowFlavor {
 }
 
 impl WowFlavor {
-    pub const ALL: [WowFlavor; 10] = [
+    pub const ALL: [WowFlavor; 11] = [
         WowFlavor::Retail,
         WowFlavor::Classic,
         WowFlavor::Anniversary,
         WowFlavor::ClassicEra,
+        WowFlavor::Forever,
         WowFlavor::Ptr,
         WowFlavor::Xptr,
         WowFlavor::ClassicPtr,
@@ -738,6 +772,7 @@ impl WowFlavor {
             WowFlavor::Classic => "_classic_",
             WowFlavor::Anniversary => "_anniversary_",
             WowFlavor::ClassicEra => "_classic_era_",
+            WowFlavor::Forever => "_forever_",
             WowFlavor::Ptr => "_ptr_",
             WowFlavor::Xptr => "_xptr_",
             WowFlavor::ClassicPtr => "_classic_ptr_",
@@ -753,6 +788,7 @@ impl WowFlavor {
             WowFlavor::Classic => "Classic",
             WowFlavor::Anniversary => "Anniversary",
             WowFlavor::ClassicEra => "Classic Era",
+            WowFlavor::Forever => "Forever",
             WowFlavor::Ptr => "PTR",
             WowFlavor::Xptr => "Experimental PTR",
             WowFlavor::ClassicPtr => "Classic PTR",
@@ -765,7 +801,7 @@ impl WowFlavor {
     /// The game exes this flavor runs as, lowercase.
     pub fn exes(self) -> &'static [&'static str] {
         match self {
-            WowFlavor::Retail => &["wow.exe", "wow-64.exe"],
+            WowFlavor::Retail | WowFlavor::Forever => &["wow.exe", "wow-64.exe"],
             WowFlavor::Classic
             | WowFlavor::Anniversary
             | WowFlavor::ClassicEra
@@ -792,9 +828,20 @@ fn has_exe(dir: &Path, exes: &[&str]) -> bool {
     })
 }
 
+/// Whether a flavor folder holds the macOS game bundle (`World of
+/// Warcraft.app`, `World of Warcraft Classic.app`).
+fn has_mac_app(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.starts_with("world of warcraft") && n.ends_with(".app") && !n.contains("launcher")
+        })
+    })
+}
+
 /// The flavors installed under a WoW install root: each flavor folder that
-/// holds its game exe, or the `Interface` / `WTF` folders the game makes on
-/// first run.
+/// holds its game exe or macOS app, or the `Interface` / `WTF` folders the
+/// game makes on first run.
 pub fn wow_flavors(install: &Path) -> Vec<WowFlavor> {
     WowFlavor::ALL
         .into_iter()
@@ -802,6 +849,7 @@ pub fn wow_flavors(install: &Path) -> Vec<WowFlavor> {
             let dir = f.dir(install);
             dir.is_dir()
                 && (has_exe(&dir, f.exes())
+                    || has_mac_app(&dir)
                     || dir.join("Interface").is_dir()
                     || dir.join("WTF").is_dir())
         })
@@ -824,9 +872,10 @@ fn cmdline_runs(cmdline: &str, exe: &str) -> bool {
 /// The WoW flavor a process list shows running, from each process's name
 /// and command line. Wine and Proton cut a process name to 15 bytes and run
 /// the game as `<path>\Wow.exe`, so both are checked. Classic flavors share
-/// one exe name; when the command line shows the flavor folder
-/// (`\_anniversary_\WowClassic.exe`) that flavor is the one, otherwise
-/// it reports as Classic and [`running_flavor_dir`] picks the folder.
+/// one exe name, as Retail and Forever do; when the command line shows the
+/// flavor folder (`\_anniversary_\WowClassic.exe`) that flavor is the one,
+/// otherwise it reports as Classic or Retail and [`running_flavor_dir`]
+/// picks the folder.
 pub fn wow_running(procs: &[(String, String)]) -> Option<WowFlavor> {
     [
         WowFlavor::Retail,
@@ -852,7 +901,7 @@ pub fn wow_running(procs: &[(String, String)]) -> Option<WowFlavor> {
 
 /// The installed flavor folder a running exe belongs to. A Classic exe
 /// matches Classic, then Anniversary, Classic Era and the Classic PTRs,
-/// whichever exists.
+/// whichever exists. `Wow.exe` matches Retail, then Forever.
 pub fn running_flavor_dir(install: &Path, running: WowFlavor) -> Option<(WowFlavor, PathBuf)> {
     let installed = wow_flavors(install);
     let order: &[WowFlavor] = match running {
@@ -867,7 +916,7 @@ pub fn running_flavor_dir(install: &Path, running: WowFlavor) -> Option<(WowFlav
             WowFlavor::ClassicPtr,
             WowFlavor::ClassicEraPtr,
         ],
-        WowFlavor::Retail => &[WowFlavor::Retail],
+        WowFlavor::Retail | WowFlavor::Forever => &[WowFlavor::Retail, WowFlavor::Forever],
         WowFlavor::Ptr | WowFlavor::Xptr => &[WowFlavor::Ptr, WowFlavor::Xptr],
         WowFlavor::Beta => &[WowFlavor::Beta],
         WowFlavor::ClassicBeta => &[WowFlavor::ClassicBeta],
@@ -1327,5 +1376,91 @@ mod tests {
             Some((WowFlavor::Retail, root.join("_retail_")))
         );
         assert_eq!(running_flavor_dir(&root, WowFlavor::Ptr), None);
+    }
+
+    #[test]
+    fn wow_forever_is_a_wow_product_with_its_own_flavor() {
+        let root = tmp("forever");
+        wow_install(&root, &[("_forever_", "Wow.exe")]);
+        put(
+            &root.join("ProgramData/Battle.net/Agent/product.db"),
+            &db(&[install("wowf", "wowf", &root.to_string_lossy())]),
+        );
+        let games = find_on_windows(&root);
+        assert_eq!(games.len(), 1);
+        assert!(games[0].is_wow());
+        assert_eq!(games[0].name(), "World of Warcraft: Forever");
+        assert!(blizzard_cover_urls("wowf", true)[0].contains("wow-thumbnail"));
+        assert_eq!(wow_flavors(&root), vec![WowFlavor::Forever]);
+
+        let running = wow_running(&[proc(
+            "Wow.exe",
+            r"C:\Program Files (x86)\World of Warcraft\_forever_\Wow.exe -launch",
+        )]);
+        assert_eq!(running, Some(WowFlavor::Forever));
+        // A bare process name still finds the only folder that runs it.
+        assert_eq!(
+            running_flavor_dir(&root, WowFlavor::Retail),
+            Some((WowFlavor::Forever, root.join("_forever_")))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hearthstone_and_heroes_answer_to_their_product_codes() {
+        assert_eq!(product_name("hsb"), Some("Hearthstone"));
+        assert_eq!(product_name("hero"), Some("Heroes of the Storm"));
+        assert!(blizzard_cover_urls("hsb", true)[0].ends_with("/Showcase.jpg"));
+        assert!(blizzard_cover_urls("hero", true)[0].ends_with("/og_image.webp"));
+        assert_eq!(blizzard_cover_urls("hsb", false), HS_WIDE);
+        assert_eq!(blizzard_cover_urls("hero", false), HEROES_WIDE);
+    }
+
+    #[test]
+    fn macos_reads_the_shared_agent_db() {
+        let root = tmp("mac");
+        let hs = root.join("Applications").join("Hearthstone");
+        std::fs::create_dir_all(&hs).unwrap();
+        let wow = root.join("Volumes").join("Games").join("WoW");
+        wow_install(&wow, &[]);
+        put(
+            &root.join("Users/Shared/Battle.net/Agent/product.db"),
+            &db(&[
+                install("agent", "agent", "/Users/Shared/Battle.net/Agent"),
+                install("hs_beta", "hsb", "/Applications/Hearthstone"),
+                install("wow_classic", "wow_classic", "/Volumes/Games/WoW/"),
+                install("s2", "s2", "/Applications/StarCraft II"),
+            ]),
+        );
+        let game = |product: &str, install: PathBuf| BnetGame {
+            product: product.into(),
+            install,
+            prefix: None,
+        };
+        assert_eq!(
+            find_on_macos(&root),
+            vec![game("hsb", hs), game("wow_classic", wow)]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_without_a_db_finds_wow_in_applications() {
+        let root = tmp("mac-default");
+        assert_eq!(find_on_macos(&root), vec![]);
+        let wow = root.join("Applications").join("World of Warcraft");
+        std::fs::create_dir_all(wow.join("_retail_").join("World of Warcraft.app")).unwrap();
+        std::fs::create_dir_all(wow.join("_classic_").join("World of Warcraft Launcher.app"))
+            .unwrap();
+        assert_eq!(
+            find_on_macos(&root),
+            vec![BnetGame {
+                product: "wow".into(),
+                install: wow.clone(),
+                prefix: None,
+            }]
+        );
+        assert_eq!(wow_flavors(&wow), vec![WowFlavor::Retail]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

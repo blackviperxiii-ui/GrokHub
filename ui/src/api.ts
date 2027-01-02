@@ -3910,6 +3910,8 @@ export interface LibraryRow {
   about: string;
   bucket?: LocalBucket;
   state: LibraryRowState;
+  /** The model's files are here and only its engine is missing. */
+  needsEngine?: boolean;
 }
 
 export interface LibraryQueueOffer {
@@ -6414,6 +6416,8 @@ export interface BattlenetGame {
   prefix?: string | null;
   /** Painted cover colour seed. */
   seed: number;
+  /** Any World of Warcraft product (Retail, Classic, Forever, ...). */
+  isWow?: boolean;
 }
 
 export interface BattlenetPage {
