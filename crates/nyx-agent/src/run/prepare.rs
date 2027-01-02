@@ -374,6 +374,9 @@ pub(super) fn prepare_turn_context(
     if first_turn {
         crate::prefix_cache::push_stable_system(history, input.system);
     }
+    if input.depth == 0 {
+        crate::prefix_cache::sync_goal(history, input.conversation_id);
+    }
     let already = crate::memory::injected_lines(history);
     let volatile_intentions = match (intention_block, plan_skill_block) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),

@@ -6416,6 +6416,8 @@ export interface BattlenetGame {
   prefix?: string | null;
   /** Painted cover colour seed. */
   seed: number;
+  /** Any World of Warcraft product (Retail, Classic, Forever, ...). */
+  isWow?: boolean;
 }
 
 export interface BattlenetPage {

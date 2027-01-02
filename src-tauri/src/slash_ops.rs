@@ -218,11 +218,12 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             let info = saved(cx, chat(cx)?)?;
             let pairs = nyx_agent::transcript_pairs(&info);
             let turns = nyx_core::visible_turn_count(&pairs);
-            let tokens = nyx_core::estimate_messages(&pairs);
+            let (tokens, window) = info.context_fill(cx.config_dir);
+            let small = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
             notice(format!(
                 "{turns} {} · {tokens} tokens · {}%",
                 if turns == 1 { "turn" } else { "turns" },
-                nyx_core::context_percent(tokens, nyx_core::CONTEXT_BUDGET_TOKENS)
+                nyx_core::context_percent(small(tokens), small(window))
             ))
         }
         Op::Usage => {
@@ -348,7 +349,13 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             let _config = ConfigGuard::set(cx.config_dir);
             let id = cx.conversation_id.filter(|id| !id.is_empty());
             Ok(Applied {
-                effect: crate::learn_skill::run(cx.config_dir, &work, id, &rest)?,
+                effect: crate::learn_skill::run(
+                    cx.config_dir,
+                    &work,
+                    cx.owned.is_none(),
+                    id,
+                    &rest,
+                )?,
                 workspace: None,
             })
         }
@@ -529,6 +536,17 @@ pub fn goal_pin(config_dir: &Path) -> String {
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .and_then(|app| app.get("goalPin")?.as_str().map(str::to_string))
         .unwrap_or_default()
+}
+
+/// The pinned goal as a chat's model reads it: one line, masked and capped
+/// also when another writer saved it.
+pub fn goal_for_chat(config_dir: &Path) -> String {
+    let pin = goal_pin(config_dir);
+    let line = pin.split_whitespace().collect::<Vec<_>>().join(" ");
+    nyx_core::redact_secret_words(&line)
+        .chars()
+        .take(GOAL_PIN_MAX)
+        .collect()
 }
 
 /// The most of a goal that is pinned: one line, not a page.
@@ -1356,14 +1374,101 @@ mod tests {
     }
 
     #[test]
-    fn learn_path_outside_workspace_is_refused() {
+    fn learn_path_outside_workspace_is_refused_for_a_browser() {
         let h = home("learn-escape");
-        let err = go(&h, "/learn /etc").expect_err("escape");
+        let bound = h.ws.display().to_string();
+        let owned = |_: &str| true;
+        let err = run(
+            Op::LearnSkill("/etc".into()),
+            &Ctx {
+                config_dir: &h.config,
+                conversation_id: None,
+                bound: &bound,
+                owned: Some(&owned),
+                code_session: false,
+            },
+        )
+        .expect_err("escape");
         assert!(
             err.to_ascii_lowercase().contains("workspace")
                 || err.to_ascii_lowercase().contains("escape"),
             "{err}"
         );
+        let _ = std::fs::remove_dir_all(h.config.parent().expect("root"));
+    }
+
+    #[test]
+    fn learn_reads_a_path_outside_the_workspace_typed_on_this_computer() {
+        let h = home("learn-outside");
+        let root = h.config.parent().expect("root").to_path_buf();
+        let file = root.join("harbor.md");
+        std::fs::write(
+            &file,
+            "# Harbor\n\n1. Open the tide table\n2. Mark the low water\n3. Save the chart\n",
+        )
+        .unwrap();
+        let full = file.display().to_string();
+        for typed in [full.clone(), format!("\"{full}\""), "../harbor.md".into()] {
+            let asked = go(&h, &format!("/learn {typed}")).expect("confirm");
+            let Effect::Confirm { prompt, .. } = asked else {
+                panic!("expected confirm, got {asked:?}");
+            };
+            assert!(prompt.contains("Mark the low water"), "{typed}: {prompt}");
+        }
+        let missing = go(&h, "/learn ../nowhere.md").expect_err("missing");
+        assert!(missing.starts_with("Can't read "), "{missing}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_counts_the_live_chat_against_the_routed_models_window() {
+        use nyx_agent::{ContentPart, InputItem, Usage};
+        use nyx_core::model_registry::{store::save_registry, ModelMeta, ModelRecord, Registry};
+        let h = home("context");
+        let model = "openrouter/vendor/small";
+        let mut registry = Registry::default();
+        registry.models.insert(
+            model.into(),
+            ModelRecord {
+                meta: ModelMeta {
+                    id: model.into(),
+                    context_length: Some(20_000),
+                    ..ModelMeta::default()
+                },
+                ..ModelRecord::default()
+            },
+        );
+        save_registry(&h.config, &registry).expect("registry");
+        let say = |role: &str, text: String| InputItem::Message {
+            role: role.into(),
+            content: vec![ContentPart::InputText(text)],
+        };
+        let id = "shell-context-live";
+        let usage = Usage::default();
+        // 40,000 bytes with the role names: 10,000 tokens.
+        let items = [
+            say("user", "a".repeat(19_996)),
+            say("assistant", "b".repeat(19_991)),
+        ];
+        nyx_agent::record_turn(id, "/work", "grok-4.7", &items, &usage, "", "ask").unwrap();
+        nyx_agent::append_turn_route(id, "m-1", model, "openrouter/chat", None, None).unwrap();
+        let bound = h.ws.display().to_string();
+        let cx = Ctx {
+            config_dir: &h.config,
+            conversation_id: Some(id),
+            bound: &bound,
+            owned: None,
+            code_session: false,
+        };
+        let context = || text(run(Op::Context, &cx).map(|a| a.effect));
+        assert_eq!(context(), "1 turn · 10000 tokens · 50%");
+        let kept = [
+            say("user", "c".repeat(3_996)),
+            say("assistant", "d".repeat(3_991)),
+        ];
+        nyx_agent::record_compaction(id, "/work", "grok-4.7", &kept, &usage, "").unwrap();
+        let after = context();
+        assert!(after.ends_with(" · 2000 tokens · 10%"), "{after}");
         let _ = std::fs::remove_dir_all(h.config.parent().expect("root"));
     }
 

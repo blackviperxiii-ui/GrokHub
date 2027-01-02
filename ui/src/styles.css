@@ -6523,7 +6523,7 @@ a.feed-title:focus-visible {
 .notice-dnd {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-8);
   flex: none;
   min-height: 28px;
   padding: 0 8px;
