@@ -1281,6 +1281,119 @@ span.profile-avatar {
   font-variant-numeric: tabular-nums;
 }
 
+/* Cloud models: prices sit under the name until the list is wide enough
+   for one line, then beside it without stretching apart. */
+.ai-models .cloud-models {
+  gap: var(--space-8);
+  container-type: inline-size;
+}
+
+.ai-models .cloud-model {
+  box-sizing: border-box;
+  flex-wrap: nowrap;
+  gap: var(--space-4);
+}
+
+.cloud-model-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-4) var(--space-16);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cloud-model-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-8);
+  flex: 0 1 280px;
+  min-width: 0;
+}
+
+.cloud-model-on {
+  color: var(--ok-text);
+  border-color: color-mix(in srgb, var(--ok-text) 50%, transparent);
+}
+
+.cloud-model-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-12);
+  flex: 0 1 340px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-model-prices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  flex: 1 1 100%;
+  min-width: 0;
+  font-size: var(--font-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-model-price {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-16);
+  min-width: 0;
+}
+
+.cloud-model-label {
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.cloud-model-long {
+  color: var(--muted);
+}
+
+@container (min-width: 1200px) {
+  .cloud-model-line {
+    display: grid;
+    grid-template-columns: 270px 320px minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+
+  .cloud-model-prices {
+    grid-column: 3;
+    grid-row: 1 / span 2;
+  }
+
+  .cloud-model-reason {
+    grid-column: 1 / span 2;
+  }
+
+  .cloud-model-label {
+    min-width: 160px;
+  }
+}
+
+.ai-models .cloud-model .cloud-model-reason {
+  flex-basis: 100%;
+  max-width: none;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.ai-models .cloud-model--off {
+  border-style: dashed;
+  border-color: var(--border);
+  box-shadow: none;
+}
+
+.cloud-model--off .card-title,
+.cloud-model--off .cloud-model-prices {
+  color: var(--muted);
+}
+
 /* Model Library & Hugging Face browse */
 .local-library {
   display: flex;

@@ -828,6 +828,39 @@ pub fn order(
     out
 }
 
+/// An API key has no routing table, so a call keeps its own model. On hard
+/// or long work Grok 5 beta, which only selected teams get, competes for
+/// that call: it takes over when its profile roles fit the work and its
+/// weighed score beats the kept model's. Every other call keeps its model.
+pub(crate) fn key_upgrade<'a>(
+    reg: &Registry,
+    current: &str,
+    pool: &[&'a str],
+    ctx: &ScoreCtx<'_>,
+) -> Option<&'a str> {
+    let long = ladder_size(ctx) == Some(TaskSize::Long);
+    if !(hard_lane(ctx.lane) || long) || !super::ladder::user_facing(ctx.lane) {
+        return None;
+    }
+    let id = pool
+        .iter()
+        .copied()
+        .find(|m| *m != current && nyx_core::model_registry::grok5::is_in(reg, m))?;
+    let (rec, kept) = (reg.get(id)?, reg.get(current)?);
+    let fits = rec
+        .meta
+        .card
+        .roles
+        .iter()
+        .any(|r| LONG_ROLES.contains(&r.as_str()));
+    let credential = reg.entitlement.credential;
+    (fits
+        && kept.route() == Route::Xai
+        && bar(rec, ctx).is_none()
+        && evaluate(rec, ctx, credential) > evaluate(kept, ctx, credential))
+    .then_some(id)
+}
+
 /// Failover step 9's canary: on a tiny or short turn the canary drew,
 /// one model on tryout that the filters kept leads, picked by the
 /// episode so a whole episode stays on one model. Failover still runs

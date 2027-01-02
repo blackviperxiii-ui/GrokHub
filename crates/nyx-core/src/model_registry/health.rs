@@ -181,6 +181,11 @@ pub fn expire_degraded(rec: &mut ModelRecord, now_ms: u64) -> bool {
 pub fn observe(rec: &mut ModelRecord, listed: bool, obs: &Observation) -> bool {
     let before = rec.state;
     let now = obs.ts_ms;
+    if super::grok5::denied_call(&rec.meta, obs) {
+        // Beta access is per account: out of routing until the next refresh.
+        super::grok5::deny(rec);
+        return rec.state != before;
+    }
     match obs.status {
         CallStatus::ContentSafety | CallStatus::FreeUsageExhausted | CallStatus::QuotaExhausted => {
             return false

@@ -1,0 +1,2 @@
+- Chat shows a finished or stopped agent plan once in windows narrower than 900px.
+- With objectives beside Chat, a long quoted reply stays inside its message.

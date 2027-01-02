@@ -472,6 +472,34 @@ mod tests {
     }
 
     #[test]
+    fn grok5_cost_steps_up_at_256k_prompt_tokens() {
+        let mut reg = Registry::default();
+        reg.apply_refresh(
+            &[nyx_core::model_registry::gb_listing(
+                &["grok-5-beta".into()],
+                None,
+            )],
+            &[],
+            1,
+        );
+        let cost = |input: u64, cached: u64| {
+            let mut r = rec("e", &[], None, false);
+            r.used.model = "grok-5-beta".into();
+            r.outcome.as_mut().unwrap().tokens = RouteTokens {
+                input,
+                cached,
+                out: 6_000,
+                reasoning: 4_000,
+            };
+            (call_cost(5, &r, &reg).usd * 1e6).round() / 1e6
+        };
+        // 150k x $2 + 100k x $0.20 + 10k x $6, per 1M.
+        assert_eq!(cost(250_000, 100_000), 0.38);
+        // 156k x $4 + 100k x $0.40 + 10k x $12, per 1M.
+        assert_eq!(cost(256_000, 100_000), 0.784);
+    }
+
+    #[test]
     fn call_cost_uses_long_context_rates_past_threshold() {
         use nyx_core::model_registry::{Listing, ModelMeta, Prices, SourceKind};
         let mut reg = Registry::default();

@@ -212,13 +212,17 @@ impl Runner for RealRunner {
                     stderr: cap.stderr,
                 },
                 None => {
-                    // Distinguish missing vs timeout: try a zero-arg probe spawn.
-                    match nyx_core::proc_util::command(program)
-                        .arg("--version")
-                        .output()
+                    // Distinguish missing vs timeout without an unbounded .output() call.
+                    let mut probe = nyx_core::proc_util::command(program);
+                    probe.arg("--version");
+                    if nyx_core::proc_util::output_within(&mut probe, Duration::from_secs(2), 1024)
+                        .is_some()
+                        || Path::new(program).is_file()
+                        || discover_tool(program, Platform::current()).is_some()
                     {
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => RunOutcome::Missing,
-                        _ => RunOutcome::Timeout,
+                        RunOutcome::Timeout
+                    } else {
+                        RunOutcome::Missing
                     }
                 }
             }
@@ -307,11 +311,13 @@ pub struct Deps<'a> {
 
 struct Cache {
     generation: u64,
+    refresh_seq: u64,
     value: Option<Readiness>,
 }
 
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 static GENERATION: AtomicU64 = AtomicU64::new(1);
+static REFRESH_SEQ: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static FLIGHT: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -319,6 +325,7 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| {
         Mutex::new(Cache {
             generation: 0,
+            refresh_seq: 0,
             value: None,
         })
     })
@@ -329,9 +336,23 @@ fn flight() -> &'static Mutex<()> {
 }
 
 fn store(generation: u64, value: Readiness) {
+    let seq = REFRESH_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
     if generation >= g.generation {
         g.generation = generation;
+        g.refresh_seq = seq;
+        g.value = Some(value);
+    }
+}
+
+fn store_read(generation: u64, seq: u64, value: Readiness) {
+    let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if GENERATION.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    if generation > g.generation || (generation == g.generation && seq >= g.refresh_seq) {
+        g.generation = generation;
+        g.refresh_seq = seq;
         g.value = Some(value);
     }
 }
@@ -344,21 +365,31 @@ fn cached() -> Option<Readiness> {
         .clone()
 }
 
+#[cfg(test)]
+fn clear_cache_for_test() {
+    let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
+    g.value = None;
+    g.generation = GENERATION.load(Ordering::SeqCst);
+    g.refresh_seq = REFRESH_SEQ.load(Ordering::SeqCst);
+}
+
 /// Discard in-flight result and clear cached readiness. Leaves git/gh config intact.
 pub fn discard() {
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let seq = REFRESH_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
-    g.generation = GENERATION.load(Ordering::SeqCst);
+    g.generation = generation;
+    g.refresh_seq = seq;
     g.value = Some(Readiness::disconnected());
 }
 
 /// Read-only snapshot. Never writes.
 pub fn get(config_dir: &Path) -> Readiness {
-    if let Some(v) = cached() {
-        if !v.checking {
-            return v;
-        }
-    }
+    get_with_refresh(config_dir, false)
+}
+
+/// Read-only snapshot; when `refresh` is true, bypasses the cache and updates it. Never writes.
+pub fn get_with_refresh(config_dir: &Path, refresh: bool) -> Readiness {
     let runner = RealRunner;
     let api = RealGithubApi::default();
     let deps = Deps {
@@ -367,9 +398,28 @@ pub fn get(config_dir: &Path) -> Readiness {
         platform: Platform::current(),
         apply: false,
     };
+    get_with_deps(config_dir, &deps, refresh)
+}
+
+/// Read-only check using caller-supplied dependencies. Never acquires `flight()` and never writes.
+pub(crate) fn get_with_deps(config_dir: &Path, deps: &Deps<'_>, refresh: bool) -> Readiness {
+    if !refresh {
+        if let Some(v) = cached() {
+            if !v.checking {
+                return v;
+            }
+        }
+    }
+    let read_only = Deps {
+        runner: deps.runner,
+        api: deps.api,
+        platform: deps.platform,
+        apply: false,
+    };
     let generation = GENERATION.load(Ordering::SeqCst);
-    let out = run_with(config_dir, &deps, generation);
-    store(generation, out.clone());
+    let seq = REFRESH_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let out = run_with(config_dir, &read_only, generation);
+    store_read(generation, seq, out.clone());
     out
 }
 

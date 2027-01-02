@@ -125,9 +125,10 @@ pub fn heal_messages(
         RegistryEvent::Notice { text } => Some(text.as_str()),
         _ => None,
     });
-    let lost = events
-        .iter()
-        .any(|e| matches!(e, RegistryEvent::Removed { .. }));
+    let lost = events.iter().any(|e| {
+        matches!(e, RegistryEvent::Removed { id }
+                if !nyx_core::model_registry::grok5::is_in(reg, id))
+    });
     if let Some(notice) = notice.filter(|_| lost) {
         let covered = !candidates(reg, profiles, now_ms).is_empty();
         heard.msgs.push(plan_change_msg(notice, covered));
@@ -138,10 +139,15 @@ pub fn heal_messages(
 /// The tell-only Home update for models the routing table ranked for the
 /// first time: one update for the batch, naming none of them.
 pub fn joined_messages(joined: &[String]) -> Vec<HealMsg> {
-    if joined.is_empty() {
+    // Grok 5 beta access shows in Settings only.
+    let mut ids: Vec<String> = joined
+        .iter()
+        .filter(|id| !nyx_core::model_registry::grok5::is_grok5(id))
+        .cloned()
+        .collect();
+    if ids.is_empty() {
         return Vec::new();
     }
-    let mut ids = joined.to_vec();
     ids.sort();
     ids.dedup();
     let text = if ids.len() == 1 {

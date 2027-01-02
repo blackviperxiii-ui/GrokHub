@@ -1,0 +1,1 @@
+- Grok 5 beta is now a cloud model Auto can pick for hard work when your xAI account has access. Settings → AI models → Advanced has a new Cloud models list with each xAI model's context window, reasoning levels, prices and availability.

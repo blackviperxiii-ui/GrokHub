@@ -1,0 +1,181 @@
+/* Side-by-side sync conflict comparison, status chip loading/error states,
+ * and inline error/retry styles (without modifying Sync.css). */
+
+/* Status chip loading & error states. */
+.sync-chip--loading {
+  color: var(--muted);
+  background: var(--raised);
+}
+
+.sync-chip--loading .sync-chip-dot {
+  background: var(--muted);
+}
+
+.sync-chip--error {
+  color: var(--danger-text);
+  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+}
+
+.sync-chip--error .sync-chip-dot {
+  background: var(--danger);
+}
+
+/* Shared inline alert & retry row. */
+.sync-inline-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8) var(--space-12);
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  color: var(--danger-text);
+  font-size: var(--font-caption);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
+.sync-inline-error-text {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+/* Inline conflict badge wrapper on item views. */
+.sync-conflict-wrap {
+  min-width: 0;
+}
+
+.sync-conflict-wrap--open,
+.sync-conflict-wrap--has-error {
+  display: flex;
+  flex: 1 0 100%;
+  width: 100%;
+  max-width: 100%;
+}
+
+/* Devices conflict cards: expanded comparisons span full row width for
+ * readable side-by-side previews across 1280p, 1080p, 1440p, and ultrawide. */
+.sync-conflict-card {
+  min-width: 0;
+}
+
+.sync-conflict-card--open {
+  grid-column: 1 / -1;
+}
+
+/* Container-responsive two-version comparison drawer. */
+.sync-conflict-drawer {
+  container-type: inline-size;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.sync-conflict-compare {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-12);
+  width: 100%;
+  min-width: 0;
+}
+
+@container (min-width: 640px) {
+  .sync-conflict-compare {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.sync-conflict-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.sync-conflict-pane-title {
+  font-size: var(--font-caption);
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.page-shell .sync-conflict-drawer pre.sync-conflict-preview,
+.sync-conflict-drawer pre.sync-conflict-preview {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  max-height: none;
+  overflow: visible;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  box-sizing: border-box;
+}
+
+.sync-conflict-empty {
+  margin: 0;
+  padding: var(--space-8);
+  border-radius: var(--radius-xs);
+  border: 1px dashed color-mix(in srgb, var(--border) 65%, transparent);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: var(--font-caption);
+  overflow-wrap: anywhere;
+}
+
+.sync-conflict-drawer .sync-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.sync-conflict-hint {
+  margin: 0;
+  font-size: var(--font-caption);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* Activity log fluid wrapping and status state. */
+.sync-activity-panel,
+.sync-activity-toolbar,
+.sync-activity-filters,
+.sync-activity-actions,
+.sync-activity-list,
+.sync-activity-row {
+  min-width: 0;
+}
+
+.sync-activity-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8) var(--space-12);
+}
+
+.sync-activity-filters,
+.sync-activity-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.sync-activity-status {
+  margin: 0;
+}
+
+/* Visible keyboard focus rings for conflict, retry, and activity controls. */
+.sync-conflict-drawer button:focus-visible,
+.sync-inline-error button:focus-visible,
+.sync-activity-panel button:focus-visible,
+.sync-activity-panel select:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+  box-shadow: var(--ring);
+}

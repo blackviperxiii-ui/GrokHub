@@ -452,6 +452,28 @@ mod tests {
     }]}"#;
 
     #[test]
+    fn xai_rows_keep_max_effort_and_listed_aliases() {
+        let models = r#"{"data":[{"id":"grok-5-beta","context_length":576000}]}"#;
+        let language = r#"{"models":[{"id":"grok-5-beta","aliases":["fixture-listed-alias"],
+            "capabilities":{"reasoning_effort":["low","medium","high","max"],
+            "default_reasoning_effort":"medium"}}]}"#;
+        let got = parse_xai_catalog(Some(models), Some(language)).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].aliases, vec!["fixture-listed-alias".to_string()]);
+        assert_eq!(got[0].context_length, Some(576_000));
+        assert_eq!(
+            got[0].efforts,
+            Some(vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "max".into()
+            ])
+        );
+        assert_eq!(got[0].default_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
     fn xai_catalog_merges_both_endpoints_and_keeps_unknowns_null() {
         let got = parse_xai_catalog(Some(MODELS), Some(LANGUAGE)).unwrap();
         assert_eq!(

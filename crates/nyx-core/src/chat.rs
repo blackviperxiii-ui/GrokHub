@@ -1,4 +1,5 @@
 use crate::host_plan::strip_host_cmd_line;
+use crate::model_registry::grok5;
 use serde_json::{json, Value};
 
 pub const XAI_BASE: &str = "https://api.x.ai/v1";
@@ -146,9 +147,13 @@ pub const REASONING_EFFORTS: &[(&str, &str)] = &[
 
 /// Models that take `reasoning.effort` low to xhigh (docs.x.ai Reasoning guide
 /// and model pages): grok-4.7, grok-4.6, grok-4.5, grok-4.3 and
-/// grok-4.20-multi-agent, with their dated or `-latest` ids. Every other xAI
-/// model answers 400 to it, and a `-non-reasoning` id never takes one.
+/// grok-4.20-multi-agent, with their dated or `-latest` ids, and Grok 5
+/// (low to max). Every other xAI model answers 400 to it, and a
+/// `-non-reasoning` id never takes one.
 pub fn accepts_reasoning_effort(model: &str) -> bool {
+    if grok5::is_grok5(model) {
+        return true;
+    }
     let m = model.trim().to_ascii_lowercase();
     if m.contains("non-reasoning") {
         return false;
@@ -188,6 +193,17 @@ pub fn parse_reasoning_effort(s: &str) -> Option<&'static str> {
         // Saved Max is the next lower offered level (Extra High). Do not send `max`.
         "xhigh" | "deep" | "heavy" | "max" => Some("xhigh"),
         _ => None,
+    }
+}
+
+/// [`parse_reasoning_effort`] for the model the effort goes to. Grok 5 keeps
+/// `max`, takes `xhigh` as `max` and gets no effort for `none`; every other
+/// model keeps the shared mapping.
+pub fn reasoning_effort_for(model: &str, effort: &str) -> Option<&'static str> {
+    if grok5::is_grok5(model) {
+        grok5::wire_effort(effort)
+    } else {
+        parse_reasoning_effort(effort)
     }
 }
 
@@ -325,6 +341,11 @@ pub fn responses_request_body_images(
         "store": false,
         "input": input,
     });
+    let effort = if grok5::is_grok5(resolved) {
+        effort.and_then(grok5::wire_effort)
+    } else {
+        effort
+    };
     if let Some(effort) = effort {
         body["reasoning"] = json!({ "effort": effort });
     }
@@ -588,6 +609,31 @@ mod tests {
         assert_eq!(reasoning_effort_for_mode("max"), Some("xhigh"));
         assert_ne!(model_for_mode("max"), "grok-4-latest");
         assert_eq!(reasoning_effort_for_mode("max"), Some("xhigh"));
+    }
+
+    #[test]
+    fn grok5_takes_effort_and_keeps_max() {
+        assert!(accepts_reasoning_effort("grok-5-beta"));
+        assert!(!accepts_effort_none("grok-5-beta"));
+        assert!(!accepts_reasoning_effort("grok-5"));
+        for (asked, sent) in [
+            ("low", Some("low")),
+            ("medium", Some("medium")),
+            ("high", Some("high")),
+            ("xhigh", Some("max")),
+            ("max", Some("max")),
+            ("none", None),
+        ] {
+            assert_eq!(reasoning_effort_for("grok-5-beta", asked), sent, "{asked}");
+        }
+        assert_eq!(reasoning_effort_for("grok-4.7", "max"), Some("xhigh"));
+        assert_eq!(reasoning_effort_for("grok-4.3", "none"), Some("none"));
+        let body = responses_request_body("grok-5-beta", &[], None, Some("xhigh"));
+        assert_eq!(body["reasoning"], json!({"effort": "max"}));
+        let body = responses_request_body("grok-5-beta", &[], None, Some("none"));
+        assert!(body.get("reasoning").is_none());
+        let body = responses_request_body("grok-4.7", &[], None, Some("xhigh"));
+        assert_eq!(body["reasoning"], json!({"effort": "xhigh"}));
     }
 
     #[test]

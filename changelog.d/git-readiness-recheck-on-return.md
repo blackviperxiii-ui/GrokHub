@@ -1,0 +1,1 @@
+- Connectors: automatically re-check local Git and GitHub CLI readiness when returning to Nyx Agent after opening an install link, with an inline Finish setup button once detected.

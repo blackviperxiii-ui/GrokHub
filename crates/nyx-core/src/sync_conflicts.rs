@@ -325,6 +325,32 @@ pub fn list_unresolved_conflicts(config_dir: &Path) -> Vec<SyncConflictCopy> {
     out
 }
 
+/// UI-only view of an unresolved conflict copy paired with the current local
+/// item body. Never persisted to disk or sent over the cross-device sync wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictView {
+    #[serde(flatten)]
+    pub copy: SyncConflictCopy,
+    pub current_body: String,
+}
+
+/// Return all unresolved conflict copies sorted newest-first, enriched with the
+/// current local item body for side-by-side UI comparison. Read-only: never
+/// mutates the conflict store or persists `current_body`.
+pub fn list_unresolved_conflicts_with_current(
+    config_dir: &Path,
+    store: &AmrStore,
+) -> Vec<SyncConflictView> {
+    list_unresolved_conflicts(config_dir)
+        .into_iter()
+        .map(|copy| {
+            let current_body = read_current_item_body(config_dir, store, &copy.kind, &copy.item_id);
+            SyncConflictView { copy, current_body }
+        })
+        .collect()
+}
+
 /// Return all conflict copies (resolved and unresolved) for sync export.
 pub fn list_all_conflicts(config_dir: &Path) -> Vec<SyncConflictCopy> {
     let _guard = CONFLICTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -794,4 +820,231 @@ pub fn resolve_conflict(
         now_ms,
     );
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "nyx-sync-conflicts-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_copy(
+        id: &str,
+        kind: &str,
+        item_id: &str,
+        other_body: &str,
+        updated_ms: u64,
+    ) -> SyncConflictCopy {
+        SyncConflictCopy {
+            conflict_id: id.into(),
+            kind: kind.into(),
+            item_id: item_id.into(),
+            title: format!("Title {item_id}"),
+            other_body: other_body.into(),
+            other_hash: body_hash(other_body),
+            other_device: "Studio".into(),
+            other_updated_ms: updated_ms,
+            resolved: false,
+            ..SyncConflictCopy::default()
+        }
+    }
+
+    #[test]
+    fn view_includes_current_body_across_kinds_and_never_persists_it() {
+        let tmp = TempDir::new("views");
+        let dir = &tmp.0;
+        let store = AmrStore::at(dir.join("amr"));
+
+        // Skill
+        let skill_dir = dir
+            .join("skills")
+            .join(crate::skill::skill_dir_name("notes"));
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "local skill body").unwrap();
+        record_conflict_copy(
+            dir,
+            make_copy("c-skill", "skill", "notes", "remote skill body", 500),
+        )
+        .unwrap();
+
+        // Memory doc
+        let mem_dir = dir.join("memory");
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::write(mem_dir.join("USER.md"), "local user doc").unwrap();
+        record_conflict_copy(
+            dir,
+            make_copy("c-doc", "memory_doc", "USER.md", "remote user doc", 400),
+        )
+        .unwrap();
+
+        // Workboard card
+        let card_json = serde_json::json!({
+            "items": [{ "id": "card-1", "title": "Ship fix" }]
+        });
+        fs::write(
+            dir.join("workboard.json"),
+            serde_json::to_string(&card_json).unwrap(),
+        )
+        .unwrap();
+        record_conflict_copy(
+            dir,
+            make_copy(
+                "c-card",
+                "workboard_card",
+                "card-1",
+                r#"{"id":"card-1","title":"Remote"}"#,
+                300,
+            ),
+        )
+        .unwrap();
+
+        // Routine
+        let routine_dir = crate::routine::routines_dir(dir).join("morning");
+        fs::create_dir_all(&routine_dir).unwrap();
+        fs::write(
+            routine_dir.join(crate::routine::FILE),
+            r#"{"name":"morning","local":true}"#,
+        )
+        .unwrap();
+        record_conflict_copy(
+            dir,
+            make_copy(
+                "c-routine",
+                "routine",
+                "morning",
+                r#"{"name":"morning","remote":true}"#,
+                200,
+            ),
+        )
+        .unwrap();
+
+        // AMR node
+        let node = store
+            .remember(&crate::amr::NodeDraft {
+                id: "fact-1".into(),
+                node_type: crate::amr::NodeType::Fact,
+                created: "2027-01-01".into(),
+                updated: "2027-01-01".into(),
+                source: "user".into(),
+                confidence: 0.9,
+                tags: vec![],
+                body: "Local AMR fact".into(),
+                sensitivity: crate::amr::Sensitivity::Plain,
+                consent_ref: String::new(),
+            })
+            .unwrap();
+        record_conflict_copy(
+            dir,
+            make_copy(
+                "c-amr",
+                "amr_node",
+                &node.to_string(),
+                "Remote AMR fact",
+                150,
+            ),
+        )
+        .unwrap();
+
+        // Missing local item
+        record_conflict_copy(
+            dir,
+            make_copy("c-missing", "skill", "gone", "remote only body", 100),
+        )
+        .unwrap();
+
+        // Resolved conflict should be excluded from views
+        let mut resolved_copy = make_copy("c-resolved", "skill", "notes", "old body", 600);
+        resolved_copy.resolved = true;
+        record_conflict_copy(dir, resolved_copy).unwrap();
+
+        let disk_before = fs::read_to_string(conflicts_path(dir)).unwrap();
+        let views = list_unresolved_conflicts_with_current(dir, &store);
+        let disk_after = fs::read_to_string(conflicts_path(dir)).unwrap();
+
+        // Read-only: disk file unchanged and never contains currentBody
+        assert_eq!(disk_before, disk_after);
+        assert!(!disk_after.contains("currentBody"));
+        assert!(!disk_after.contains("current_body"));
+
+        // Exported / stored records never contain currentBody
+        let exported_json = serde_json::to_string(&list_all_conflicts(dir)).unwrap();
+        assert!(!exported_json.contains("currentBody"));
+        assert!(!exported_json.contains("current_body"));
+        let raw_unresolved_json = serde_json::to_string(&list_unresolved_conflicts(dir)).unwrap();
+        assert!(!raw_unresolved_json.contains("currentBody"));
+
+        // Sorted newest-first, resolved excluded
+        let ids: Vec<&str> = views.iter().map(|v| v.copy.conflict_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "c-skill",
+                "c-doc",
+                "c-card",
+                "c-routine",
+                "c-amr",
+                "c-missing"
+            ]
+        );
+
+        // Flattened JSON exposes both SyncConflictCopy fields and currentBody
+        let skill_json = serde_json::to_value(&views[0]).unwrap();
+        assert_eq!(skill_json["conflictId"], "c-skill");
+        assert_eq!(skill_json["kind"], "skill");
+        assert_eq!(skill_json["itemId"], "notes");
+        assert_eq!(skill_json["otherBody"], "remote skill body");
+        assert_eq!(skill_json["otherDevice"], "Studio");
+        assert_eq!(skill_json["currentBody"], "local skill body");
+
+        assert_eq!(views[1].current_body, "local user doc");
+        assert!(views[2].current_body.contains("Ship fix"));
+        assert_eq!(views[3].current_body, r#"{"name":"morning","local":true}"#);
+        assert!(views[4].current_body.contains("Local AMR fact"));
+        assert_eq!(views[5].current_body, "");
+
+        // After resolving one conflict, only remaining unresolved conflicts are returned
+        resolve_conflict(
+            dir,
+            &store,
+            "c-skill",
+            ConflictChoice::KeepThis,
+            "dev-local",
+            1_000,
+        )
+        .unwrap();
+        let after_resolve = list_unresolved_conflicts_with_current(dir, &store);
+        let remaining_ids: Vec<&str> = after_resolve
+            .iter()
+            .map(|v| v.copy.conflict_id.as_str())
+            .collect();
+        assert_eq!(
+            remaining_ids,
+            vec!["c-doc", "c-card", "c-routine", "c-amr", "c-missing"]
+        );
+        assert_eq!(after_resolve[0].current_body, "local user doc");
+
+        let disk_final = fs::read_to_string(conflicts_path(dir)).unwrap();
+        assert!(!disk_final.contains("currentBody"));
+    }
 }

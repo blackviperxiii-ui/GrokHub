@@ -252,7 +252,12 @@ export function Skills({
   const [page, setPage] = useState<SkillPage | null>(null);
   const rows = page?.rows ?? null;
   const { note, fail, clear, ok } = useNote();
-  const { conflicts: syncConflicts, resolve: resolveSyncConflict } = useSyncConflicts(!remote);
+  const {
+    conflicts: syncConflicts,
+    error: syncConflictsError,
+    refresh: refreshSyncConflicts,
+    resolve: resolveSyncConflict,
+  } = useSyncConflicts(!remote);
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [making, setMaking] = useState(false);
@@ -784,6 +789,8 @@ export function Skills({
                       )}
                       <SyncConflictBadge
                         conflict={findConflictForItem(syncConflicts, "skill", row.name)}
+                        refreshError={syncConflictsError}
+                        onRetryRefresh={refreshSyncConflicts}
                         onResolve={resolveSyncConflict}
                       />
                     </div>
