@@ -20,7 +20,7 @@ export const SIZE_LABELS: Record<SlotSize, string> = {
   large: "2×2",
 };
 
-function clonePick(pick: HomePick): HomePick {
+export function clonePick(pick: HomePick): HomePick {
   return {
     preset: pick.preset,
     large: pick.large,
@@ -167,6 +167,7 @@ export function safePlaceWithNote(
 
     const next = clonePick(pick);
     next.preset = "custom";
+    const displaced = readSlot(pick, targetKey);
     writeSlot(next, targetKey, id);
 
     // Moving the Big tile away must immediately backfill Big so Save stays enabled.
@@ -178,12 +179,14 @@ export function safePlaceWithNote(
       writeSlot(next, "large", fallback);
       return {
         pick: next,
-        note: `Moved ${moduleName(modules, id)} to ${target.label} and kept Big tile filled with ${moduleName(modules, fallback)}.`,
+        note:
+          displaced && displaced !== fallback
+            ? `Moved ${moduleName(modules, id)} to ${target.label}, replacing ${moduleName(modules, displaced)}, and kept Big tile filled with ${moduleName(modules, fallback)}.`
+            : `Moved ${moduleName(modules, id)} to ${target.label} and kept Big tile filled with ${moduleName(modules, fallback)}.`,
       };
     }
 
     // Displaced tile doesn't fit source slot; refuse instead of silently emptying source.
-    const displaced = readSlot(pick, targetKey);
     if (displaced) {
       return null;
     }
@@ -198,10 +201,13 @@ export function safePlaceWithNote(
 
   const next = clonePick(pick);
   next.preset = "custom";
+  const displaced = readSlot(pick, targetKey);
   writeSlot(next, targetKey, id);
   return {
     pick: next,
-    note: `Added ${moduleName(modules, id)} to ${target.label}.`,
+    note: displaced
+      ? `Added ${moduleName(modules, id)} to ${target.label}, replacing ${moduleName(modules, displaced)}.`
+      : `Added ${moduleName(modules, id)} to ${target.label}.`,
   };
 }
 
@@ -260,7 +266,7 @@ export function safeRemoveModule(
     writeSlot(next, "large", fallback);
     return {
       pick: next,
-      note: `Replaced Big tile with ${moduleName(modules, fallback)} so Big stays filled.`,
+      note: `Removed ${moduleName(modules, moduleId)} from Big tile and replaced it with ${moduleName(modules, fallback)} so Big stays filled.`,
     };
   }
 
