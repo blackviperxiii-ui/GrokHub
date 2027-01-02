@@ -8,7 +8,9 @@
 //! only files whose hash is still what Nyx Agent wrote (anything changed since
 //! is kept and listed), restores the backups, and removes only folders
 //! Nyx Agent made, only when empty. A crash mid-way is rolled back by
-//! [`recover`]. Nothing here runs a file from a mod.
+//! [`recover`]. A Bethesda mod's plugins are enabled in the game's
+//! `plugins.txt` and taken out again on uninstall. Nothing here runs a file
+//! from a mod.
 
 use std::path::{Path, PathBuf};
 
@@ -591,6 +593,8 @@ pub struct Installer<'a> {
     running: &'a dyn Fn() -> Option<String>,
     /// Tests: fail after this many file writes.
     fail_after: Option<usize>,
+    /// Tests: the `plugins.txt` to use.
+    plugins: Option<PathBuf>,
 }
 
 impl<'a> Installer<'a> {
@@ -599,6 +603,7 @@ impl<'a> Installer<'a> {
             config,
             running,
             fail_after: None,
+            plugins: None,
         }
     }
 
@@ -703,6 +708,14 @@ impl<'a> Installer<'a> {
             }
         }
         save(dir, m)?;
+        let list = self
+            .plugins
+            .clone()
+            .or_else(|| plugin_list(&plan.game, &plan.root));
+        let plugins = match list {
+            Some(list) => plan_plugins(plan, dir, list)?,
+            None => None,
+        };
         // The last word before writing: the game may have started meanwhile.
         self.check_running()?;
         for d in &plan.dirs {
@@ -732,6 +745,9 @@ impl<'a> Installer<'a> {
                     let _ = std::fs::remove_file(&tmp);
                     format!("Couldn't write {}: {e}", dest.display())
                 })?;
+        }
+        if let Some((list, text)) = plugins {
+            write_list(&list, &text)?;
         }
         Ok(())
     }
@@ -771,10 +787,16 @@ impl<'a> Installer<'a> {
     /// Replace an installed mod with a new plan: the old one comes out
     /// first, then the new one goes in.
     pub fn update(&self, plan: &Plan, now: u64) -> Result<(Removal, Manifest), String> {
+        let dir = mod_dir(self.config, &plan.game, &plan.mod_key);
+        let before = enabled_in(&dir).and_then(|rec| read_list(&rec.list).ok().flatten());
         let removed = self.uninstall(&plan.game, &plan.mod_key)?;
         let m = self.apply(plan, now).map_err(|e| {
             format!("The old version was removed, but the new one didn't install: {e}")
         })?;
+        if let Some(before) = before {
+            // The install stands either way; this only keeps the load order.
+            let _ = keep_order(&dir, &before);
+        }
         Ok((removed, m))
     }
 }
@@ -834,6 +856,7 @@ fn undo(dir: &Path, m: &Manifest) -> Result<Removal, String> {
         let _ = checked_rel(&m.root, d)?;
     }
     let r = removal(m);
+    undo_plugins(dir, &r.kept)?;
     for w in &m.files {
         let rel = checked_rel(&m.root, &w.to)?;
         let dest = m.root.join(&rel);
@@ -884,6 +907,302 @@ fn undo(dir: &Path, m: &Manifest) -> Result<Removal, String> {
     }
     std::fs::remove_dir_all(dir).map_err(io("remove", dir))?;
     Ok(r)
+}
+
+// ------------------------------------------------------------ plugins.txt
+
+/// What one install changed in a Bethesda game's `plugins.txt`, kept beside
+/// its manifest.
+const PLUGINS_RECORD: &str = "plugins.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Enabled {
+    list: PathBuf,
+    /// There was no list before this install.
+    made: bool,
+    /// The list didn't end in a line break, so one was added.
+    joined: bool,
+    /// Each plugin enabled, and the line it had when it was listed but off.
+    plugins: Vec<(String, Option<String>)>,
+}
+
+/// The plugins a Bethesda game loads only when `plugins.txt` enables them:
+/// `.esm`, `.esl` and `.esp` files at the top of `Data`, masters first.
+fn plugins_in<'f>(game: &str, files: impl Iterator<Item = &'f str>) -> Vec<String> {
+    if layout(game) != Some(Layout::Data) {
+        return Vec::new();
+    }
+    let rank = |f: &str| {
+        let low = f.to_ascii_lowercase();
+        if low.contains('/') || low.contains(['\r', '\n']) {
+            None
+        } else if low.ends_with(".esm") || low.ends_with(".esl") {
+            Some(0)
+        } else if low.ends_with(".esp") {
+            Some(1)
+        } else {
+            None
+        }
+    };
+    let mut out: Vec<(u8, String)> = files
+        .filter_map(|f| Some((rank(f)?, f.to_string())))
+        .collect();
+    out.sort_by_key(|(r, _)| *r);
+    out.into_iter().map(|(_, f)| f).collect()
+}
+
+/// `dir/name`, in whatever letter case it already has there.
+fn child_any_case(dir: &Path, name: &str) -> PathBuf {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+        .map_or_else(|| dir.join(name), |e| e.path())
+}
+
+/// The `plugins.txt` of the Bethesda game whose `Data` folder is `root`,
+/// for a game in a Steam library. `local` is Windows' local app data;
+/// without it the list is in the game's Proton prefix.
+fn plugin_list_in(game: &str, root: &Path, local: Option<&Path>) -> Option<PathBuf> {
+    let folder = match game {
+        "skyrimse" => "Skyrim Special Edition",
+        "fallout4" => "Fallout4",
+        "starfield" => "Starfield",
+        _ => return None,
+    };
+    let common = root.parent()?.parent()?;
+    let steamapps = common.parent()?;
+    let named = |p: &Path, n: &str| p.file_name().is_some_and(|f| lower(f) == n);
+    if !named(common, "common") || !named(steamapps, "steamapps") {
+        return None;
+    }
+    let local = match local {
+        Some(l) => l.to_path_buf(),
+        None => {
+            let id = super::allowlist::by_id(game)?.steam_app_id?;
+            let prefix = [
+                "compatdata",
+                &id.to_string(),
+                "pfx",
+                "drive_c",
+                "users",
+                "steamuser",
+                "AppData",
+                "Local",
+            ];
+            prefix
+                .iter()
+                .fold(steamapps.to_path_buf(), |p, c| p.join(c))
+        }
+    };
+    local
+        .is_dir()
+        .then(|| child_any_case(&child_any_case(&local, folder), "Plugins.txt"))
+}
+
+fn plugin_list(game: &str, root: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        plugin_list_in(game, root, Some(&local))
+    } else {
+        plugin_list_in(game, root, None)
+    }
+}
+
+/// The plugins an install will enable in the game's `plugins.txt`.
+pub fn plugins_to_enable(plan: &Plan) -> Vec<String> {
+    let plugins = plugins_in(&plan.game, plan.files.iter().map(|f| f.to.as_str()));
+    if plugins.is_empty() || plugin_list(&plan.game, &plan.root).is_none() {
+        return Vec::new();
+    }
+    plugins
+}
+
+/// Whether the plan has plugins but nowhere to enable them yet.
+pub fn plugins_left_off(plan: &Plan) -> bool {
+    !plugins_in(&plan.game, plan.files.iter().map(|f| f.to.as_str())).is_empty()
+        && plugin_list(&plan.game, &plan.root).is_none()
+}
+
+fn link_at(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| is_link(path, &m))
+}
+
+/// The list's bytes, one char per byte so any encoding survives. `None`
+/// when there is no list.
+fn read_list(path: &Path) -> Result<Option<String>, String> {
+    if link_at(path) || path.parent().is_some_and(link_at) {
+        return Err(format!(
+            "{} goes through a link, so Nyx Agent won't write it.",
+            path.display()
+        ));
+    }
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(latin1(&b))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io("read", path)(e)),
+    }
+}
+
+fn latin1(b: &[u8]) -> String {
+    b.iter().map(|&c| char::from(c)).collect()
+}
+
+fn write_list(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(io("create", dir))?;
+    }
+    let tmp = path.with_file_name(".plugins.txt.loadout-tmp");
+    if link_at(&tmp) {
+        return Err(format!(
+            "{} goes through a link, so Nyx Agent won't write it.",
+            tmp.display()
+        ));
+    }
+    let bytes: Vec<u8> = text.chars().map(|c| c as u8).collect();
+    std::fs::write(&tmp, bytes)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Couldn't write {}: {e}", path.display())
+        })
+}
+
+/// Whether a line of the list names `plugin`, and if so whether it's on.
+fn lists(line: &str, plugin: &str) -> Option<bool> {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    let (on, name) = match line.strip_prefix('*') {
+        Some(n) => (true, n.trim()),
+        None => (false, line),
+    };
+    name.eq_ignore_ascii_case(&latin1(plugin.as_bytes()))
+        .then_some(on)
+}
+
+fn line_end(line: &str) -> &str {
+    &line[line.trim_end_matches(['\r', '\n']).len()..]
+}
+
+/// Work out and record the change to the list. Returns the new text.
+fn plan_plugins(
+    plan: &Plan,
+    dir: &Path,
+    list: PathBuf,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let plugins = plugins_in(&plan.game, plan.files.iter().map(|f| f.to.as_str()));
+    if plugins.is_empty() {
+        return Ok(None);
+    }
+    let before = read_list(&list)?;
+    let text = before.clone().unwrap_or_default();
+    let eol = if text.contains('\n') && !text.contains("\r\n") {
+        "\n"
+    } else {
+        "\r\n"
+    };
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    let mut rec = Enabled {
+        list,
+        made: before.is_none(),
+        joined: false,
+        plugins: Vec::new(),
+    };
+    for p in plugins {
+        let on = format!("*{}", latin1(p.as_bytes()));
+        let found = lines
+            .iter()
+            .enumerate()
+            .find_map(|(i, l)| lists(l, &p).map(|state| (i, state)));
+        match found {
+            Some((_, true)) => {}
+            Some((i, false)) => {
+                let end = line_end(&lines[i]).to_string();
+                let was = lines[i][..lines[i].len() - end.len()].to_string();
+                lines[i] = format!("{on}{end}");
+                rec.plugins.push((p, Some(was)));
+            }
+            None => {
+                if let Some(last) = lines.last_mut().filter(|l| !l.ends_with('\n')) {
+                    last.push_str(eol);
+                    rec.joined = true;
+                }
+                lines.push(format!("{on}{eol}"));
+                rec.plugins.push((p, None));
+            }
+        }
+    }
+    if rec.plugins.is_empty() {
+        return Ok(None);
+    }
+    let path = dir.join(PLUGINS_RECORD);
+    let json = serde_json::to_vec_pretty(&rec).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(io("write", &path))?;
+    Ok(Some((rec.list, lines.concat())))
+}
+
+fn enabled_in(dir: &Path) -> Option<Enabled> {
+    serde_json::from_slice(&std::fs::read(dir.join(PLUGINS_RECORD)).ok()?).ok()
+}
+
+/// After an update that left the same plugins on, put the list back in the
+/// order it had before.
+fn keep_order(dir: &Path, before: &str) -> Result<(), String> {
+    let Some(rec) = enabled_in(dir) else {
+        return Ok(());
+    };
+    let Some(now) = read_list(&rec.list)? else {
+        return Ok(());
+    };
+    let sorted = |t: &str| {
+        let mut l: Vec<String> = t.lines().map(|l| l.trim().to_string()).collect();
+        l.sort();
+        l
+    };
+    if now != before && sorted(&now) == sorted(before) {
+        write_list(&rec.list, before)?;
+    }
+    Ok(())
+}
+
+/// Take this install's plugins back out of the list. Other lines stay as
+/// they are now, and so does a plugin whose file was kept.
+fn undo_plugins(dir: &Path, kept: &[String]) -> Result<(), String> {
+    let Some(rec) = enabled_in(dir) else {
+        return Ok(());
+    };
+    let Some(text) = read_list(&rec.list)? else {
+        return Ok(());
+    };
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        let hit = rec
+            .plugins
+            .iter()
+            .find(|(p, _)| !kept.contains(p) && lists(line, p).is_some());
+        match hit {
+            None => out.push_str(line),
+            Some((_, Some(was))) => {
+                out.push_str(was);
+                out.push_str(line_end(line));
+            }
+            Some((_, None)) => {}
+        }
+    }
+    if out == text {
+        return Ok(());
+    }
+    if rec.made && out.is_empty() {
+        return std::fs::remove_file(&rec.list).map_err(io("remove", &rec.list));
+    }
+    if rec.joined {
+        let cut = out.len() - line_end(&out).len();
+        out.truncate(cut);
+    }
+    write_list(&rec.list, &out)
 }
 
 /// Finish what a crash left: an install part-way is rolled back, an
@@ -1462,5 +1781,95 @@ mod tests {
         assert!(lines[0].contains("Couldn't tidy up"), "{lines:?}");
         assert!(load(&mdir).is_some());
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep-outside");
+    }
+
+    #[test]
+    fn an_installed_plugin_is_enabled_and_uninstall_restores_the_list() {
+        let r = rig("mods-plugins");
+        let list = r.config.with_file_name("Plugins.txt");
+        let mut inst = Installer::new(&r.config, &idle);
+        inst.plugins = Some(list.clone());
+        for (before, after) in [
+            (
+                "# header\r\n*Other.esp\r\n",
+                "# header\r\n*Other.esp\r\n*BetterSky.esp\r\n",
+            ),
+            ("*Other.esp", "*Other.esp\r\n*BetterSky.esp\r\n"),
+            (
+                "bettersky.esp\n*Other.esp\n",
+                "*BetterSky.esp\n*Other.esp\n",
+            ),
+            ("*BetterSky.esp\r\n", "*BetterSky.esp\r\n"),
+        ] {
+            std::fs::write(&list, before).unwrap();
+            inst.apply(&sky_plan(&r, "nexus:1"), 1).unwrap();
+            assert_eq!(std::fs::read_to_string(&list).unwrap(), after);
+            inst.uninstall("skyrimse", "nexus:1").unwrap();
+            assert_eq!(std::fs::read_to_string(&list).unwrap(), before);
+        }
+
+        // No list yet: one is made, and goes again.
+        std::fs::remove_file(&list).unwrap();
+        inst.apply(&sky_plan(&r, "nexus:1"), 1).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            "*BetterSky.esp\r\n"
+        );
+        inst.uninstall("skyrimse", "nexus:1").unwrap();
+        assert!(!list.exists());
+
+        // A line added since stays.
+        std::fs::write(&list, "*A.esp\r\n").unwrap();
+        inst.apply(&sky_plan(&r, "nexus:1"), 1).unwrap();
+        std::fs::write(&list, "*A.esp\r\n*BetterSky.esp\r\n*B.esp\r\n").unwrap();
+        inst.update(&sky_plan(&r, "nexus:1"), 2).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            "*A.esp\r\n*BetterSky.esp\r\n*B.esp\r\n"
+        );
+        inst.uninstall("skyrimse", "nexus:1").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            "*A.esp\r\n*B.esp\r\n"
+        );
+
+        // A failed install leaves the list alone.
+        inst.fail_after = Some(1);
+        assert!(inst.apply(&sky_plan(&r, "nexus:1"), 1).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            "*A.esp\r\n*B.esp\r\n"
+        );
+    }
+
+    #[test]
+    fn the_plugin_list_is_found_for_steam_installs() {
+        let base = temp_config("mods-plugin-list");
+        let apps = base.join("steamapps");
+        let root = apps.join("common").join("Skyrim").join("Data");
+        assert_eq!(plugin_list_in("skyrimse", &root, None), None);
+        let proton = apps.join("compatdata/489830/pfx/drive_c/users/steamuser/AppData/Local");
+        std::fs::create_dir_all(proton.join("Skyrim Special Edition")).unwrap();
+        let listed = proton.join("Skyrim Special Edition").join("plugins.txt");
+        std::fs::write(&listed, "").unwrap();
+        assert_eq!(plugin_list_in("skyrimse", &root, None), Some(listed));
+        let local = base.join("Local");
+        std::fs::create_dir_all(&local).unwrap();
+        assert_eq!(
+            plugin_list_in("fallout4", &root, Some(&local)),
+            Some(local.join("Fallout4").join("Plugins.txt"))
+        );
+        assert_eq!(
+            plugin_list_in("skyrimse", &base.join("Data"), Some(&local)),
+            None
+        );
+        assert_eq!(
+            plugins_in(
+                "starfield",
+                ["b.esp", "a.ESM", "docs/c.esp", "d.ba2"].into_iter()
+            ),
+            ["a.ESM", "b.esp"]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

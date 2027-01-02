@@ -154,6 +154,25 @@ pub struct ModFile {
     pub uploaded: u64,
 }
 
+/// The name to show for a file. A `file_name` with a `/` is a storage key,
+/// so the file's own `name`, or else `fallback`, stands in for it.
+pub fn shown_name<'a>(file_name: &'a str, name: &'a str, fallback: &'a str) -> &'a str {
+    if !file_name.contains('/') {
+        file_name
+    } else if !name.trim().is_empty() {
+        name.trim()
+    } else {
+        fallback
+    }
+}
+
+impl ModFile {
+    /// [`shown_name`] for this file.
+    pub fn shown_name<'a>(&'a self, fallback: &'a str) -> &'a str {
+        shown_name(&self.file_name, &self.name, fallback)
+    }
+}
+
 /// One page of results.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Page {

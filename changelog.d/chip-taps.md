@@ -1,0 +1,2 @@
+- Chat: tapping a suggestion built from what you are typing now replaces your draft instead of repeating it, and "Expand & send" is now "Expand this".
+- Chat: Alt+1–3 no longer answers a pending question in Chat while another page is open.

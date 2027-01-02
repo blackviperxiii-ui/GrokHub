@@ -221,6 +221,56 @@ impl ModClient {
             src.files(self.net.as_ref(), game, id)
         })
     }
+
+    /// A Minecraft mod's files with their loaders, only those `instance`
+    /// runs when it is known.
+    pub fn builds(
+        &self,
+        game_id: &str,
+        source: Source,
+        id: &str,
+        instance: Option<&modrinth::Instance>,
+        now_ms: u64,
+    ) -> Result<Vec<modrinth::Build>, SourceError> {
+        if source != Source::Modrinth {
+            let files = match instance {
+                // Asked for by version: the newest files alone may all be
+                // for other versions.
+                Some(i) if source == Source::CurseForge => {
+                    Self::key(game_id, source)?;
+                    let mut req = curseforge::files_request(id, self.keys.curseforge.as_deref())?;
+                    req.url = req.url.replace(
+                        "pageSize=20",
+                        &format!("gameVersion={}&pageSize=50", enc(&i.version)),
+                    );
+                    let key = format!("files|curseforge|{}|{id}", i.version);
+                    self.cached_or(&key, DETAIL_TTL_SECS, source, now_ms, || {
+                        curseforge::parse_files(id, &ok_body(self.net.send(&req)?)?)
+                    })?
+                    .value
+                }
+                _ => self.files(game_id, source, id, now_ms)?.value,
+            };
+            let mut builds: Vec<_> = files
+                .into_iter()
+                .map(modrinth::Build::from_tagged)
+                .filter(|b| instance.is_none_or(|i| i.runs(b)))
+                .collect();
+            if !builds.iter().any(|b| b.file.primary) {
+                if let Some(b) = builds.first_mut() {
+                    b.file.primary = true;
+                }
+            }
+            return Ok(builds);
+        }
+        Self::key(game_id, source)?;
+        let fits = instance.map(modrinth::Instance::label).unwrap_or_default();
+        let key = format!("builds|{fits}|{id}");
+        self.cached_or(&key, DETAIL_TTL_SECS, source, now_ms, || {
+            modrinth::builds(self.net.as_ref(), id, instance)
+        })
+        .map(|g| g.value)
+    }
 }
 
 #[cfg(test)]
