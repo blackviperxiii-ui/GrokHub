@@ -190,7 +190,15 @@ function measureInPage() {
       });
     }
     // Chat and Library scroll columns inside the page, beside a side panel.
-    const host = pageContainer.matches(".chat-frame, .library")
+    // So does the two-pane Slicer, whose inspector must still scroll.
+    const studio = pageContainer.matches('.print-lab:is([data-studio="wide"], [data-studio="rail"])');
+    if (studio) {
+      const pane = pageContainer.querySelector(".studio-scroll");
+      if (!pane || !/auto|scroll/.test(getComputedStyle(pane).overflowY) || pane.clientHeight === 0) {
+        issues.push({ rule: "scrollbar-edge", element: ".studio-scroll", detail: "the Slicer inspector does not scroll" });
+      }
+    }
+    const host = studio || pageContainer.matches(".chat-frame, .library")
       ? null
       : pageContainer.querySelector(".settings-pane, .mods-main") ||
         (pageContainer.matches(".mods") ? null : pageContainer);
