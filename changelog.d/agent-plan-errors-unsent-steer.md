@@ -1,0 +1,1 @@
+- Chat: the agent plan now shows an error when Mark done fails to save, and keeps unsent Steer instructions with Copy and Dismiss when a helper stops before you send them.
