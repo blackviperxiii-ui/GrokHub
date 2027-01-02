@@ -1,0 +1,32 @@
+{
+  "about": "An explain ask keeps the editing and shell tools.",
+  "area": "loop",
+  "finding": "B9",
+  "fix": "F10",
+  "recorded": "fail",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "Explain how this codebase is structured",
+      "steps": [
+        {
+          "read": "a.go"
+        }
+      ],
+      "reply": "One package with Add."
+    }
+  ],
+  "expect": [
+    {
+      "tools": [
+        "write",
+        "run_terminal_command"
+      ]
+    },
+    {
+      "prompt_lacks": [
+        "answer in a sentence or two"
+      ]
+    }
+  ]
+}

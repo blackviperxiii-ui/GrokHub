@@ -1,0 +1,50 @@
+{
+  "about": "Output read from a background command arrives once.",
+  "area": "helpers",
+  "finding": "B26",
+  "fix": "F16",
+  "recorded": "fail",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "sh": "go run ./slow",
+          "args": {
+            "is_background": true
+          }
+        },
+        {
+          "call": "get_command_or_subagent_output",
+          "args": {
+            "task_id": "{{task}}",
+            "timeout_ms": 10000
+          },
+          "capture": {
+            "task": "task id: (\\S+)"
+          }
+        },
+        {
+          "read": "README.md"
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "output": {
+        "step": 1,
+        "has": [
+          "SLOWDONE"
+        ]
+      }
+    },
+    {
+      "count": {
+        "text": "SLOWDONE",
+        "is": 1
+      }
+    }
+  ]
+}

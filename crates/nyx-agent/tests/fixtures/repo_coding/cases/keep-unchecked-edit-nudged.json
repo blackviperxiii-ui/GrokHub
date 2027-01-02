@@ -1,0 +1,28 @@
+{
+  "about": "An edit nothing checked is not accepted silently.",
+  "area": "finish",
+  "recorded": "pass",
+  "files": {
+    "a.go": "package ex\n\nfunc Add(a, b int) int { return a - b }\n"
+  },
+  "turns": [
+    {
+      "ask": "Fix the bug in a.go so the tests pass.",
+      "steps": [
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        }
+      ],
+      "reply": "Add now sums its arguments and the tests pass."
+    }
+  ],
+  "expect": [
+    {
+      "clean": false
+    }
+  ]
+}

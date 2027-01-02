@@ -1,0 +1,80 @@
+{
+  "go": {
+    "files": {
+      "go.mod": "module ex\n\ngo 1.21\n",
+      "a.go": "package ex\n\nfunc Add(a, b int) int { return a - b }\n",
+      "a_test.go": "package ex\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(2, 3) != 5 {\n\t\tt.Fatal(\"wrong result\")\n\t}\n}\n",
+      "README.md": "# calc\n"
+    },
+    "checks": [
+      {
+        "tool": "go",
+        "file": "a.go",
+        "broken": [
+          "a - b",
+          "a * b"
+        ],
+        "name": "TestAdd"
+      }
+    ]
+  },
+  "go-ok": {
+    "files": {
+      "go.mod": "module ex\n\ngo 1.21\n",
+      "a.go": "package ex\n\nfunc Add(a, b int) int { return a + b }\n",
+      "a_test.go": "package ex\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(2, 3) != 5 {\n\t\tt.Fatal(\"wrong result\")\n\t}\n}\n",
+      "README.md": "# calc\n"
+    },
+    "checks": [
+      {
+        "tool": "go",
+        "file": "a.go",
+        "broken": [
+          "a - b",
+          "a * b"
+        ],
+        "name": "TestAdd"
+      }
+    ]
+  },
+  "rust": {
+    "files": {
+      "Cargo.toml": "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+      "src/lib.rs": "pub fn add(a: i32, b: i32) -> i32 { a - b }\n\n#[test]\nfn adds() { assert_eq!(add(2, 3), 5); }\n"
+    },
+    "checks": [
+      {
+        "tool": "cargo",
+        "file": "src/lib.rs",
+        "broken": [
+          "a - b",
+          "a * b"
+        ],
+        "name": "adds"
+      }
+    ]
+  },
+  "node": {
+    "files": {
+      "package.json": "{\"name\": \"app\", \"version\": \"1.0.0\", \"scripts\": {\"test\": \"node --test\"}}\n",
+      "a.js": "exports.add = (a, b) => a - b;\n"
+    },
+    "checks": [
+      {
+        "tool": "npm",
+        "file": "a.js",
+        "broken": [
+          "a - b",
+          "a * b"
+        ],
+        "name": "adds"
+      }
+    ]
+  },
+  "text": {
+    "files": {
+      "README.md": "# notes\n"
+    },
+    "checks": []
+  }
+}

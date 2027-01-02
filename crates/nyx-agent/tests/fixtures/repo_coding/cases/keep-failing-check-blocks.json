@@ -1,0 +1,35 @@
+{
+  "about": "A failing automatic check sends the model back.",
+  "area": "verify",
+  "recorded": "pass",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a * b"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "tests": {
+        "min": 1
+      }
+    },
+    {
+      "extra_calls": {
+        "min": 1
+      }
+    },
+    {
+      "clean": false
+    }
+  ]
+}

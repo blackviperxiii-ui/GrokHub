@@ -1,0 +1,41 @@
+{
+  "about": "Clipped project rules say they were cut.",
+  "area": "hints",
+  "finding": "B19",
+  "fix": "F14",
+  "recorded": "fail",
+  "repo": "text",
+  "generate": [
+    {
+      "path": "AGENTS.md",
+      "line": "- rule {j} keep things tidy and tested always\n",
+      "lines": 2000,
+      "tail": "TAILRULE\n"
+    }
+  ],
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": []
+    }
+  ],
+  "expect": [
+    {
+      "prompt_has": [
+        "rule 3 keep"
+      ]
+    },
+    {
+      "prompt_after": {
+        "mark": "keep things tidy and tested always",
+        "any": [
+          "AGENTS.md",
+          "truncat",
+          "clipped",
+          "cut off",
+          "omitted"
+        ]
+      }
+    }
+  ]
+}

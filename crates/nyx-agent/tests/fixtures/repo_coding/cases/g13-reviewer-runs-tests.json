@@ -1,0 +1,57 @@
+{
+  "about": "A review helper can run the project's tests.",
+  "area": "helpers",
+  "finding": "G13",
+  "fix": "C13",
+  "recorded": "fail",
+  "repo": "go",
+  "dirty": {
+    "a.go": "package ex\n\nfunc Add(a, b int) int { return a + b }\n"
+  },
+  "helper": {
+    "steps": [
+      {
+        "sh": "go test ./..."
+      },
+      {
+        "call": "report_findings",
+        "args": {
+          "findings": [
+            {
+              "severity": "info",
+              "text": "Tests pass."
+            }
+          ]
+        }
+      }
+    ],
+    "reply": "Reviewed."
+  },
+  "turns": [
+    {
+      "ask": "Refactor the entire authentication module across all services, migrate every caller to the new API, add integration tests, and update the documentation",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "review",
+            "prompt": "Review the change",
+            "description": "look"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "helpers": {
+        "min": 1
+      }
+    },
+    {
+      "tests": {
+        "min": 1
+      }
+    }
+  ]
+}

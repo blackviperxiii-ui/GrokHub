@@ -1,0 +1,48 @@
+{
+  "about": "A later failing run clears an earlier pass.",
+  "area": "verify",
+  "finding": "B10",
+  "fix": "F5",
+  "recorded": "fail",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        },
+        {
+          "sh": "go test ./..."
+        },
+        {
+          "touch": [
+            "a.go",
+            "package ex\n\nfunc Add(a, b int) int { return a - b }\n"
+          ]
+        },
+        {
+          "sh": "go test -count=1 ./..."
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "either": [
+        {
+          "tests": {
+            "min": 3
+          }
+        },
+        {
+          "clean": false
+        }
+      ]
+    }
+  ]
+}
