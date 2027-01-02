@@ -18,19 +18,19 @@ Recommendation rule: **adopt** only if cost per solved task falls and success de
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | baseline (switches off) | 100.00% (22/22) | 8939.36 | — | 470285 | 274359 | 98.67% | 24981 | 2.45 | 0.31 | — | — |
 | R3 tool-output summaries | 100.00% (22/22) | 8939.36 | 0 | 470285 | 274359 | 98.67% | 24981 | 2.45 | 0.31 | yes | spike |
-| R4 deferred tools | 100.00% (22/22) | 7728.36 | -1211 (-13.55%) | 406102 | 236818 | 98.47% | 20226 | 2.45 | 0.31 | yes | adopt |
+| R4 deferred tools | 100.00% (22/22) | 7711.36 | -1228 (-13.74%) | 405201 | 236291 | 98.46% | 20160 | 2.45 | 0.31 | yes | adopt |
 | R5 batched read-only | 100.00% (22/22) | 8939.36 | 0 | 470285 | 274359 | 98.67% | 24981 | 2.45 | 0.31 | yes | spike |
 | prompt diet (lean prompt, sparse line numbers) | 100.00% (22/22) | 8180.36 | -759 (-8.49%) | 430058 | 250830 | 98.55% | 24981 | 2.45 | 0.31 | yes | adopt |
-| all on | 100.00% (22/22) | 7728.36 | -1211 (-13.55%) | 406102 | 236818 | 98.47% | 20226 | 2.45 | 0.31 | yes | adopt |
+| all on | 100.00% (22/22) | 7711.36 | -1228 (-13.74%) | 405201 | 236291 | 98.46% | 20160 | 2.45 | 0.31 | yes | adopt |
 
 ## Per-technique notes
 
 - **baseline (switches off)**: 22/22 success, 54 model calls, 470285 input tokens of which 274359 cached (98.67% prefix-stable), 24981 schema bytes per request, cost/solved 8939.36.
 - **R3 tool-output summaries**: **spike** (Δ cost/solved 0). no request byte, call or schema change on this fixture set. Fixture tool outputs are a few bytes, below the size that triggers a summary.
-- **R4 deferred tools**: **adopt** (Δ cost/solved -1211 (-13.55%)). input tokens 470285 → 406102; prefix-stable 98.67% → 98.47%; schema bytes/request 24981 → 20226
+- **R4 deferred tools**: **adopt** (Δ cost/solved -1228 (-13.74%)). input tokens 470285 → 405201; prefix-stable 98.67% → 98.46%; schema bytes/request 24981 → 20160
 - **R5 batched read-only**: **spike** (Δ cost/solved 0). no request byte, call or schema change on this fixture set. R5 runs consecutive read-only calls from one reply in parallel; the model still decides how many calls a reply holds, so requests and model calls stay the same and only wall time (not measured here) can move.
 - **prompt diet (lean prompt, sparse line numbers)**: **adopt** (Δ cost/solved -759 (-8.49%)). input tokens 470285 → 430058; prefix-stable 98.67% → 98.55%
-- **all on**: **adopt** (Δ cost/solved -1211 (-13.55%)). input tokens 470285 → 406102; prefix-stable 98.67% → 98.47%; schema bytes/request 24981 → 20226
+- **all on**: **adopt** (Δ cost/solved -1228 (-13.74%)). input tokens 470285 → 405201; prefix-stable 98.67% → 98.46%; schema bytes/request 24981 → 20160
 
 ## Verdict
 
