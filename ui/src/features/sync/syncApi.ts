@@ -151,6 +151,7 @@ export interface SyncConflictCopy {
   kind: "skill" | "amr_node" | "memory_doc" | "workboard_card" | "routine" | string;
   itemId: string;
   title: string;
+  currentBody?: string;
   otherBody: string;
   otherHash: string;
   otherDevice: string;

@@ -9,6 +9,7 @@ import { splitSources } from "../../replySources";
 import { SourceChips } from "../../SourceChips";
 import { Loading } from "../loading/Loading";
 import { LongReplyToggle } from "./LongReply";
+import "./ChatMessageFit.css";
 
 const MessageActionBar = lazy(() =>
   import("./EmojiPicker").then((m) => ({ default: m.MessageActionBar })),

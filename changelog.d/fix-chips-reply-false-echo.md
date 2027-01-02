@@ -1,0 +1,1 @@
+- Strip hidden `<chips>` trailers before running the Chat context-echo and honesty checks, and reset stream filters when a draft is dropped so valid replies with follow-up chips show and save once while real echoes still retry and fall back cleanly.

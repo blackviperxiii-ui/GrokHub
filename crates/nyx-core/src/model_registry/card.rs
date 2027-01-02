@@ -28,7 +28,8 @@ pub fn fill(meta: &mut ModelMeta, sources: &[SourceKind]) {
     if meta.card.route.is_none() {
         meta.card.route = Some(route_for(&meta.id, sources));
     }
-    let Some(p) = builtin::get(&meta.id) else {
+    let grok5 = super::grok5::is_row(meta);
+    let Some(p) = builtin::get(if grok5 { super::grok5::ID } else { &meta.id }) else {
         return;
     };
     let xai_api_placeholder = sources.contains(&SourceKind::XaiApi) && meta.is_placeholder();
@@ -38,6 +39,21 @@ pub fn fill(meta: &mut ModelMeta, sources: &[SourceKind]) {
         sources.contains(&SourceKind::ChatGptPlan),
         xai_api_placeholder,
     );
+    if grok5 && !xai_api_placeholder {
+        // xAI's listing names no output limit; the published one stands in.
+        take(&mut meta.max_output, &p.max_output, false);
+        // A capability the listing turns off takes its prior with it.
+        if meta.tool_calling == Some(false) {
+            meta.card.caps.tools = Some(0);
+        }
+        if meta
+            .input_modalities
+            .as_ref()
+            .is_some_and(|m| !m.iter().any(|x| x.eq_ignore_ascii_case("image")))
+        {
+            meta.card.caps.vision = Some(0);
+        }
+    }
 }
 
 fn fill_from(meta: &mut ModelMeta, p: &Profile, plan_included: bool, xai_api_placeholder: bool) {

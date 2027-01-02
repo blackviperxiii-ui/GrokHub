@@ -307,6 +307,13 @@ pub fn note_failure(config_dir: &Path, provider_or_model: &str, now_ms: u64) {
     if super::local::is_local(provider_or_model) {
         return;
     }
+    // A refused Grok 5 beta call says nothing about the other xAI models.
+    if nyx_core::model_registry::grok5::is_grok5(provider_or_model)
+        && nyx_core::model_registry::grok5::state(&super::live::snapshot(config_dir).0)
+            == Some(nyx_core::model_registry::ModelState::NotInPlan)
+    {
+        return;
+    }
     let key = normalize_provider(provider_or_model);
     if key.is_empty() {
         return;

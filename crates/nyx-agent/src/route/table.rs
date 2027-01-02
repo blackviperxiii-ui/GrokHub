@@ -523,6 +523,12 @@ fn row_effort(
         // No effort menu: it can't reach High, so it never prepares a hard action.
         return (class != ladder::PREPARE_HARD).then_some(None);
     };
+    if nyx_core::model_registry::grok5::is_in(reg, model) {
+        let menu = nyx_core::model_registry::grok5::menu(&menu);
+        let start = super::grok5_rung(band.start, &menu);
+        let picked = ladder::clamp(start, &menu, Move::Start, band.floor)?;
+        return (ladder::rung(&picked)? >= band.floor).then_some(Some(picked));
+    }
     let picked = ladder::clamp(band.start, &menu, Move::Start, band.floor)?;
     let r = ladder::rung(&picked)?;
     if r < band.floor {

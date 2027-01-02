@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   getSyncStatus,
   subscribeSyncStatus,
@@ -6,6 +6,9 @@ import {
   type SyncStatusSnapshot,
 } from "./syncApi";
 import "./Sync.css";
+import "./SyncConflictStatus.css";
+
+export type SyncChipPhase = "loading" | "ready" | "error";
 
 const STATE_LABELS: Record<GlobalSyncState, string> = {
   not_paired: "Not paired",
@@ -17,8 +20,13 @@ const STATE_LABELS: Record<GlobalSyncState, string> = {
   attention_needed: "Attention needed",
 };
 
-export function syncChipText(snapshot: SyncStatusSnapshot | null): string {
-  if (!snapshot) return STATE_LABELS.not_paired;
+export function syncChipText(
+  snapshot: SyncStatusSnapshot | null,
+  phase: SyncChipPhase = snapshot ? "ready" : "loading",
+): string {
+  if (!snapshot) {
+    return phase === "error" ? "Sync status unavailable" : "Checking sync…";
+  }
   const pending =
     snapshot.pendingOutboundTotal + snapshot.pendingInboundTotal + snapshot.pendingBlobsTotal;
   switch (snapshot.globalState) {
@@ -50,28 +58,44 @@ export function SyncStatusChip({
   onOpenDevices: () => void;
 }) {
   const [snapshot, setSnapshot] = useState<SyncStatusSnapshot | null>(null);
+  const [phase, setPhase] = useState<SyncChipPhase>("loading");
+  const versionRef = useRef(0);
 
   useEffect(() => {
     if (remote) return;
     let live = true;
-    const load = () => {
-      Promise.resolve()
-        .then(() => getSyncStatus())
-        .then(
-          (next) => {
-            if (live && next) setSnapshot(next);
-          },
-          () => {
-            if (live) setSnapshot(null);
-          },
-        );
-    };
-    load();
+    const loadVersion = ++versionRef.current;
+
+    let req: Promise<SyncStatusSnapshot>;
+    try {
+      req = Promise.resolve(getSyncStatus());
+    } catch (err) {
+      req = Promise.reject(err);
+    }
+    req.then(
+      (next) => {
+        if (!live || loadVersion < versionRef.current) return;
+        if (next) {
+          setSnapshot(next);
+          setPhase("ready");
+        } else {
+          setPhase("error");
+        }
+      },
+      () => {
+        if (!live || loadVersion < versionRef.current) return;
+        setPhase("error");
+      },
+    );
+
     let unlisten: (() => void) | undefined;
     Promise.resolve()
       .then(() =>
         subscribeSyncStatus((next) => {
-          if (live && next) setSnapshot(next);
+          if (!live || !next) return;
+          versionRef.current += 1;
+          setSnapshot(next);
+          setPhase("ready");
         }),
       )
       .then(
@@ -81,21 +105,23 @@ export function SyncStatusChip({
         },
         () => {},
       );
+
     return () => {
       live = false;
+      versionRef.current += 1;
       unlisten?.();
     };
   }, [remote]);
 
   if (remote) return null;
 
-  const state: GlobalSyncState = snapshot?.globalState ?? "not_paired";
-  const label = syncChipText(snapshot);
+  const chipModifier = snapshot ? snapshot.globalState : phase;
+  const label = syncChipText(snapshot, phase);
 
   return (
     <button
       type="button"
-      className={`sync-chip sync-chip--${state}`}
+      className={`sync-chip sync-chip--${chipModifier}`}
       aria-label={`Sync status: ${label}`}
       title={`${label}. Open Devices & Sync.`}
       onClick={onOpenDevices}

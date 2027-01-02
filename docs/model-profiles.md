@@ -3,6 +3,7 @@
 The router starts every cloud model from a profile, so it doesn't have to learn each one from scratch. Live measurement then adjusts the priors as calls come in.
 
 - **Cloud models:** `crates/nyx-core/data/model_profiles.toml`, compiled into the app.
+- **Grok 5 beta:** `crates/nyx-core/data/model_profiles_grok5.toml`, loaded after that file with the same schema. It stores list prices, and its aliases come only from the account's own xAI listing.
 - **Local models:** `crates/nyx-core/data/local_catalog.toml` (skills and badges), updated through the signed catalog feed.
 
 ## What a row holds

@@ -175,7 +175,12 @@ export function Workboard({
     onMove: (index) => selectKind(kindOrder[index] ?? kind),
   });
   const [page, setPage] = useState<BoardPage | null>(null);
-  const { conflicts: syncConflicts, resolve: resolveSyncConflict } = useSyncConflicts();
+  const {
+    conflicts: syncConflicts,
+    error: syncConflictsError,
+    refresh: refreshSyncConflicts,
+    resolve: resolveSyncConflict,
+  } = useSyncConflicts();
   const [pick, setPick] = useState<WorkflowPick>(null);
   /** A card that was added but whose workflow did not start: Attach again. */
   const [reattach, setReattach] = useState<{ id: string; pick: NonNullable<WorkflowPick> } | null>(
@@ -720,6 +725,8 @@ export function Workboard({
                       key={card.id}
                       card={card}
                       syncConflict={findConflictForItem(syncConflicts, "workboard_card", card.id)}
+                      syncConflictRefreshError={syncConflictsError}
+                      onRetrySyncConflicts={refreshSyncConflicts}
                       onResolveSyncConflict={resolveSyncConflict}
                       lane={col.lane}
                       lanes={lanes}
@@ -1333,6 +1340,8 @@ type CardText = { title: string; detail: string };
 function BoardCardRow({
   card,
   syncConflict,
+  syncConflictRefreshError,
+  onRetrySyncConflicts,
   onResolveSyncConflict,
   lane,
   lanes,
@@ -1364,6 +1373,8 @@ function BoardCardRow({
 }: {
   card: BoardCard;
   syncConflict?: import("./features/sync/syncApi").SyncConflictCopy;
+  syncConflictRefreshError?: string | null;
+  onRetrySyncConflicts?: () => void;
   onResolveSyncConflict?: (conflictId: string, choice: import("./features/sync/syncApi").ConflictChoice) => Promise<void>;
   lane: BoardLane;
   lanes: Lanes;
@@ -1563,7 +1574,12 @@ function BoardCardRow({
               </span>
             )}
             {syncConflict && onResolveSyncConflict && (
-              <SyncConflictBadge conflict={syncConflict} onResolve={onResolveSyncConflict} />
+              <SyncConflictBadge
+                conflict={syncConflict}
+                refreshError={syncConflictRefreshError}
+                onRetryRefresh={onRetrySyncConflicts}
+                onResolve={onResolveSyncConflict}
+              />
             )}
             {meta.length > 0 && <span className="card-status">{meta.join(" · ")}</span>}
           </div>

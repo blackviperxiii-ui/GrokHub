@@ -1229,6 +1229,8 @@ fn asks_to_recall_context(user_lower: &str) -> bool {
 /// True when `reply` paraphrases the turn's system/environment/learned context
 /// instead of answering the user's latest message.
 pub fn is_prompt_paraphrase(reply: &str, user_text: &str, context_blocks: &[&str]) -> bool {
+    let (visible, _) = crate::chip_trailer::split_chip_trailer(reply);
+    let reply = visible.as_str();
     if reply.trim().is_empty() || user_text.trim().is_empty() {
         return false;
     }
@@ -2474,6 +2476,69 @@ mod tests {
             "You prefer PowerShell's HOST_CMD, Windows Updates and System File Checker.",
             "Remind me of my saved preferences.",
             &[sys_ctx]
+        ));
+    }
+
+    #[test]
+    fn prompt_paraphrase_ignores_hidden_chip_trailer_but_catches_real_echo_with_chips() {
+        let user_prompt = "how do I set up the backup drive?";
+        let rule_ctx = format!(
+            "It runs Windows, and the shell tool is Windows PowerShell. \
+             Windows Updates and System File Checker troubleshooting.\n{}",
+            crate::chip_trailer::CHIP_TRAILER_RULE
+        );
+        let valid = "Plug it in, then pick it in Settings.\n";
+        let valid_empty = format!("{valid}<chips>\n</chips>");
+        let valid_malformed = format!("{valid}<chips>\nask|Explain step two|Explain step two");
+        let valid_two = format!(
+            "{valid}<chips>\n\
+             ask|Explain the second step in more detail|Explain step two\n\
+             open|automations|See automations\n\
+             </chips>"
+        );
+        assert!(!is_prompt_paraphrase(valid, user_prompt, &[&rule_ctx]));
+        assert!(!is_prompt_paraphrase(
+            &valid_empty,
+            user_prompt,
+            &[&rule_ctx]
+        ));
+        assert!(!is_prompt_paraphrase(
+            &valid_malformed,
+            user_prompt,
+            &[&rule_ctx]
+        ));
+        assert!(!is_prompt_paraphrase(&valid_two, user_prompt, &[&rule_ctx]));
+
+        // Real context echo (Condition A opener and Condition B bare paraphrase)
+        // must still be caught even with a populated <chips> block carrying
+        // unrelated words that would dilute overlap if the trailer were counted.
+        let dilute_chips = "\n<chips>\n\
+            ask|alpha beta gamma delta epsilon zeta eta theta iota kappa|Alpha beta\n\
+            ask|lambda mu nu xi omicron pi rho sigma tau upsilon|Lambda mu\n\
+            open|printlab|Open Print Lab\n\
+            </chips>";
+        let echo_a = "I see what you've laid out regarding your environment. \
+            You prefer Windows PowerShell, Windows Updates and System File Checker.";
+        let echo_b = "Windows PowerShell runs on this setup, and Windows Updates plus System File Checker are ready.";
+        assert!(is_prompt_paraphrase(echo_a, user_prompt, &[&rule_ctx]));
+        assert!(is_prompt_paraphrase(
+            &format!("{echo_a}{dilute_chips}"),
+            user_prompt,
+            &[&rule_ctx]
+        ));
+        assert!(is_prompt_paraphrase(echo_b, user_prompt, &[&rule_ctx]));
+        assert!(is_prompt_paraphrase(
+            &format!("{echo_b}{dilute_chips}"),
+            user_prompt,
+            &[&rule_ctx]
+        ));
+
+        // Visible prose that actually recites CHIP_TRAILER_RULE outside <chips>
+        // tags is still caught.
+        assert!(is_prompt_paraphrase(
+            crate::chip_trailer::CHIP_TRAILER_RULE,
+            user_prompt,
+            &[&rule_ctx]
         ));
     }
 

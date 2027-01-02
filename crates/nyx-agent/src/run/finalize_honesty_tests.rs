@@ -688,3 +688,306 @@ fn only_a_persisted_preference_backs_a_memory_claim() {
         )
     );
 }
+
+struct CloudScriptClient {
+    turns: Mutex<VecDeque<ScriptTurn>>,
+    seen: Mutex<Vec<Vec<InputItem>>>,
+}
+
+impl CloudScriptClient {
+    fn new(turns: Vec<ScriptTurn>) -> Self {
+        Self {
+            turns: Mutex::new(turns.into()),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn seen_count(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+impl ModelClient for CloudScriptClient {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<TurnOutput, ClientError> {
+        self.seen.lock().unwrap().push(req.input.clone());
+        let next = self
+            .turns
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(ScriptTurn {
+                text: String::new(),
+                calls: Vec::new(),
+            });
+        if !next.text.is_empty() {
+            sink(StreamEvent::TextDelta(next.text.clone()));
+        }
+        Ok(TurnOutput {
+            text: next.text,
+            reasoning: String::new(),
+            reasoning_source: None,
+            reasoning_items: Vec::new(),
+            calls: next.calls,
+            usage: Usage::default(),
+            truncated: false,
+            truncate_reason: None,
+            sources: Vec::new(),
+            hosted: crate::client::HostedUsage::default(),
+            search_meta: None,
+        })
+    }
+}
+
+fn run_turn_with_model(
+    client: &dyn ModelClient,
+    model: &str,
+    ws: &std::path::Path,
+    conv: &str,
+    system: &str,
+    user_text: &str,
+) -> (LoopOut, Vec<LoopEvent>) {
+    let _on_device = crate::route::live::StepOnDeviceScope::preserve();
+    let mut history = vec![msg("user", user_text)];
+    let mut events = Vec::new();
+    let cancel = CancelToken::new();
+    let steer = SteerQueue::new();
+    let halt = NoHalt;
+    let permits = AllowPermits;
+    let out = run_loop(
+        &LoopIn {
+            client,
+            workspace: ws,
+            model,
+            effort: None,
+            system,
+            conversation_id: conv,
+            max_turns: 10,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &halt,
+            gate: Gate {
+                mode: PermMode::Auto,
+                readonly_session: false,
+                attended: true,
+                desktop: false,
+            },
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: crate::plan_run::PlanRunCtx::default(),
+        },
+        &mut history,
+        user_text,
+        None,
+        &mut |ev| events.push(ev),
+    );
+    (out, events)
+}
+
+#[test]
+fn valid_reply_with_chip_trailer_variants_never_triggers_echo_retry() {
+    let dir = temp_ws("valid-chips-variants");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("config"));
+    let system = format!(
+        "It runs Windows, and the shell tool is Windows PowerShell. \
+         Windows Updates and System File Checker notes.\n{}",
+        nyx_core::CHIP_TRAILER_RULE
+    );
+    let prompt = "how do I set up the backup drive?";
+    let cases = [
+        (
+            "none",
+            "Plug it in, then pick it in Settings.\n",
+            "Plug it in, then pick it in Settings.",
+        ),
+        (
+            "empty",
+            "Plug it in, then pick it in Settings.\n<chips>\n</chips>",
+            "Plug it in, then pick it in Settings.",
+        ),
+        (
+            "malformed",
+            "Plug it in, then pick it in Settings.\n<chips>\nask|Explain step two|Explain step two",
+            "Plug it in, then pick it in Settings.",
+        ),
+        (
+            "two",
+            "Plug it in, then pick it in Settings.\n<chips>\nask|Explain the second step in more detail|Explain step two\nopen|automations|See automations\n</chips>",
+            "Plug it in, then pick it in Settings.\n<chips>\nask|Explain the second step in more detail|Explain step two\nopen|automations|See automations\n</chips>",
+        ),
+    ];
+
+    for (label, reply, expected) in cases {
+        let conv = format!("honesty-chips-local-{label}");
+        let client = ScriptClient::new(vec![says(reply), says(reply)]);
+        let (out, events) = run_turn(&client, &dir, &conv, &system, prompt);
+        assert_eq!(out.stop, StopReason::EndTurn, "{label}");
+        assert!(!out.completion_failed, "{label}");
+        assert_eq!(client.seen_count(), 1, "{label}: must not retry");
+        assert!(
+            !events.iter().any(|e| matches!(e, LoopEvent::DraftDropped)),
+            "{label}: must not drop draft"
+        );
+        assert_eq!(visible_reply(&events), expected, "{label}");
+        crate::voice_session::forget(&conv);
+
+        let cloud_conv = format!("honesty-chips-cloud-{label}");
+        let cloud = CloudScriptClient::new(vec![says(reply), says(reply)]);
+        let (out_c, events_c) =
+            run_turn_with_model(&cloud, "grok-4", &dir, &cloud_conv, &system, prompt);
+        assert_eq!(out_c.stop, StopReason::EndTurn, "cloud-{label}");
+        assert!(!out_c.completion_failed, "cloud-{label}");
+        assert_eq!(cloud.seen_count(), 1, "cloud-{label}: must not retry");
+        assert!(
+            !events_c
+                .iter()
+                .any(|e| matches!(e, LoopEvent::DraftDropped)),
+            "cloud-{label}: must not drop draft"
+        );
+        assert_eq!(visible_reply(&events_c), expected, "cloud-{label}");
+        crate::voice_session::forget(&cloud_conv);
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn real_context_echo_with_chips_retries_and_keeps_clean_retry_or_fallback() {
+    let dir = temp_ws("echo-with-chips");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("config"));
+    let system = format!(
+        "It runs Windows, and the shell tool is Windows PowerShell. \
+         Windows Updates and System File Checker notes.\n{}",
+        nyx_core::CHIP_TRAILER_RULE
+    );
+    let prompt = "Tell me a fun idea for a desk organizer to print in red PLA";
+    let echo_with_chips = "Windows PowerShell runs on this setup, and Windows Updates plus System File Checker are ready.\n\
+        <chips>\n\
+        ask|alpha beta gamma delta epsilon zeta eta theta iota|Alpha beta\n\
+        open|settings|Open settings\n\
+        </chips>";
+    let clean_retry = "Print a modular hex desk organizer in red PLA.\n\
+        <chips>\n\
+        ask|Suggest wall thicknesses for the hex trays|Wall thickness\n\
+        </chips>";
+
+    // Case A: retry succeeds with chips -> keep Attempt 2 once.
+    let client_a = ScriptClient::new(vec![says(echo_with_chips), says(clean_retry)]);
+    let (out_a, events_a) = run_turn(&client_a, &dir, "honesty-echo-chip-a", &system, prompt);
+    assert_eq!(out_a.stop, StopReason::EndTurn);
+    assert!(!out_a.completion_failed);
+    assert_eq!(client_a.seen_count(), 2);
+    assert!(client_a
+        .seen_texts(1)
+        .iter()
+        .any(|t| t.contains(PARAPHRASE_RETRY_NOTE)));
+    assert_eq!(
+        events_a
+            .iter()
+            .filter(|e| matches!(e, LoopEvent::DraftDropped))
+            .count(),
+        1
+    );
+    assert_eq!(visible_reply(&events_a), clean_retry);
+    crate::voice_session::forget("honesty-echo-chip-a");
+
+    // Case B: retry repeats echo with chips on both local and cloud models -> fallback once.
+    let local_b = ScriptClient::new(vec![says(echo_with_chips), says(echo_with_chips)]);
+    let (out_b, events_b) = run_turn(&local_b, &dir, "honesty-echo-chip-local", &system, prompt);
+    assert_eq!(out_b.stop, StopReason::EndTurn);
+    assert!(out_b.completion_failed);
+    assert_eq!(local_b.seen_count(), 2);
+    assert_eq!(
+        events_b
+            .iter()
+            .filter(|e| matches!(e, LoopEvent::DraftDropped))
+            .count(),
+        2
+    );
+    let shown_b = visible_reply(&events_b);
+    assert!(shown_b.contains("couldn't put together a direct answer"));
+    assert!(!shown_b.contains("System File Checker"));
+    assert!(!shown_b.contains("<chips>"));
+    crate::voice_session::forget("honesty-echo-chip-local");
+
+    let cloud_b = CloudScriptClient::new(vec![says(echo_with_chips), says(echo_with_chips)]);
+    let (out_cb, events_cb) = run_turn_with_model(
+        &cloud_b,
+        "grok-4",
+        &dir,
+        "honesty-echo-chip-cloud",
+        &system,
+        prompt,
+    );
+    assert_eq!(out_cb.stop, StopReason::EndTurn);
+    assert!(out_cb.completion_failed);
+    assert_eq!(cloud_b.seen_count(), 2);
+    assert_eq!(
+        events_cb
+            .iter()
+            .filter(|e| matches!(e, LoopEvent::DraftDropped))
+            .count(),
+        2
+    );
+    let shown_cb = visible_reply(&events_cb);
+    assert!(shown_cb.contains("couldn't put together a direct answer"));
+    assert!(!shown_cb.contains("System File Checker"));
+    assert!(!shown_cb.contains("<chips>"));
+    crate::voice_session::forget("honesty-echo-chip-cloud");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn honesty_guards_ignore_hidden_chip_trailer_for_tool_failure_and_memory_claims() {
+    let dir = temp_ws("honesty-chips-guards");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("config"));
+
+    // All-failed tool turn where only the hidden chip trailer contains "not found"
+    // must still retry and replace rather than counting the chip as an admission.
+    let fake_admit = "Everything looks great and ready.\n\
+        <chips>\n\
+        ask|Check why the file was not found|Why missing\n\
+        </chips>";
+    let client_af = ScriptClient::new(vec![
+        calls("c1", "read_file", r#"{"target_file":"nope.stl"}"#),
+        says(fake_admit),
+        says(fake_admit),
+    ]);
+    let (out_af, events_af) = run_turn(&client_af, &dir, "honesty-chip-af", "", "inspect nope.stl");
+    assert_eq!(out_af.stop, StopReason::EndTurn);
+    assert!(out_af.completion_failed);
+    assert_eq!(client_af.seen_count(), 3);
+    let shown_af = visible_reply(&events_af);
+    assert!(shown_af.contains("The step I tried") && shown_af.contains("failed"));
+    assert!(!shown_af.contains("<chips>"));
+    crate::voice_session::forget("honesty-chip-af");
+
+    // Unbacked memory claim in prose with trailing chips must strip cleanly
+    // without leaking raw <chips> tags into the replacement.
+    let mem_with_chips = "The bracket STL is ready. I have logged these preferences.\n\
+        <chips>\n\
+        ask|Check the bracket dimensions|Check size\n\
+        </chips>";
+    let client_mem = ScriptClient::new(vec![says(mem_with_chips), says(mem_with_chips)]);
+    let (out_mem, events_mem) = run_turn(&client_mem, &dir, "honesty-chip-mem", "", "status?");
+    assert_eq!(out_mem.stop, StopReason::EndTurn);
+    assert_eq!(client_mem.seen_count(), 2);
+    assert_eq!(visible_reply(&events_mem), "The bracket STL is ready.");
+    crate::voice_session::forget("honesty-chip-mem");
+
+    let _ = std::fs::remove_dir_all(dir);
+}

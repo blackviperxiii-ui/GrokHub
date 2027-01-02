@@ -5337,7 +5337,7 @@ function ChatInner({
         {(nyx || cards || railTodos || railPlanSummary || railNeedsYou || railPrints) && (
           <RailProvider className="chat-side">
             {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
-            {!remote && planInSummary && showChatPlan && todoSummary.total > 0 && (
+            {railPlanSummary && (
               <section className="card side-glance todo-plan-card" aria-label="Agent plan">
                 <ChatPlanSummary
                   label={planSummaryLabel ?? "Agent plan"}

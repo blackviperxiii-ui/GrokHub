@@ -526,10 +526,11 @@ pub(super) fn handle_empty_reply(
                 .step_model
                 .as_deref()
                 .is_some_and(crate::route::local::is_local);
+        let (visible_reply, _) = nyx_core::split_chip_trailer(last_assistant);
         // (c) Paraphrase / context-echo guard
         let is_paraphrase = {
             let ctx_blocks = turn_context_blocks(input.system, history, state.ask_at);
-            nyx_core::is_prompt_paraphrase(last_assistant, user_text, &ctx_blocks)
+            nyx_core::is_prompt_paraphrase(&visible_reply, user_text, &ctx_blocks)
         };
         if is_paraphrase {
             if !state.paraphrase_retried && can_retry {
@@ -567,7 +568,7 @@ pub(super) fn handle_empty_reply(
             && local_turn
             && !state.heavy_skill_active
             && all_failed
-            && !crate::post_check::reply_admits_tool_failure(last_assistant)
+            && !crate::post_check::reply_admits_tool_failure(&visible_reply)
         {
             if !state.all_failed_retried && can_retry {
                 state.all_failed_retried = true;
@@ -590,7 +591,7 @@ pub(super) fn handle_empty_reply(
         // (d) Unbacked memory-claim guard
         if !honesty_replaced {
             if let Some(finding) =
-                crate::post_check::memory_claim(last_assistant, &kept.ran, kept.preference_saved)
+                crate::post_check::memory_claim(&visible_reply, &kept.ran, kept.preference_saved)
             {
                 if !state.memory_claim_retried && can_retry {
                     state.memory_claim_retried = true;
@@ -599,7 +600,7 @@ pub(super) fn handle_empty_reply(
                     history.push(cabin_note(&finding.detail));
                     return EmptyReplyOutcome::ContinueStep;
                 }
-                let stripped = crate::post_check::strip_memory_claim_sentences(last_assistant);
+                let stripped = crate::post_check::strip_memory_claim_sentences(&visible_reply);
                 let replacement = if !stripped.trim().is_empty() {
                     stripped
                 } else if all_failed {
