@@ -304,6 +304,15 @@ pub fn run_harness_behavior_eval() -> HarnessBehaviorReport {
     }
     let flat = wait_st.note_round_todos(1, 0);
     let reset = wait_st.note_round_todos(0, 1);
+    let mut work_st = StallTracker::default();
+    let steady = (0..12).all(|i| {
+        let body = ToolOutput::ok(format!("body {i}"));
+        let _ = work_st.note_call("read_file", &format!("{i}"), Did::Looked, &body);
+        work_st.note_working_round_todos(0, 1, 0).is_none()
+    });
+    let idle = (0..6)
+        .filter_map(|_| work_st.note_working_round_todos(0, 1, 0))
+        .count();
     push_case(
         &mut cases,
         "hb-17",
@@ -311,8 +320,10 @@ pub fn run_harness_behavior_eval() -> HarnessBehaviorReport {
         waited
             && matches!(flat, Some(RecoveryStep::RetryWithHint(_)))
             && reset.is_none()
-            && wait_st.rung() == 0,
-        "waits neutral, 6 flat rounds stall, completion resets",
+            && wait_st.rung() == 0
+            && steady
+            && idle == 1,
+        "waits neutral, 6 flat rounds stall, completion resets, new work holds the count",
     );
 
     // 18-20: Prompt profiles & rule dedupe

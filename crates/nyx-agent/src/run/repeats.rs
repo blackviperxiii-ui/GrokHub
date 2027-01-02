@@ -1366,10 +1366,18 @@ pub(super) fn after_tool_batch(
         .iter()
         .filter(|t| t.status == "completed")
         .count();
-    if let Some(recovery) = state
-        .stall_tracker
-        .note_round_todos(open_todos, completed_todos)
-    {
+    let recovery = if crate::compact::is_coding_session(input.conversation_id) {
+        state.stall_tracker.note_working_round_todos(
+            state.stall.compactions(),
+            open_todos,
+            completed_todos,
+        )
+    } else {
+        state
+            .stall_tracker
+            .note_round_todos(open_todos, completed_todos)
+    };
+    if let Some(recovery) = recovery {
         match escalate_on_stall(
             &mut state.stall_tracker,
             recovery,
@@ -1393,7 +1401,10 @@ pub(super) fn after_tool_batch(
         crate::stall::Verdict::Go => {}
         crate::stall::Verdict::Redirect(note) => {
             if !step_redirected {
-                history.push(cabin_note(note));
+                history.push(cabin_note(crate::stall::redirect_for(
+                    input.conversation_id,
+                    note,
+                )));
             }
         }
         crate::stall::Verdict::Stop => {

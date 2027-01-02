@@ -31,6 +31,24 @@ updater or installer, a built-in tool instead of the shell, or a smaller step. K
 step that needs the user's approval for money, sending, deleting or credentials ends with saying \
 exactly what you need and stopping.";
 
+/// [`REDIRECT_NOTE`] in a project chat.
+pub const CODE_REDIRECT_NOTE: &str = "Redirect: the last several steps did no new work (every \
+call failed, was refused, repeated one already made or found nothing new). Stop trying \
+variations of the same call. Step back and read the error and the code around it, check the \
+paths and names you are using against the repository, and test one smaller hypothesis. Then \
+take a different route through the code. Keep going: only a step that needs the user's \
+approval for money, sending, deleting or credentials ends with saying exactly what you need \
+and stopping.";
+
+/// The redirect `note` as `conversation_id`'s chat gets it.
+pub(crate) fn redirect_for(conversation_id: &str, note: &'static str) -> &'static str {
+    if note == REDIRECT_NOTE && crate::compact::is_coding_session(conversation_id) {
+        CODE_REDIRECT_NOTE
+    } else {
+        note
+    }
+}
+
 /// Steps in a row of only redirected refusals (a call turned back with a known
 /// alternative) before they count as idle like any other step. They never count
 /// toward [`STOP_AFTER`] below this bound; it only ends a loop that never
@@ -174,6 +192,7 @@ pub struct Stall {
     /// repeated that exact same alternative.
     last_redirect_key: Option<String>,
     same_redirect_streak: u32,
+    compactions: u32,
 }
 
 impl Stall {
@@ -288,6 +307,12 @@ impl Stall {
     /// summary brings it back, so it is new again.
     pub fn forget_seen(&mut self) {
         self.seen.clear();
+        self.compactions += 1;
+    }
+
+    /// How often [`Self::forget_seen`] ran.
+    pub fn compactions(&self) -> u32 {
+        self.compactions
     }
 }
 
@@ -345,6 +370,11 @@ pub struct StallTracker {
     failures: HashMap<(String, String), (String, u32)>,
     last_todo_completed: usize,
     rounds_without_todo_progress: u32,
+    /// What successful calls brought back since the last compaction, hashed.
+    seen_work: HashSet<u64>,
+    seen_compactions: u32,
+    /// A call of this round did new work.
+    round_worked: bool,
     ladder_rung: u8,
     pending_hint: Option<String>,
     last_cause: String,
@@ -424,8 +454,23 @@ impl StallTracker {
         did: Did,
         output: &ToolOutput,
     ) -> Option<RecoveryStep> {
+        if did == Did::Waited {
+            self.round_worked = true;
+        }
         if did == Did::Waited || (tool == TASK_READ && still_running(args, &output.text)) {
             return None;
+        }
+        if !output.failed {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            hash(output).hash(&mut h);
+            match did {
+                Did::Looked => self.round_worked |= self.seen_work.insert(h.finish()),
+                Did::Worked | Did::Changed => {
+                    (tool.trim(), args.trim()).hash(&mut h);
+                    self.round_worked |= self.seen_work.insert(h.finish());
+                }
+                Did::Nothing | Did::Waited => {}
+            }
         }
         let timed_out = output.failed && {
             let low = output.text.to_ascii_lowercase();
@@ -539,6 +584,31 @@ impl StallTracker {
         }
     }
 
+    /// [`Self::note_round_todos`] for a project chat, where one todo can take
+    /// many rounds. A round with new work starts the count over: a read that
+    /// brought back something unseen, a change or run not made before with
+    /// the same result, or a wait on a running task. Only other rounds count.
+    /// `compactions` ([`Stall::compactions`]) moving on makes old work new.
+    pub fn note_working_round_todos(
+        &mut self,
+        compactions: u32,
+        open_todos: usize,
+        completed_todos: usize,
+    ) -> Option<RecoveryStep> {
+        if compactions != self.seen_compactions {
+            self.seen_compactions = compactions;
+            self.seen_work.clear();
+        }
+        if std::mem::take(&mut self.round_worked) {
+            self.rounds_without_todo_progress = 0;
+            if completed_todos <= self.last_todo_completed {
+                self.last_todo_completed = completed_todos;
+                return None;
+            }
+        }
+        self.note_round_todos(open_todos, completed_todos)
+    }
+
     /// Observe round-end todo counts. Only advances when open todos exist with zero completions.
     pub fn note_round_todos(
         &mut self,
@@ -580,6 +650,10 @@ fn hash(output: &ToolOutput) -> u64 {
     output.image_data_url.hash(&mut h);
     h.finish()
 }
+
+#[cfg(test)]
+#[path = "stall_work_tests.rs"]
+mod work_tests;
 
 #[cfg(test)]
 mod tests {
