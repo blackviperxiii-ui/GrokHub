@@ -3,7 +3,7 @@
   "area": "navigate",
   "finding": "G4",
   "fix": "C4",
-  "recorded": "fail",
+  "recorded": "pass",
   "files": {
     "Cargo.toml": "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     "src/lib.rs": "pub mod auth;\npub fn boot() -> bool { auth::check_token(\"a\") }\n",
