@@ -3,7 +3,7 @@
   "area": "context",
   "finding": "B15",
   "fix": "F8",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "text",
   "generate": [
     {
