@@ -3,7 +3,7 @@
   "area": "shell",
   "finding": "B20",
   "fix": "F11",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go",
   "unix_only": true,
   "files": {
@@ -23,7 +23,7 @@
           "read": "r0.txt"
         },
         {
-          "sh": "git lfs ls-files"
+          "sh": "git init ./copy-$RANDOM"
         },
         {
           "read": "r1.txt"

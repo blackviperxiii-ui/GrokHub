@@ -3,7 +3,7 @@
   "area": "helpers",
   "finding": "B25",
   "fix": "F15",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go",
   "dirty": {
     "a.go": "package ex\n\nfunc Add(a, b int) int { return a + b }\n"

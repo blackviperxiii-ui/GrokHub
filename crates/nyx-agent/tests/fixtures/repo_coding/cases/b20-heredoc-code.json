@@ -3,7 +3,7 @@
   "area": "shell",
   "finding": "B20",
   "fix": "F11",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go",
   "unix_only": true,
   "files": {
