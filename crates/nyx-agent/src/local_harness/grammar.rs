@@ -78,12 +78,23 @@ const TO_CALL: &[&str] = &[
     "properties",
 ];
 
+/// The same way in a rendered completion, which has the schema at the top.
+const RAW_TO_CALL: &[&str] = &[
+    "json_schema",
+    "anyOf",
+    "properties",
+    "calls",
+    "items",
+    "anyOf",
+    "properties",
+];
+
 struct Down<'a>(&'a Value, &'static [&'static str]);
 
 impl Serialize for NameFirst<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let path = if self.0.get("json_schema").is_some() {
-            &TO_CALL[3..]
+            RAW_TO_CALL
         } else {
             TO_CALL
         };
