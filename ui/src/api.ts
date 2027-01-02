@@ -1057,6 +1057,7 @@ export interface WakeWordPage {
   allowInGames: boolean;
   gameMuted: boolean;
   listeningActive: boolean;
+  available: boolean;
   defaultPhrases: string[];
   defaultStop: string[];
   privacy: string;

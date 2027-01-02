@@ -17,7 +17,7 @@
 
 ## Change recipe
 - Turn timing: constants in `voice_turn.rs` / `voice_turn_tests.rs`. New STT event: `SttEvent` + `SttTurn::apply`.
-- Wake phrases/routes: edit `wake_word.rs` + Settings → Local AI (`WakeWordSettings.tsx`); never send wake audio to the cloud.
+- Wake phrases/routes: edit `wake_word.rs` + Settings → Local AI (`WakeWordSettings.tsx`); never send wake audio to the cloud. Hidden, with no capture, until a detector is installed (`set_kws_engine` / `set_kws_hook`); wire the capture loop handoff to chat first.
 - STT/reply/TTS routing: `plan_stage` / `active_reply_pref`; OAuth bearer ahead of API key.
 
 ## What breaks it

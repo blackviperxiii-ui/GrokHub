@@ -38,6 +38,8 @@ pub(crate) struct StdioConn {
     #[cfg(windows)]
     job: usize,
     killed: bool,
+    /// A request of the current call got no usable reply.
+    pub(crate) lost: bool,
 }
 
 pub(crate) fn connect(
@@ -111,6 +113,7 @@ impl StdioConn {
         timeout: Duration,
         stop: &dyn Fn() -> bool,
     ) -> Result<(String, bool, Value), String> {
+        self.lost = false;
         // The cabin's own Cua gate decides in another process, so it is told
         // what the person asked for. No other server is.
         let ask = (self.server == nyx_core::CUA_MCP_SERVER)
@@ -212,14 +215,11 @@ impl StdioConn {
         timeout: Duration,
         stop: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
-        let id = self.send(method, params)?;
-        let msg = self
-            .wait_for_until(&[id], timeout, true, stop)?
-            .unwrap_or_default();
-        if let Some(err) = rpc::rpc_error(&msg) {
-            return Err(err);
-        }
-        Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+        let reply = self
+            .send(method, params)
+            .and_then(|id| self.wait_for_until(&[id], timeout, true, stop));
+        self.lost |= reply.is_err();
+        rpc::take_result(&reply?.unwrap_or_default(), &mut self.lost)
     }
 
     /// Write one request (with `_meta` in the stateless era) and return its id.
@@ -487,6 +487,7 @@ fn spawn(
         #[cfg(windows)]
         job,
         killed: false,
+        lost: false,
     })
 }
 
