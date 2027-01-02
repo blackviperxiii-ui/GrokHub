@@ -106,8 +106,10 @@ something, an edit, a write, or a read outside the folder asks.
   as an attended native turn does: the hard classes, the user's deny rules
   and the project chat's guard. A step a backup covers, such as a delete or
   an edit to `AGENTS.md`, runs after that backup is taken, and Undo restores
-  it. A step no backup covers runs when the user's message asks for it. A
-  refusal goes back with the gate's own reason.
+  it. A step no backup covers runs when the user's message asks for it, or
+  when the next message says yes to the call just refused. A push the project
+  guard approves needs no ask. A refusal goes back with the gate's own reason,
+  and the tool row keeps it.
 - **Deny rules.** Each turn reads the user's deny rules, the project's
   `.claude/settings.json` included. They go to Claude Code as
   `--disallowedTools` in its own form (`Bash(git push*)`, `Read(/.env)` from
@@ -149,7 +151,7 @@ every chat back. Auto routing never picks it on its own.
 Casual chat, such as "hi", is answered by the app's own engine even in a chat
 on the plan. The words that move the chat there, turns with an attachment,
 project chats, and follow-ups to Claude's last turn ("yes", "go ahead",
-"option 2") stay on the plan. The chat's earlier messages count when the app
+"option 2", or any yes to a refused step) stay on the plan. The chat's earlier messages count when the app
 judges whether a turn is casual.
 
 Turns the Claude Code session hasn't seen open its next message as a short

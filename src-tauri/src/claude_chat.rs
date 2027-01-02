@@ -75,6 +75,8 @@ pub struct TurnContext {
     pub image: bool,
     /// The chat works on a project.
     pub project: bool,
+    /// The turn says yes to a step Claude's last turn was refused.
+    pub agrees: bool,
 }
 
 impl TurnContext {

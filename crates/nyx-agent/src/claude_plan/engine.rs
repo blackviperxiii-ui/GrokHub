@@ -226,6 +226,20 @@ impl ClaudePlanEngine {
         self.missed = missed;
     }
 
+    /// Whether `text` says yes to a step the last turn was refused.
+    pub fn agrees(&self, text: &str) -> bool {
+        if self.refused.is_empty() {
+            return false;
+        }
+        let mut history = self.refused.clone();
+        history.push(message("user", text));
+        let _trace = provenance::begin(&history, &[], &self.workspace, 0);
+        self.refused.iter().any(|item| {
+            matches!(item, InputItem::FunctionCall { name, arguments, .. }
+                if provenance::agreed_to(name, arguments))
+        })
+    }
+
     /// How many of the chat's saved messages ([`crate::session::message_pairs`])
     /// the session has seen after the last turn, once. `None` when that turn
     /// never reached the session.
@@ -1214,6 +1228,17 @@ mod tests {
             answer("push the branch", &push),
             Err("Review this branch first.".into())
         );
+        crate::code_guard::set(
+            chat,
+            Some(Arc::new(|name: &str, _: &str, _: &Path| {
+                (name == "run_terminal_command").then_some(Decision::Run)
+            })),
+        );
+        assert_eq!(
+            answer("fix the failing test", &push),
+            Ok(PermAnswer::Allow),
+            "a push the guard approves needs no ask"
+        );
         crate::code_guard::set(chat, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1572,6 +1597,31 @@ mod tests {
             );
             run(&mut e, "push the branch");
             assert_eq!(answer_of(&dir)["response"]["response"]["behavior"], "allow");
+        }
+
+        #[test]
+        fn yes_on_the_next_turn_allows_the_refused_call() {
+            let (dir, cfg, work) = folders("agree");
+            let _config = crate::perm::ConfigGuard::set(&cfg);
+            let mut e = no_cards(
+                &cli_asking(&dir, &command_ask("git push origin feature")),
+                &work,
+            );
+            e.session = SID.into();
+            let said = || answer_of(&dir)["response"]["response"]["behavior"].clone();
+            assert!(!e.agrees("yes"));
+            run(&mut e, "yes");
+            assert_eq!(said(), "deny", "nothing was refused before");
+            assert!(e.agrees("that's fine"));
+            assert!(!e.agrees("what is a monad?"));
+            run(&mut e, "yes");
+            assert_eq!(said(), "allow");
+
+            run(&mut e, "fix the failing test");
+            assert_eq!(said(), "deny");
+            e.set_missed(vec![("user".into(), "what is a monad?".into())]);
+            run(&mut e, "yes");
+            assert_eq!(said(), "deny", "another turn came between");
         }
 
         #[test]

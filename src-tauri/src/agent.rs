@@ -37,6 +37,7 @@ fn casual_plan_turn(text: &str, cx: &crate::claude_chat::TurnContext) -> bool {
         || cx.attached
         || cx.image
         || cx.project
+        || cx.agrees
         || (cx.after_plan && crate::claude_chat::follows_up(text))
     {
         return false;
@@ -1804,6 +1805,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     attached: !attachments.is_empty(),
                     image: !message.images.is_empty(),
                     project: code_session,
+                    agrees: plan.as_ref().is_some_and(|plan| plan.agrees(&text)),
                     ..crate::claude_chat::TurnContext::read(&config_dir, &conversation_id)
                 },
             );
@@ -2454,6 +2456,12 @@ mod tests {
         };
         assert!(!casual_plan_turn("what is this?", &attached));
         assert!(!casual_plan_turn("hi", &project));
+        let agrees = TurnContext {
+            agrees: true,
+            ..TurnContext::default()
+        };
+        assert!(casual_plan_turn("great", &idle));
+        assert!(!casual_plan_turn("great", &agrees));
 
         for work in [
             "Debug why src/parser.rs panics with an index out of bounds error in parse_header()",
