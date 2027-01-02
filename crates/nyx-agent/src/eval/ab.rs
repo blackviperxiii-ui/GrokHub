@@ -304,6 +304,7 @@ pub fn load_tasks() -> Result<Vec<TaskFixture>, String> {
 pub fn run_ab(model: &str, variant: &dyn VariantSystem) -> Result<AbReport, String> {
     let tasks = load_tasks()?;
     let _class = crate::route::live::ClassScope::enter(AB_EVAL_CLASS);
+    let _host = crate::tools::cad::HideHostBackends::enter();
     let mut control = ArmMetrics::default();
     let mut variant_metrics = ArmMetrics::default();
     let mut runs = Vec::new();
@@ -347,6 +348,7 @@ pub fn run_technique_matrix(
     fixtures: &[TaskFixture],
 ) -> Result<TechniqueMatrixReport, String> {
     let _class = crate::route::live::ClassScope::enter(AB_EVAL_CLASS);
+    let _host = crate::tools::cad::HideHostBackends::enter();
     let mut arms = Vec::with_capacity(Technique::ALL.len());
     let mut baseline_metrics = None;
     for technique in Technique::ALL {

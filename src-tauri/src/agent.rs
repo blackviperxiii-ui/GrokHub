@@ -3023,7 +3023,8 @@ mod tests {
                 .any(|e| matches!(e, UiEvent::DraftDropped)),
             "expected DraftDropped before the blocked note: {events:?}"
         );
-        let blocked = "Not done: \"the asked change is made\", \"result checked\", a check after the change to note.txt are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
+        // The harness binds a coding chat, where a task is held to code checks.
+        let blocked = "Not done: \"it builds\", \"tests pass\", a check after the change to note.txt are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
         assert!(
             events
                 .iter()
