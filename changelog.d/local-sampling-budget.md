@@ -1,0 +1,1 @@
+- Local models: each model family now uses its recommended sampling, light chat answers without thinking while harder tasks think longer, long replies and file writes get more room, and repeated table rows, lists and code are no longer cut off.
