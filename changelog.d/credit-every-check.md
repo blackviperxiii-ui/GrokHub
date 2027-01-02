@@ -1,0 +1,1 @@
+- Coding: in a project chat, passing automatic checks and helper acceptance checks count as verification, git commits, chmod and log or temp writes need no check, and source files edited through the shell are checked automatically.

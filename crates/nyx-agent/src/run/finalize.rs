@@ -125,9 +125,13 @@ pub(super) fn handle_empty_reply(
         && !crate::code_guard::is_chat_only(input.conversation_id)
     {
         let workspace_buf = state.workspace(input.workspace).to_path_buf();
+        let untested = state.edit_verify.untested();
         state
             .edit_verify
             .apply_manual_checks(workspace_buf.as_path(), &kept.modified_paths);
+        if untested {
+            credit_auto_check(input.conversation_id, state, &mut kept.fresh);
+        }
     }
 
     if input.depth == 0
@@ -135,6 +139,7 @@ pub(super) fn handle_empty_reply(
         && !crate::code_guard::is_chat_only(input.conversation_id)
         && state.edit_verify.needs_verify()
     {
+        let untested = state.edit_verify.untested();
         match run_edit_verification(
             input,
             history,
@@ -144,6 +149,9 @@ pub(super) fn handle_empty_reply(
             state,
             on_event,
         ) {
+            VerifyStep::Proceed if untested => {
+                credit_auto_check(input.conversation_id, state, &mut kept.fresh);
+            }
             VerifyStep::Proceed => {}
             VerifyStep::ContinueStep => return EmptyReplyOutcome::ContinueStep,
             VerifyStep::Stop(reason) => return EmptyReplyOutcome::Finish(reason, true),
@@ -348,7 +356,14 @@ pub(super) fn handle_empty_reply(
         .unchecked()
         .iter()
         .any(|(what, _)| !kept.noted.contains(what));
-    if input.depth > 0 && steps_left && new_to_note {
+    if kept.fresh.credits() {
+        credit_helpers(input.conversation_id, &mut kept.fresh);
+    }
+    if input.depth > 0
+        && steps_left
+        && new_to_note
+        && !crate::checkpoint::credit::acceptance_follows(input.conversation_id)
+    {
         kept.noted
             .extend(kept.fresh.unchecked().iter().map(|(what, _)| what.clone()));
         let gaps = crate::checkpoint::Gaps {
@@ -975,6 +990,31 @@ fn offered_tool_names(tools: &[serde_json::Value]) -> Vec<String> {
                 .map(str::to_string)
         })
         .collect()
+}
+
+/// A check that passed outside the model's own commands covers its changes.
+fn credit_auto_check(
+    session: &str,
+    state: &super::TurnState,
+    fresh: &mut crate::checkpoint::Fresh,
+) {
+    if !fresh.credits() || state.edit_verify.untested() {
+        return;
+    }
+    if let Some(crate::edit_verify::VerifyOutcome::Passed { command }) =
+        state.edit_verify.last_outcome()
+    {
+        fresh.credit_check();
+        crate::session_tools::record_check(session, "edit_verify", command);
+    }
+}
+
+/// Acceptance commands that passed for this chat's helpers.
+pub(super) fn credit_helpers(session: &str, fresh: &mut crate::checkpoint::Fresh) {
+    for (command, writes) in crate::order_check::take_credits(session) {
+        fresh.credit_writes(&writes);
+        crate::session_tools::record_check(session, "acceptance", &command);
+    }
 }
 
 enum VerifyStep {

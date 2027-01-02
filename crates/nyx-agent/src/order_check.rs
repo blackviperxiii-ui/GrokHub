@@ -339,8 +339,68 @@ fn rows() -> &'static Mutex<HashMap<String, Vec<Row>>> {
     ROWS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The first acceptance command that ran and passed among `steps`.
+fn passed_command(steps: &[WorkStep]) -> Option<String> {
+    steps.iter().find_map(|step| match &step.gate {
+        Some(nyx_core::workflow::Gate::Command { run, .. })
+            if step
+                .proof
+                .last()
+                .is_some_and(|p| p.verdict == Verdict::Pass) =>
+        {
+            Some(run.clone())
+        }
+        _ => None,
+    })
+}
+
+impl Checked {
+    /// Whether these checks passed and one of them ran a command.
+    pub(crate) fn ran_and_passed(&self) -> bool {
+        self.passed() && passed_command(&self.steps).is_some()
+    }
+}
+
+/// Tells `helper`'s run whether `order` checks its changes with a command
+/// once it finishes.
+pub(crate) fn expect(helper: &str, order: Option<&WorkOrder>) {
+    let runs = order.is_some_and(|o| {
+        o.acceptance
+            .iter()
+            .any(|c| matches!(c, Check::Command { risky: false, .. }))
+    });
+    crate::checkpoint::credit::expect_acceptance(helper, runs);
+}
+
+/// A passed acceptance command and the files it covered.
+pub(crate) type Credit = (String, Vec<String>);
+
+static CREDITS: OnceLock<Mutex<HashMap<String, Vec<Credit>>>> = OnceLock::new();
+
+fn credits() -> &'static Mutex<HashMap<String, Vec<Credit>>> {
+    CREDITS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Acceptance commands that passed for `session`'s helpers since the last call.
+pub(crate) fn take_credits(session: &str) -> Vec<Credit> {
+    credits()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(session))
+        .unwrap_or_default()
+}
+
 /// Keep `row` for the lead whose session is `session`, until its turn ends.
 pub fn record(session: &str, row: Row) {
+    if row.not_verified.is_none()
+        && crate::checkpoint::credit::applies(session)
+        && let Some(command) = passed_command(&row.steps)
+        && let Ok(mut map) = credits().lock()
+    {
+        map.entry(session.to_string())
+            .or_default()
+            .push((command, row.writes.clone()));
+    }
     if let Ok(mut map) = rows().lock() {
         map.entry(session.to_string()).or_default().push(row);
     }
@@ -349,6 +409,7 @@ pub fn record(session: &str, row: Row) {
 /// Ends `session`'s rows: the lines for every row not verified now, a
 /// verified row rechecked against its targets as they are.
 pub fn take_unverified(session: &str) -> Vec<String> {
+    take_credits(session);
     let taken = rows()
         .lock()
         .ok()

@@ -51,6 +51,9 @@ pub(crate) struct Script {
     reply: Mutex<String>,
     seen: Mutex<Vec<Vec<InputItem>>>,
     tools: Mutex<Vec<Value>>,
+    lead: Mutex<String>,
+    helper: Mutex<VecDeque<Step>>,
+    helper_calls: Mutex<usize>,
 }
 
 impl Script {
@@ -61,12 +64,36 @@ impl Script {
                 ..Default::default()
             };
         }
+        let lead = self.lead.lock().unwrap().clone();
+        if req.conversation_id.starts_with(&format!("{lead}/")) {
+            let mut calls = self.helper_calls.lock().unwrap();
+            *calls += 1;
+            return match self.helper.lock().unwrap().pop_front() {
+                Some((name, args)) => TurnOutput {
+                    calls: vec![FunctionCall {
+                        call_id: format!("help_{calls}"),
+                        name: name.into(),
+                        arguments: args.to_string(),
+                    }],
+                    ..Default::default()
+                },
+                None => TurnOutput {
+                    text: "Helper finished.".into(),
+                    ..Default::default()
+                },
+            };
+        }
         let mut seen = self.seen.lock().unwrap();
         seen.push(req.input.clone());
         if seen.len() == 1 {
             *self.tools.lock().unwrap() = req.tools.clone();
         }
         match self.steps.lock().unwrap().pop_front() {
+            // An empty name replies once and goes on with the steps after.
+            Some(("", _)) => TurnOutput {
+                text: self.reply.lock().unwrap().clone(),
+                ..Default::default()
+            },
             Some((name, args)) => TurnOutput {
                 calls: vec![FunctionCall {
                     call_id: format!("call_{}", seen.len()),
@@ -183,6 +210,7 @@ impl Chat {
             crate::code_guard::set_project_chat(&id, true);
         }
         let script = Arc::new(Script::default());
+        *script.lead.lock().unwrap() = id.clone();
         let (client, model, forced): (Arc<dyn ModelClient + Send + Sync>, _, _) = if local {
             (
                 Arc::new(Script::default()),
@@ -236,6 +264,15 @@ impl Chat {
             .find(|t| t["name"] == name)
             .cloned()
             .unwrap_or(Value::Null)
+    }
+
+    /// The steps a helper of this chat takes.
+    pub(crate) fn helper(&self, steps: Vec<Step>) {
+        *self.script.helper.lock().unwrap() = steps.into();
+    }
+
+    pub(crate) fn helper_calls(&self) -> usize {
+        *self.script.helper_calls.lock().unwrap()
     }
 
     pub(crate) fn turn(&mut self, ask: &str, steps: Vec<Step>) -> Turn {
@@ -338,6 +375,15 @@ impl FakeGo {
         }
         unsafe { std::env::set_var("PATH", std::env::join_paths(dirs).unwrap()) };
         Self { dir, prev }
+    }
+
+    /// Each `go` call so far, one per line.
+    pub(crate) fn runs(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("runs.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect()
     }
 }
 
