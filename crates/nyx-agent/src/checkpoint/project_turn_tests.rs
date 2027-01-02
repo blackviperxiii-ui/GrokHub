@@ -364,7 +364,7 @@ impl FakeGo {
         #[cfg(windows)]
         {
             let body = format!(
-                "@echo off\r\necho %* >> \"{log}\"\r\nfindstr /c:\"a - b\" a.go >nul 2>&1\r\nif %errorlevel%==0 (\r\n  echo --- FAIL: TestAdd\r\n  echo FAIL\r\n  exit /b 1\r\n)\r\necho ok  ex 0.002s\r\nexit /b 0\r\n"
+                "@echo off\r\necho %* >> \"{log}\"\r\nfindstr /c:\"a - b\" a.go >nul 2>&1\r\nif %errorlevel%==0 (\r\n  echo(--- FAIL: TestAdd\r\n  echo FAIL\r\n  exit /b 1\r\n)\r\necho(ok  ex 0.002s\r\nexit /b 0\r\n"
             );
             std::fs::write(dir.join("go.cmd"), body).unwrap();
         }
