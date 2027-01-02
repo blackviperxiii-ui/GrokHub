@@ -1,0 +1,36 @@
+.github-readiness-installed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.github-readiness-installed-message {
+  margin: 0;
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.github-readiness-finish {
+  flex: 0 0 auto;
+  width: auto;
+}
+
+.github-readiness-checking {
+  margin: 0;
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+.github-readiness-finish:focus-visible,
+.github-readiness-links .linkish:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
