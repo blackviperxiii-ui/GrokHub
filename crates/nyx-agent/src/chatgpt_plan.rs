@@ -474,13 +474,17 @@ fn guard_plan(config_dir: &Path, url: &str, data: &[DataClass]) -> Result<(), St
 }
 
 fn agent() -> http::Agent {
-    http::agent(http::Opts {
+    agent_with(http::Opts {
         connect: Duration::from_secs(20),
         overall: Some(Duration::from_secs(120)),
         redirects: 0,
         public_only: true,
         ..Default::default()
     })
+}
+
+fn agent_with(opts: http::Opts) -> http::Agent {
+    http::agent(opts)
 }
 
 fn discovery_jwks(config_dir: &Path) -> Result<String, String> {
@@ -567,7 +571,7 @@ fn post_stream_with(
     body: &str,
     cancel: &CancelToken,
 ) -> Result<Box<dyn Read + Send>, ClientError> {
-    let call = http::agent(opts)
+    let call = agent_with(opts)
         .post(url)
         .header("content-type", "application/json")
         .header("authorization", &format!("Bearer {token}"))
