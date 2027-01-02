@@ -32,6 +32,38 @@ export function resultLine(result: RunResult): string {
   return result.text.trim() || "Finished with no reply.";
 }
 
+/** `value` as one shell word, with a leading `~` left for the shell to expand. */
+function quotedPath(value: string, shell: "bash" | "powershell"): string {
+  const inHome = /^~([/\\]|$)/.test(value);
+  const rest = inHome ? value.slice(1) : value;
+  switch (shell) {
+    case "bash":
+      return `${inHome ? "~" : ""}'${rest.split("'").join("'\\''")}'`;
+    case "powershell": {
+      const quoted = `'${rest.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
+      return inHome ? `($HOME + ${quoted})` : quoted;
+    }
+    default: {
+      const never: never = shell;
+      return never;
+    }
+  }
+}
+
+/** Fills a Blueprint seed, quoting each path field for the shell. */
+function fillBlueprint(tile: Blueprint, values: Record<string, string>): string {
+  let seed = tile.seed;
+  const filled = { ...values };
+  for (const { key, pathShell } of tile.slots) {
+    const value = (values[key] ?? "").trim();
+    // An empty value stays empty, so fillBlueprintSeed asks for it.
+    if (!pathShell || !value) continue;
+    seed = seed.split(`'{${key}}'`).join(`{${key}}`);
+    filled[key] = quotedPath(value, pathShell);
+  }
+  return fillBlueprintSeed(seed, filled);
+}
+
 /** Row copy for a script-first check: command plus onChange / noAgent gate. */
 export function checkLine(row: AutomationRow): string | null {
   const cmd = (row.checkCommand ?? "").trim();
@@ -350,7 +382,7 @@ export function Automations({
     try {
       const values: Record<string, string> = {};
       for (const slot of tile.slots) values[slot.key] = slotValues[slot.key] ?? "";
-      const seed = fillBlueprintSeed(tile.seed, values);
+      const seed = fillBlueprint(tile, values);
       setRows(await addAutomation(seed));
       setFilling(null);
       setSlotValues({});
@@ -638,7 +670,7 @@ export function Automations({
                         <input
                           aria-label={`${tile.title} ${slot.label}`}
                           value={slotValues[slot.key] ?? ""}
-                          placeholder={slot.placeholder}
+                          placeholder={slot.placeholder || (slot.pathShell ? "Full folder path" : "")}
                           onChange={(e) =>
                             setSlotValues((now) => ({ ...now, [slot.key]: e.target.value }))
                           }

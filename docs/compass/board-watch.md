@@ -13,7 +13,7 @@
 - `crates/nyx-core/src/board_watch.rs`: `tick_board_watch`, `upsert_project`, `set_enabled`.
 - `crates/nyx-agent/src/board_notion.rs` (`NotionBoard`), `crates/nyx-agent/src/board_github.rs` (`GithubBoard`), and `crates/nyx-agent/src/board_obsidian.rs` (`ObsidianBoard`).
 - `crates/nyx-agent/src/mcp/mod.rs`: `notion_board_call`, `notion_picker_call`.
-- `src-tauri/src/board_watch_cmd.rs` saves the config. `ui/src/BoardWatchPanel.tsx` shows it in Settings → Code. A claimed card starts a chat with its project attached (`src-tauri/src/board_watch.rs`, `start_code_session`). A project chat reads that same `ProjectBoard` with `board_cards` (`crates/nyx-agent/src/tools/board_cards.rs`); it does not write the board.
+- `src-tauri/src/board_watch_cmd.rs` saves the config. `ui/src/BoardWatchPanel.tsx` shows it in Settings → Code. A claimed card starts a chat with its project attached and queues one Workboard card linked to that chat (`src-tauri/src/board_watch.rs`, `start_code_session`). The Workboard queue (`src-tauri/src/card_chat.rs`) runs it, so it waits out Halt and runs once. The poll itself is skipped under Halt. A project chat reads that same `ProjectBoard` with `board_cards` (`crates/nyx-agent/src/tools/board_cards.rs`); it does not write the board.
 
 ## Change recipe
 - New provider: implement `BoardProvider`, `registry.insert`, and run `exercise_contract`.

@@ -27,6 +27,8 @@ pub const ACCOUNT: &str = "shell-xai-oauth";
 pub const TEST_URL_ENV: &str = "GROKHUB_SHELL_OAUTH_URL";
 
 pub const EXPIRED: &str = "Your Grok sign-in ended. Sign in again in Settings → Account.";
+/// A refused refresh that says nothing final about the grant.
+const NOT_RENEWED: &str = "Couldn't renew your Grok sign-in just now. Try again in a moment.";
 pub const NOT_STARTED: &str = "Start Sign in with Grok first.";
 
 /// Where the tokens are kept. The keychain in the app; memory in tests.
@@ -65,6 +67,9 @@ impl Store for Keychain {
 pub struct SignedIn {
     pub name: Option<String>,
     pub email: Option<String>,
+    /// xAI revoked the grant: only signing in again brings it back.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
 }
 
 /// What Sign in with Grok shows: the code to type at the page.
@@ -317,11 +322,30 @@ pub(crate) fn endpoints() -> Result<Endpoints, CallError> {
     })
 }
 
+/// Kept beside the tokens in the same entry. Every [`save`] leaves it out,
+/// so a new sign-in clears it.
+const REVOKED: &str = "revoked";
+
 fn load(store: &dyn Store) -> Result<Option<XaiOAuthTokens>, String> {
+    Ok(load_marked(store)?.map(|(tokens, _)| tokens))
+}
+
+/// The tokens, and whether xAI revoked their grant.
+fn load_marked(store: &dyn Store) -> Result<Option<(XaiOAuthTokens, bool)>, String> {
     Ok(store
         .get()?
-        .and_then(|raw| serde_json::from_str::<XaiOAuthTokens>(&raw).ok())
-        .filter(|t| !t.access_token.trim().is_empty()))
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            let revoked = v.get(REVOKED).and_then(Value::as_bool).unwrap_or(false);
+            Some((serde_json::from_value::<XaiOAuthTokens>(v).ok()?, revoked))
+        })
+        .filter(|(t, _)| !t.access_token.trim().is_empty()))
+}
+
+fn mark_revoked(store: &dyn Store, tokens: &XaiOAuthTokens) -> Result<(), String> {
+    let mut v = serde_json::to_value(tokens).map_err(|e| e.to_string())?;
+    v[REVOKED] = Value::Bool(true);
+    store.set(&v.to_string())
 }
 
 fn save(store: &dyn Store, tokens: &XaiOAuthTokens) -> Result<(), String> {
@@ -330,10 +354,14 @@ fn save(store: &dyn Store, tokens: &XaiOAuthTokens) -> Result<(), String> {
 
 /// Who is signed in, or `None`. A keychain error reads as signed out.
 pub fn signed_in(store: &dyn Store) -> Option<SignedIn> {
-    load(store).ok().flatten().map(|t| SignedIn {
-        name: t.name,
-        email: t.email,
-    })
+    load_marked(store)
+        .ok()
+        .flatten()
+        .map(|(t, expired)| SignedIn {
+            name: t.name,
+            email: t.email,
+            expired,
+        })
 }
 
 impl SignIn {
@@ -460,6 +488,7 @@ impl SignIn {
                     signed_in: SignedIn {
                         name: tokens.name,
                         email: tokens.email,
+                        expired: false,
                     },
                 })
             }
@@ -491,7 +520,10 @@ pub fn bearer(store: &dyn Store) -> Result<Option<String>, String> {
     }
     let _one = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
     // Another turn may have refreshed while this one waited.
-    let tokens = load(store)?.unwrap_or(tokens);
+    let (tokens, revoked) = load_marked(store)?.unwrap_or((tokens, false));
+    if revoked {
+        return Err(EXPIRED.into());
+    }
     if !token_needs_refresh(&tokens, nyx_core::now_ms()) {
         return Ok(Some(tokens.access_token));
     }
@@ -512,6 +544,20 @@ pub fn bearer(store: &dyn Store) -> Result<Option<String>, String> {
         ],
     )?;
     if !ok {
+        if v.get("error").and_then(Value::as_str) != Some("invalid_grant") {
+            return Err(NOT_RENEWED.into());
+        }
+        match load(store)? {
+            Some(now) if now == tokens => {
+                // Unmarked, the next refresh finds the same answer.
+                let _ = mark_revoked(store, &tokens);
+            }
+            // Another process spent this refresh token first and kept new ones.
+            Some(now) if !token_needs_refresh(&now, nyx_core::now_ms()) => {
+                return Ok(Some(now.access_token));
+            }
+            _ => {}
+        }
         return Err(EXPIRED.into());
     }
     let next = parse_token_json(&v, nyx_core::now_ms())?;
@@ -652,7 +698,8 @@ pub(crate) mod tests {
             Ok(Poll::Ready {
                 signed_in: SignedIn {
                     name: Some("Sam Rivera".into()),
-                    email: Some("sam@example.com".into())
+                    email: Some("sam@example.com".into()),
+                    expired: false,
                 }
             })
         );
@@ -715,6 +762,88 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(bearer(&store), Err(EXPIRED.into()));
+    }
+
+    fn expired_store() -> Mem {
+        let store = Mem::default();
+        save(
+            &store,
+            &XaiOAuthTokens {
+                access_token: "at-old".into(),
+                refresh_token: Some("rt-old".into()),
+                expires_at: Some(1),
+                name: Some("user".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+    }
+
+    fn shown(store: &Mem) -> Value {
+        serde_json::to_value(signed_in(store)).unwrap()
+    }
+
+    #[test]
+    fn a_revoked_grant_shows_as_expired_until_the_next_sign_in() {
+        let (_dir, _cfg) = config("revoked");
+        let server = mock(vec![
+            ("/token", 400, r#"{"error":"invalid_grant"}"#),
+            ("/device", 200, START),
+            ("/token", 200, TOKENS),
+            ("/userinfo", 200, r#"{"name":"user"}"#),
+        ]);
+        let _base = use_base(&server.base);
+        let store = expired_store();
+        let live = serde_json::json!({"name": "user", "email": null});
+        assert_eq!(shown(&store), live);
+        assert_eq!(bearer(&store), Err(EXPIRED.into()));
+        assert_eq!(
+            shown(&store),
+            serde_json::json!({"name": "user", "email": null, "expired": true})
+        );
+        // A dead grant isn't offered to xAI again.
+        assert_eq!(bearer(&store), Err(EXPIRED.into()));
+        assert_eq!(server.seen.lock().unwrap().len(), 1);
+        let flow = SignIn::default();
+        flow.start().expect("start");
+        assert!(matches!(flow.poll(&store), Ok(Poll::Ready { .. })));
+        assert_eq!(shown(&store), live);
+        assert_eq!(bearer(&store), Ok(Some("at-1".into())));
+    }
+
+    #[test]
+    fn a_passing_refresh_failure_keeps_the_sign_in() {
+        let (_dir, _cfg) = config("passing");
+        let server = mock(vec![
+            ("/token", 503, r#"{"error":"invalid_grant"}"#),
+            ("/token", 429, r#"{"error":"rate_limited"}"#),
+            ("/token", 403, "<html>Forbidden</html>"),
+            (
+                "/token",
+                200,
+                r#"{"access_token":"at-2","expires_in":3600}"#,
+            ),
+        ]);
+        let _base = use_base(&server.base);
+        let store = expired_store();
+        let before = store.get();
+        assert_eq!(
+            bearer(&store),
+            Err(format!("{}/token: status code 503", server.base))
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                bearer(&store),
+                Err("Couldn't renew your Grok sign-in just now. Try again in a moment.".into())
+            );
+        }
+        assert_eq!(store.get(), before);
+        assert_eq!(
+            shown(&store),
+            serde_json::json!({"name": "user", "email": null})
+        );
+        assert_eq!(bearer(&store), Ok(Some("at-2".into())));
     }
 
     #[test]
@@ -910,6 +1039,7 @@ pub(crate) mod tests {
             signed_in: SignedIn {
                 name: Some("Sam".into()),
                 email: Some("sam@example.com".into()),
+                expired: false,
             },
         })
         .expect("serialize");

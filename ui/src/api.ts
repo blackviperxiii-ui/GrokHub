@@ -24,6 +24,8 @@ export type Approvals = "auto" | "always";
 export interface SignedIn {
   name: string | null;
   email: string | null;
+  /** xAI ended this sign-in; the user has to sign in again. */
+  expired?: boolean;
 }
 
 export interface Settings {
@@ -1570,6 +1572,8 @@ export interface BlueprintSlot {
   key: string;
   label: string;
   placeholder: string;
+  /** Set on a path field: the shell whose quoting the value needs. */
+  pathShell?: "bash" | "powershell";
 }
 
 /** A slot-filled starter on the Automations Blueprints gallery. */

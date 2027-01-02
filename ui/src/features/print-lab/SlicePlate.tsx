@@ -6,15 +6,17 @@ import type { Object3D } from "three";
 import { errorText } from "../../errorText";
 import { printLabPreview, type ModelFile } from "./api";
 import { modelFormatOf } from "./decode";
-import { disposeMesh } from "./loadMesh";
+import { disposeMesh, isPreviewTooLargeError } from "./loadMesh";
 import { openModel } from "./openModel";
-import { arrange, beside, boundsWarning, checkBounds, footprint, layoutOf, overlaps, sizeOf, type Footprint } from "./plateLayout";
+import { arrange, beside, boundsWarning, checkBounds, clearSpot, collides, footprint, layoutOf, overlaps, sizeOf, type Footprint } from "./plateLayout";
 import { PlateScene, type SceneItem } from "./PlateScene";
 import { MAX_PLATE_MODELS, moved, needsLayout, RESTING, scaled, turned, type PlateAction, type PlateItem, type PlateState } from "./plateState";
 import { NumberField } from "./PlateTools";
 import { PreviewBoundary } from "./PreviewBoundary";
+import { SkippedPreview } from "./SkippedPreview";
 import type { Orientation } from "./sessionApi";
 import type { PlacedModel } from "./sliceApi";
+import { footprintFromStreamed, linearPoseKey, measure3mfPlacement, type Streamed3mfPlacement } from "./stream3mfPlacement";
 import { zonesOf, type ColorBand } from "./colorBands";
 import { filamentColor } from "./slotMapping";
 import { faceDirections, layOnFace, posedFaceNormal, type ModelPose } from "./ViewportScene";
@@ -44,20 +46,56 @@ const TOOLS: { id: Tool; label: string }[] = [
 const AXES = ["X", "Y", "Z"] as const;
 const ROTATIONS = ["rx", "ry", "rz"] as const;
 
-type Mesh = { kind: "ready"; object: Object3D; source: ArrayBuffer; ownFilaments: boolean; painted: boolean } | { kind: "failed"; text: string };
+type Mesh =
+  | { kind: "ready"; object: Object3D; source: ArrayBuffer; ownFilaments: boolean; painted: boolean }
+  | { kind: "skipped"; thumbnail: string | null; ownFilaments: boolean }
+  | { kind: "failed"; text: string };
+
+interface StreamedEntry {
+  placement?: Streamed3mfPlacement;
+  error?: string;
+}
+
+interface Standing {
+  item: PlateItem;
+  box: Footprint;
+}
+
+/** Where each newly added model goes. On a plate with a streamed model, each
+ * one also keeps clear of those settled before it. */
+function settle(standing: Standing[], arrived: ReadonlySet<number>, volume: BuildVolume, streamed: boolean): Map<number, ModelPose> {
+  const poses = new Map<number, ModelPose>();
+  const taken = standing.filter(({ item }) => !arrived.has(item.id)).map(({ box }) => box);
+  for (const { item, box } of standing) {
+    if (!arrived.has(item.id)) continue;
+    const others = streamed ? taken : standing.filter((o) => o.item.id !== item.id).map((o) => o.box);
+    const find = streamed ? clearSpot : beside;
+    const pose = others.some((o) => overlaps(box, o)) ? find(item.pose, box, others, volume) : null;
+    // A new pose object marks the model as settled even when it stays put.
+    poses.set(item.id, pose ?? { ...item.pose });
+    const [x0, y0] = item.pose.offset ?? [0, 0];
+    const [x1, y1] = pose?.offset ?? [x0, y0];
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    taken.push({ min: [box.min[0] + dx, box.min[1] + dy, box.min[2]], max: [box.max[0] + dx, box.max[1] + dy, box.max[2]] });
+  }
+  return poses;
+}
 
 /** Each model file on the plate, read once however many copies stand there. */
-function useMeshes(names: string[]): ReadonlyMap<string, Mesh> {
+function useMeshes(names: string[], sourcesRef: { current: Map<string, ArrayBuffer> }): ReadonlyMap<string, Mesh> {
   const [meshes, setMeshes] = useState<ReadonlyMap<string, Mesh>>(new Map());
   /** The read of each file on the plate. Aborting it frees what it read. */
   const asked = useRef(new Map<string, AbortController>());
   useEffect(() => {
     const reads = asked.current;
+    const sources = sourcesRef.current;
     return () => {
       for (const read of reads.values()) read.abort();
       reads.clear();
+      sources.clear();
     };
-  }, []);
+  }, [sourcesRef]);
   const key = names.join("\n");
   useEffect(() => {
     const wanted = new Set(key ? key.split("\n") : []);
@@ -66,6 +104,7 @@ function useMeshes(names: string[]): ReadonlyMap<string, Mesh> {
     for (const name of gone) {
       asked.current.get(name)?.abort();
       asked.current.delete(name);
+      sourcesRef.current.delete(name);
     }
     if (gone.length > 0) setMeshes((all) => new Map([...all].filter(([name]) => wanted.has(name))));
     for (const name of wanted) {
@@ -82,10 +121,16 @@ function useMeshes(names: string[]): ReadonlyMap<string, Mesh> {
         signal.addEventListener("abort", () => disposeMesh(object));
         setMeshes((all) => new Map(all).set(name, { kind: "ready", object, source, ownFilaments, painted }));
       }).catch((err) => {
-        if (!signal.aborted) setMeshes((all) => new Map(all).set(name, { kind: "failed", text: errorText(err) }));
+        if (signal.aborted) return;
+        if (isPreviewTooLargeError(err)) {
+          if (err.source) sourcesRef.current.set(name, err.source);
+          setMeshes((all) => new Map(all).set(name, { kind: "skipped", thumbnail: err.thumbnail, ownFilaments: err.ownFilaments }));
+        } else {
+          setMeshes((all) => new Map(all).set(name, { kind: "failed", text: errorText(err) }));
+        }
       });
     }
-  }, [key]);
+  }, [key, sourcesRef]);
   return meshes;
 }
 
@@ -132,13 +177,25 @@ export function SlicePlate({ onOrient, orientationSlot, orientationDisabled, pla
   const [tool, setTool] = useState<Tool>("move");
   const [adding, setAdding] = useState("");
   const [revision, setRevision] = useState(0);
-  const names = [...new Set(plate.items.map((i) => i.model))];
-  const meshes = useMeshes(names);
+  const sourcesRef = useRef(new Map<string, ArrayBuffer>());
+  const measuringRef = useRef(new Map<string, AbortController>());
+  const [streamedState, setStreamedState] = useState<ReadonlyMap<string, StreamedEntry>>(new Map());
+  const [measureTick, setMeasureTick] = useState(0);
+  const names = useMemo(() => [...new Set(plate.items.map((i) => i.model))], [plate.items]);
+  const meshes = useMeshes(names, sourcesRef);
   const objects = useMemo(() => {
     const ready = new Map<string, Object3D>();
     for (const [name, mesh] of meshes) if (mesh.kind === "ready") ready.set(name, mesh.object);
     return ready;
   }, [meshes]);
+
+  useEffect(() => {
+    const inFlight = measuringRef.current;
+    return () => {
+      for (const ctrl of inFlight.values()) ctrl.abort();
+      inFlight.clear();
+    };
+  }, []);
 
   const placed = useMemo(() => plate.items.flatMap((item) => {
     const object = objects.get(item.model);
@@ -191,26 +248,147 @@ export function SlicePlate({ onOrient, orientationSlot, orientationDisabled, pla
     const mesh = meshes.get(name);
     return mesh?.kind === "failed" ? [{ name, text: mesh.text }] : [];
   });
+  const skipped = names.flatMap((name) => {
+    const mesh = meshes.get(name);
+    return mesh?.kind === "skipped" ? [{ name, thumbnail: mesh.thumbnail, ownFilaments: mesh.ownFilaments }] : [];
+  });
   const loading = names.some((name) => !meshes.has(name));
   const custom = needsLayout(plate);
-  const warnings = placed.flatMap(({ item, verdict }) => {
-    const text = boundsWarning(label(plate.items, item), verdict, volume);
-    return text ? [text] : [];
-  });
+
+  // Measure skipped 3MF models only when a custom layout needs placement matrices.
+  useEffect(() => {
+    const wanted = new Set(names);
+    for (const [name, ctrl] of measuringRef.current) {
+      if (!wanted.has(name)) {
+        ctrl.abort();
+        measuringRef.current.delete(name);
+      }
+    }
+    if (!custom) return;
+
+    for (const name of names) {
+      const mesh = meshes.get(name);
+      if (mesh?.kind !== "skipped") continue;
+      if (measuringRef.current.has(name)) continue;
+      const existing = streamedState.get(name);
+      if (existing?.error) continue;
+      const itemPoses = plate.items.filter((item) => item.model === name).map((item) => item.pose);
+      const missingPoses = itemPoses.filter((pose) => !existing?.placement?.posedBounds[linearPoseKey(pose)]);
+      if (missingPoses.length === 0) continue;
+
+      const ctrl = new AbortController();
+      measuringRef.current.set(name, ctrl);
+      const run = async () => {
+        let bytes = sourcesRef.current.get(name);
+        if (bytes && bytes.byteLength > 0) {
+          sourcesRef.current.delete(name);
+        } else {
+          bytes = await printLabPreview(name);
+        }
+        if (ctrl.signal.aborted) return;
+        const { placement, source } = await measure3mfPlacement(bytes, missingPoses, ctrl.signal);
+        if (ctrl.signal.aborted) return;
+        if (source.byteLength > 0) sourcesRef.current.set(name, source);
+        setStreamedState((all) => {
+          const prev = all.get(name)?.placement;
+          const merged: Streamed3mfPlacement = prev
+            ? {
+                ...placement,
+                posedBounds: { ...prev.posedBounds, ...placement.posedBounds },
+              }
+            : placement;
+          return new Map(all).set(name, { placement: merged });
+        });
+      };
+      void run()
+        .catch((err) => {
+          if (ctrl.signal.aborted) return;
+          setStreamedState((all) => new Map(all).set(name, { error: errorText(err) }));
+        })
+        .finally(() => {
+          if (measuringRef.current.get(name) === ctrl) {
+            measuringRef.current.delete(name);
+            if (!ctrl.signal.aborted) setMeasureTick((n) => n + 1);
+          }
+        });
+    }
+  }, [custom, names, meshes, plate.items, streamedState, measureTick]);
+
+  const streamedPlacements = useMemo(() => {
+    const map = new Map<string, Streamed3mfPlacement>();
+    for (const name of names) {
+      const placement = streamedState.get(name)?.placement;
+      if (placement) map.set(name, placement);
+    }
+    return map;
+  }, [names, streamedState]);
+
+  const hasUnmeasurable = custom && skipped.some(({ name }) => Boolean(streamedState.get(name)?.error));
+
+  const streamed = useMemo<Standing[]>(() => plate.items.flatMap((item) => {
+    if (meshes.get(item.model)?.kind !== "skipped") return [];
+    const placement = streamedPlacements.get(item.model);
+    const box = placement ? footprintFromStreamed(placement, item.pose, volume) : null;
+    return box ? [{ item, box }] : [];
+  }), [plate.items, meshes, streamedPlacements, volume]);
+  const withStreamed = custom && skipped.length > 0;
+  const measuring = withStreamed && plate.items.some((item) => meshes.get(item.model)?.kind === "skipped"
+    && !streamedState.get(item.model)?.error && !streamed.some((s) => s.item.id === item.id));
+  /** Every known footprint, shown or streamed. */
+  const standing = useMemo<Standing[]>(() => (withStreamed ? [...placed, ...streamed] : placed), [withStreamed, placed, streamed]);
+
+  /** Models just added, by the pose they arrived with. */
+  const [arrivals, setArrivals] = useState<ReadonlyMap<number, ModelPose>>(new Map());
+  // A 3MF still being read may turn out to be streamed.
+  const awaiting = withStreamed ? loading || measuring : names.some((name) => !meshes.has(name) && modelFormatOf(name) === "3mf");
+  const settling = useMemo(() => {
+    if (awaiting) return new Map<number, ModelPose>();
+    const arrived = new Set(plate.items.filter((item) => arrivals.get(item.id) === item.pose).map((item) => item.id));
+    return arrived.size > 0 ? settle(standing, arrived, volume, withStreamed) : new Map<number, ModelPose>();
+  }, [awaiting, plate.items, arrivals, standing, volume, withStreamed]);
+  const unsettled = withStreamed && settling.size > 0;
+
+  const warnings = useMemo(() => {
+    const list: string[] = [];
+    for (const { item, verdict } of placed) {
+      const text = boundsWarning(label(plate.items, item), verdict, volume);
+      if (text) list.push(text);
+    }
+    for (const { item, box } of streamed) {
+      const text = boundsWarning(label(plate.items, item), checkBounds(box, volume), volume);
+      if (text) list.push(text);
+    }
+    return list;
+  }, [placed, plate.items, streamed, volume]);
+
+  // Streamed models aren't drawn on the plate, so overlaps there are spelled out.
+  const clashes = useMemo(() => {
+    if (!withStreamed || unsettled) return [];
+    const order = [...standing].sort((a, b) => a.item.id - b.item.id);
+    return order.flatMap(({ item, box }, i) => {
+      const hit = order.slice(0, i).find((o) => collides(box, o.box));
+      return hit ? [`${label(plate.items, item)} overlaps ${label(plate.items, hit.item)}. Auto-arrange, move or remove a model.`] : [];
+    });
+  }, [withStreamed, unsettled, standing, plate.items]);
 
   const report = useMemo<PlateReport>(() => {
     if (!custom) return { kind: "as-saved" };
     if (plate.items.length === 0) return { kind: "blocked", reason: "Add a model to the plate to slice." };
     if (failed.length > 0) return { kind: "blocked", reason: "Remove the model that couldn't be shown, or reset the plate." };
+    if (hasUnmeasurable) {
+      return { kind: "blocked", reason: "Couldn't measure the oversized model for a custom layout. Slice as saved or reset the plate." };
+    }
+    if (unsettled) return { kind: "loading" };
     if (warnings.length > 0) return { kind: "blocked", reason: "Fix the models outside the build volume to slice." };
-    const layout = layoutOf(plate.items, objects, volume);
+    if (clashes.length > 0) return { kind: "blocked", reason: "Separate the overlapping models to slice." };
+    const layout = layoutOf(plate.items, objects, volume, streamedPlacements);
     if (!layout) return { kind: "loading" };
     const only = layout.length === 1 ? meshes.get(layout[0].model) : undefined;
-    if (only?.kind === "ready" && only.ownFilaments) {
+    if ((only?.kind === "ready" || only?.kind === "skipped") && only.ownFilaments) {
       return { kind: "ready", layout: [{ model: layout[0].model, matrix: layout[0].matrix }] };
     }
     return { kind: "ready", layout };
-  }, [custom, plate.items, failed.length, warnings.length, objects, meshes, volume]);
+  }, [custom, plate.items, failed.length, hasUnmeasurable, unsettled, warnings.length, clashes.length, objects, meshes, streamedPlacements, volume]);
   useEffect(() => onReport(report), [report, onReport]);
 
   const current = placed.find(({ item }) => item.id === plate.selected);
@@ -223,18 +401,9 @@ export function SlicePlate({ onOrient, orientationSlot, orientationDisabled, pla
     latest.current = plate;
   }, [plate]);
 
-  const fresh = useRef(new Set<number>());
   useEffect(() => {
-    for (const id of fresh.current) {
-      const entry = placed.find(({ item }) => item.id === id);
-      if (!entry) continue;
-      fresh.current.delete(id);
-      const others = placed.filter(({ item }) => item.id !== id).map((p) => p.box);
-      if (!others.some((o) => overlaps(entry.box, o))) continue;
-      const pose = beside(entry.item.pose, entry.box, others, volume);
-      if (pose) dispatch({ type: "pose", id, pose });
-    }
-  }, [placed, volume, dispatch]);
+    if (settling.size > 0) dispatch({ type: "arrange", poses: settling });
+  }, [settling, dispatch]);
 
   function setPose(id: number, pose: ModelPose) {
     dispatch({ type: "pose", id, pose });
@@ -249,21 +418,23 @@ export function SlicePlate({ onOrient, orientationSlot, orientationDisabled, pla
   }
 
   function arrangeAll() {
-    dispatch({ type: "arrange", poses: arrange(placed.map(({ item, box }) => ({ id: item.id, pose: item.pose, box })), volume) });
+    dispatch({ type: "arrange", poses: arrange(standing.map(({ item, box }) => ({ id: item.id, pose: item.pose, box })), volume) });
     setRevision((n) => n + 1);
   }
 
+  const source = standing.find(({ item }) => item.id === plate.selected);
   function duplicate() {
-    if (!current) return;
-    const others: Footprint[] = placed.map((p) => p.box);
-    const pose = beside(current.item.pose, current.box, others, volume) ?? moved(current.item.pose, sizeOf(current.box)[0] + 12, 0);
-    dispatch({ type: "duplicate", id: current.item.id, pose });
+    if (!source) return;
+    const others: Footprint[] = standing.map((p) => p.box);
+    const find = withStreamed ? clearSpot : beside;
+    const pose = find(source.item.pose, source.box, others, volume) ?? moved(source.item.pose, sizeOf(source.box)[0] + 12, 0);
+    dispatch({ type: "duplicate", id: source.item.id, pose });
   }
 
   const toAdd = models.some((m) => m.name === adding) ? adding : (models[0]?.name ?? "");
   const full = plate.items.length >= MAX_PLATE_MODELS;
   const selectedMesh = selected ? meshes.get(selected.model) : undefined;
-  const fixed = plate.items.length === 1 && selectedMesh?.kind === "ready" && selectedMesh.ownFilaments;
+  const fixed = plate.items.length === 1 && (selectedMesh?.kind === "ready" || selectedMesh?.kind === "skipped") && selectedMesh.ownFilaments;
 
   const shown = useMemo(() => sceneItems.map((entry) => {
     if (entry.id !== plate.selected) return entry;
@@ -283,16 +454,16 @@ export function SlicePlate({ onOrient, orientationSlot, orientationDisabled, pla
     <div className="slice-plate-float" role="toolbar" aria-label="Plate tools">
       <div className="float-group" role="group" aria-label="Plate transform">
         {TOOLS.map(({ id, label: text }) => (
-          <button key={id} type="button" aria-pressed={tool === id} disabled={!selected} onClick={() => setTool(id)}>{text}</button>
+          <button key={id} type="button" aria-pressed={tool === id} disabled={!selected || !current} onClick={() => setTool(id)}>{text}</button>
         ))}
       </div>
       <div className="float-group" role="group" aria-label="Plate layout">
-        <button type="button" aria-label="Auto-arrange" title="Auto-arrange" disabled={placed.length === 0 || loading} onClick={arrangeAll}>
+        <button type="button" aria-label="Auto-arrange" title="Auto-arrange" disabled={standing.length === 0 || loading || measuring} onClick={arrangeAll}>
           <LayoutGrid size={15} aria-hidden="true" />
         </button>
         {selected && (
           <>
-            <button type="button" aria-label="Duplicate" title="Duplicate" disabled={!current || full} onClick={duplicate}><Copy size={15} aria-hidden="true" /></button>
+            <button type="button" aria-label="Duplicate" title="Duplicate" disabled={!source || full || measuring} onClick={duplicate}><Copy size={15} aria-hidden="true" /></button>
             <button type="button" aria-label="Reset model" title="Reset model" onClick={() => {
               setPose(selected.id, RESTING);
               setRevision((n) => n + 1);
@@ -384,6 +555,34 @@ export function SlicePlate({ onOrient, orientationSlot, orientationDisabled, pla
       </div>
       {loading && <p role="status" className="slice-note">Loading models onto the plate…</p>}
       {failed.map(({ name, text }) => <p key={name} role="alert">Couldn't show {name}: {text}</p>)}
+      {skipped.length > 0 && (
+        <div className="slice-plate-skipped-list">
+          {skipped.map(({ name, thumbnail }) => {
+            const measureError = custom ? streamedState.get(name)?.error : undefined;
+            const singleModel = plate.items.length === 1 && plate.items[0].model === name;
+            return (
+              <SkippedPreview
+                key={name}
+                model={name}
+                label={name}
+                thumbnail={thumbnail}
+                variant="plate"
+                note={measureError ? `Couldn't measure this file for a custom layout: ${measureError}` : undefined}
+                actions={
+                  measureError && singleModel ? (
+                    <button
+                      type="button"
+                      onClick={() => (onReset ? onReset() : dispatch({ type: "reset", model: name }))}
+                    >
+                      Slice as saved
+                    </button>
+                  ) : undefined
+                }
+              />
+            );
+          })}
+        </div>
+      )}
       {zones.length > 1 && (
         <div className="slice-plate-bands">
           <span>Colors by height</span>
@@ -403,7 +602,7 @@ export function SlicePlate({ onOrient, orientationSlot, orientationDisabled, pla
         </p>
       )}
       <div className="slice-plate-warnings" aria-live="polite">
-        {warnings.map((text) => <p key={text} className="slice-plate-warning">{text}</p>)}
+        {[...warnings, ...clashes].map((text) => <p key={text} className="slice-plate-warning">{text}</p>)}
         {!custom && warnings.length > 0 && (
           <p className="slice-note">Left as it is, the slicer places this model itself.</p>
         )}
@@ -443,8 +642,9 @@ export function SlicePlate({ onOrient, orientationSlot, orientationDisabled, pla
             </select>
           </label>
           <button type="button" disabled={!toAdd || full} onClick={() => {
-            fresh.current.add(plate.nextId);
-            dispatch({ type: "add", model: toAdd });
+            const pose = { ...RESTING };
+            setArrivals((all) => new Map(all).set(plate.nextId, pose));
+            dispatch({ type: "add", model: toAdd, pose });
           }}>Add model</button>
           {onReset && <button type="button" className="quiet" onClick={onReset}>Reset plate</button>}
         </div>

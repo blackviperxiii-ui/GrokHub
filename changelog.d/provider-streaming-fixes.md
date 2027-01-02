@@ -1,0 +1,4 @@
+- ChatGPT plan: long replies are no longer cut off after two minutes, and Stop works while the model is thinking.
+- ChatGPT plan: stream errors show only the server's message, cut-off replies are marked as incomplete, and web sources are kept.
+- AI providers: large streamed events are read much faster.
+- Grok sign-in: when xAI ends a sign-in, Settings → Account says so and offers Sign in again.

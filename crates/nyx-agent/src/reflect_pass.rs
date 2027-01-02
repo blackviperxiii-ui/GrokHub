@@ -5,11 +5,13 @@
 //! reads both user and assistant turns plus tool/outcome cues (with secrets and
 //! credentials stripped) and emits structured [`ContextCard`]s stored via
 //! [`note_context`] (`why_saved`, `learned`, `continue_learning`, `category`).
-//! When no model is reachable, a call fails, or chats exceed [`CHAT_BUDGET`],
-//! Reflect never dumps raw chat turns verbatim via `note_chat`; it only
-//! persists high-signal deterministic context synthesis via [`note_context`]
-//! and honestly reports any remaining uninspected chats as needing a model.
+//! The newest chats fill [`CHAT_BUDGET`] first. When no model is reachable, a
+//! call fails, or older chats exceed the budget, Reflect never dumps raw chat
+//! turns verbatim via `note_chat`; it only persists high-signal deterministic
+//! context synthesis via [`note_context`] and honestly reports any remaining
+//! uninspected chats as needing a model or as left out to fit one pass.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use nyx_core::amr::{
@@ -57,8 +59,10 @@ pub struct ReflectPass {
     pub uninspected: usize,
     /// Chats or turns skipped because they were chitchat, commands, questions, or unsafe.
     pub skipped: usize,
-    /// True when model synthesis could not cover all substantive chats.
+    /// True when no model read the chats and some substantive ones need one.
     pub needs_model: bool,
+    /// Older substantive chats a model pass left out to fit [`CHAT_BUDGET`].
+    pub overflow: usize,
 }
 
 impl ReflectPass {
@@ -88,6 +92,9 @@ impl ReflectPass {
                 "chats"
             };
             format!(" ({} {noun} uninspected; needs model)", self.uninspected)
+        } else if self.overflow > 0 {
+            let noun = if self.overflow == 1 { "chat" } else { "chats" };
+            format!(" ({} older {noun} left out to fit one pass)", self.overflow)
         } else {
             String::new()
         };
@@ -143,22 +150,30 @@ impl Chat<'_> {
 
 /// Reflect over `sessions`, given newest first as History lists them. They
 /// are read oldest first so a later chat's insight wins. Scratch chats are
-/// skipped. With `model`, it reads the chats that fit [`CHAT_BUDGET`] and
-/// deterministic contextual synthesis handles the rest without ever dumping
-/// raw user messages verbatim.
+/// skipped, and so are turns from before a wipe. With `model`, it reads the
+/// newest chats that fit [`CHAT_BUDGET`] and deterministic contextual
+/// synthesis handles the older rest without ever dumping raw user messages
+/// verbatim.
 pub fn reflect_sessions(
     store: &AmrStore,
     sessions: &[SessionInfo],
     now_ms: u64,
     model: Option<ReflectModel<'_>>,
 ) -> Result<ReflectPass, AmrError> {
+    let config = store.root().parent().unwrap_or(store.root());
+    let generation = crate::temporal_memory::wipe_generation(config).map_err(AmrError::Io)?;
     let (before, _) = store.recallable();
-    let chats: Vec<Chat<'_>> = sessions
+    let mut chats: Vec<Chat<'_>> = sessions
         .iter()
         .rev()
         .filter(|info| !is_scratch(&info.id))
         .map(build_chat)
         .collect();
+    let mut turns: Vec<(&str, &mut Vec<Exchange>)> = chats
+        .iter_mut()
+        .map(|c| (c.info.id.as_str(), &mut c.exchanges))
+        .collect();
+    crate::temporal_memory::drop_forgotten_turns(config, &mut turns).map_err(AmrError::Io)?;
     let mut pass = ReflectPass {
         chats: chats.len(),
         skipped: chats.iter().map(|c| c.unsafe_turns).sum(),
@@ -166,18 +181,40 @@ pub fn reflect_sessions(
     };
     let mut new_ids = Vec::new();
     let read = model.and_then(|m| ask_model(m, &chats, &before).map(|r| (m.label, r)));
-    let fallback_from = match read {
-        Some((label, (seen, facts))) => {
+    if read.is_some()
+        && crate::temporal_memory::wipe_generation(config).map_err(AmrError::Io)? != generation
+    {
+        // The user wiped memory while the model was reading these chats.
+        return Ok(pass);
+    }
+    let forgotten = store.forgotten_turns();
+    let (older, facts) = match read {
+        Some((label, (from, facts))) => {
             pass.by = Some(label.to_string());
-            for fact in &facts {
-                apply_model_fact(store, &chats[..seen], fact, now_ms, &mut pass, &mut new_ids)?;
-            }
-            seen
+            (from, facts)
         }
-        None => 0,
+        None => (chats.len(), Vec::new()),
     };
-    for chat in &chats[fallback_from..] {
-        fallback_chat(store, chat, now_ms, &mut pass, &mut new_ids)?;
+    for chat in &chats[..older] {
+        if fallback_chat(store, chat, &forgotten, now_ms, &mut pass, &mut new_ids)? {
+            if pass.by.is_some() {
+                pass.overflow += 1;
+            } else {
+                pass.uninspected += 1;
+                pass.needs_model = true;
+            }
+        }
+    }
+    for fact in &facts {
+        apply_model_fact(
+            store,
+            &chats[older..],
+            fact,
+            &forgotten,
+            now_ms,
+            &mut pass,
+            &mut new_ids,
+        )?;
     }
     let (after, _) = store.recallable();
     let superseded = store.superseded_ids();
@@ -360,8 +397,9 @@ struct ModelFact {
     replaces: Option<String>,
 }
 
-/// One call over the chats that fit [`CHAT_BUDGET`]: how many it read, and the
-/// contextual insights it synthesized. `None` when no safe turns exist, the
+/// One call over the newest chats that fit [`CHAT_BUDGET`], sent oldest
+/// first: where in `chats` they start, and the contextual insights it
+/// synthesized. `None` when no safe turns exist, the
 /// call fails, or the reply is not usable.
 fn ask_model(
     model: ReflectModel<'_>,
@@ -371,10 +409,11 @@ fn ask_model(
     if !chats.iter().any(Chat::has_safe_turns) {
         return None;
     }
-    let mut body = String::new();
-    let mut seen = 0;
-    for (n, chat) in chats.iter().enumerate() {
-        let mut part = format!("Chat {}:\n", n + 1);
+    let mut parts = Vec::new();
+    let mut used = 0;
+    let mut from = chats.len();
+    for (n, chat) in chats.iter().enumerate().rev() {
+        let mut part = String::new();
         for ex in &chat.exchanges {
             if !ex.safe || ex.user.is_empty() {
                 continue;
@@ -387,15 +426,23 @@ fn ask_model(
                 part.push_str(&format!("    outcomes: {}\n", ex.outcomes.join("; ")));
             }
         }
-        if !body.is_empty() && body.len() + part.len() > CHAT_BUDGET {
+        let cost = part.len() + format!("Chat {}:\n", n + 1).len();
+        if !parts.is_empty() && used + cost > CHAT_BUDGET {
             break;
         }
-        body.push_str(&part);
-        seen = n + 1;
+        used += cost;
+        parts.push(part);
+        from = n;
     }
-    if seen == 0 {
+    if !chats[from..].iter().any(Chat::has_safe_turns) {
         return None;
     }
+    let body: String = parts
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(n, part)| format!("Chat {}:\n{part}", n + 1))
+        .collect();
     let mut lines = String::new();
     for node in known
         .iter()
@@ -430,7 +477,7 @@ fn ask_model(
             .ok()?;
     let reply: ModelReply =
         serde_json::from_str(crate::dream_model::strip_fence(&turn.text)).ok()?;
-    Some((seen, reply.facts))
+    Some((from, reply.facts))
 }
 
 const SYSTEM: &str =
@@ -462,6 +509,7 @@ fn apply_model_fact(
     store: &AmrStore,
     seen: &[Chat<'_>],
     fact: &ModelFact,
+    forgotten: &BTreeSet<String>,
     now_ms: u64,
     pass: &mut ReflectPass,
     new_ids: &mut Vec<String>,
@@ -478,6 +526,11 @@ fn apply_model_fact(
         pass.skipped += 1;
         return Ok(());
     };
+    let source = format!("chat:{}#{}", chat.info.id, fact.turn);
+    if forgotten.contains(&source) {
+        pass.skipped += 1;
+        return Ok(());
+    }
     if contains_tier_a_secret(&exchange.user)
         || classify_sensitivity(&exchange.user) == Sensitivity::PersonalSensitive
         || contains_tier_a_secret(&exchange.assistant)
@@ -533,7 +586,7 @@ fn apply_model_fact(
         learned,
         continue_learning,
         category,
-        source: format!("chat:{}#{}", chat.info.id, fact.turn),
+        source,
         tags: vec!["reflect".into(), "context".into()],
         confidence: if fact.replaces.is_some() { 0.85 } else { 0.75 },
         node_type: None,
@@ -554,19 +607,25 @@ fn apply_model_fact(
 /// Deterministic fallback when no model is available, the model fails, or chats
 /// exceed [`CHAT_BUDGET`]. Never dumps raw chat via `note_chat`; only persists
 /// high-signal deterministic context synthesis through [`ContextCard`] +
-/// [`note_context`], and marks substantive un-synthesized chats as `uninspected`.
+/// [`note_context`]. True when the chat has substantive turns it could not
+/// synthesize.
 fn fallback_chat(
     store: &AmrStore,
     chat: &Chat<'_>,
+    forgotten: &BTreeSet<String>,
     now_ms: u64,
     pass: &mut ReflectPass,
     new_ids: &mut Vec<String>,
-) -> Result<(), AmrError> {
+) -> Result<bool, AmrError> {
     let mut synthesized_any = false;
     let mut had_substantive_gap = false;
 
     for ex in &chat.exchanges {
         if !ex.safe || ex.user.is_empty() {
+            continue;
+        }
+        if forgotten.contains(&format!("chat:{}#{}", chat.info.id, ex.turn)) {
+            pass.skipped += 1;
             continue;
         }
         if let Some((card, old_value)) = deterministic_card_for_exchange(chat.info, ex) {
@@ -586,11 +645,7 @@ fn fallback_chat(
         }
     }
 
-    if !synthesized_any && had_substantive_gap {
-        pass.uninspected += 1;
-        pass.needs_model = true;
-    }
-    Ok(())
+    Ok(!synthesized_any && had_substantive_gap)
 }
 
 fn deterministic_card_for_exchange(

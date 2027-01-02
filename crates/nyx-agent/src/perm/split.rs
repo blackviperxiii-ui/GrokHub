@@ -52,7 +52,22 @@ struct Peel {
 }
 
 pub fn analyze(script: &str) -> Facts {
-    analyze_with(script, cfg!(windows))
+    analyze_with(script, host_powershell())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The shell a test reads commands as, whatever box it runs on.
+    pub(super) static TEST_POWERSHELL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn host_powershell() -> bool {
+    #[cfg(test)]
+    if let Some(powershell) = TEST_POWERSHELL.get() {
+        return powershell;
+    }
+    cfg!(windows)
 }
 
 /// `powershell` is the shell that will run the script. There a backslash is
@@ -831,4 +846,384 @@ fn skip_ws(chars: &[char], mut i: usize) -> usize {
 
 fn safe_sink(target: &str) -> bool {
     matches!(target, "/dev/null" | "/dev/stdout" | "/dev/stderr")
+}
+
+/// Every command `script` may run, read loosely, for deny rules only. A
+/// variable, a redirect or a block never hides the commands after it.
+pub(super) fn deny_probes(script: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    loose_probes(script, host_powershell(), 0, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn loose_probes(script: &str, powershell: bool, depth: usize, out: &mut Vec<String>) {
+    if depth > 4 {
+        return;
+    }
+    let mut scan = Loose {
+        chars: script.chars().collect(),
+        i: 0,
+        powershell,
+        unsure: false,
+        found: Vec::new(),
+    };
+    scan.commands(None, 0);
+    if scan.unsure {
+        // Where a quote or a block ends is unclear, so read every piece.
+        scan.found.extend(
+            script
+                .split(['\n', '\r', ';', '&', '|', '(', ')', '{', '}', '`'])
+                .map(|piece| {
+                    piece
+                        .split_whitespace()
+                        .map(|word| word.replace(['\'', '"'], ""))
+                        .collect()
+                }),
+        );
+    }
+    for words in scan.found {
+        loose_command(&words, powershell, depth, out);
+    }
+}
+
+fn push_probe(out: &mut Vec<String>, words: &[String]) {
+    let text = words.join(" ");
+    if !text.is_empty() {
+        out.push(text);
+    }
+}
+
+fn loose_command(words: &[String], powershell: bool, depth: usize, out: &mut Vec<String>) {
+    push_probe(out, words);
+    let mut rest = words;
+    while let Some(head) = rest.first() {
+        let name = risk::program_name(head);
+        let skip = if powershell && head.starts_with('$') {
+            match rest.get(1).map(String::as_str) {
+                Some("=" | "+=") => 2,
+                _ if head.ends_with('=') => 1,
+                _ => break,
+            }
+        } else if assignment_name(head).is_some() {
+            1
+        } else {
+            match name.as_str() {
+                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "."
+                | "nohup" | "builtin" | "setsid" | "time" => 1 + flags(&rest[1..], &[]),
+                "exec" => 1 + flags(&rest[1..], &["-a"]),
+                "command" if !matches!(rest.get(1).map(String::as_str), Some("-v" | "-V")) => {
+                    1 + flags(&rest[1..], &[])
+                }
+                "sudo" | "doas" | "pkexec" => {
+                    1 + flags(&rest[1..], &["-u", "-g", "-C", "-D", "-h", "-p", "-U"])
+                }
+                "xargs" => 1 + flags(&rest[1..], &["-I", "-n", "-P", "-L", "-d", "-E", "-s"]),
+                "eval" | "iex" | "invoke-expression" => {
+                    loose_probes(&rest[1..].join(" "), powershell, depth + 1, out);
+                    return;
+                }
+                _ => match wrapper_kind(rest) {
+                    Some(_) => match strip_one(rest) {
+                        Strip::Inner { words: inner, .. } => rest.len() - inner.len(),
+                        Strip::Opaque { payload } => {
+                            if let Some(payload) = payload {
+                                loose_probes(&payload, powershell, depth + 1, out);
+                            }
+                            return;
+                        }
+                    },
+                    None => break,
+                },
+            }
+        };
+        rest = &rest[skip.min(rest.len())..];
+        push_probe(out, rest);
+    }
+    let Some(head) = rest.first() else {
+        return;
+    };
+    let name = risk::program_name(head);
+    if name != *head {
+        let mut named = rest.to_vec();
+        named[0] = name.clone();
+        push_probe(out, &named);
+    }
+    let after = |is_flag: &dyn Fn(&str) -> bool| {
+        rest.iter()
+            .skip(1)
+            .position(|word| is_flag(word))
+            .map(|at| &rest[at + 2..])
+    };
+    match name.as_str() {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
+            let inner = after(&|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'));
+            if let Some(script) = inner.and_then(<[String]>::first) {
+                loose_probes(script, false, depth + 1, out);
+            }
+        }
+        "pwsh" | "powershell" => {
+            let inner = after(&|w| {
+                let w = w.to_ascii_lowercase();
+                w.len() > 1 && "-command".starts_with(&w)
+            });
+            if let Some(script) = inner {
+                loose_probes(&script.join(" "), true, depth + 1, out);
+            }
+        }
+        "cmd" => {
+            let inner = after(&|w| w.eq_ignore_ascii_case("/c") || w.eq_ignore_ascii_case("/k"));
+            if let Some(script) = inner {
+                loose_probes(&script.join(" "), true, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// How many leading words are flags, counting the value after each of `valued`.
+fn flags(words: &[String], valued: &[&str]) -> usize {
+    let mut n = 0;
+    while let Some(word) = words.get(n).filter(|w| w.starts_with('-')) {
+        n += if valued.contains(&word.as_str()) {
+            2
+        } else {
+            1
+        };
+        if word == "--" {
+            break;
+        }
+    }
+    n
+}
+
+struct Loose {
+    chars: Vec<char>,
+    i: usize,
+    powershell: bool,
+    unsure: bool,
+    found: Vec<Vec<String>>,
+}
+
+#[derive(Default)]
+struct LooseCmd {
+    words: Vec<String>,
+    cur: String,
+    started: bool,
+    /// The word being read is a redirect's target.
+    target: bool,
+    /// The word being read names a heredoc's end.
+    heredoc: bool,
+}
+
+impl LooseCmd {
+    fn push(&mut self, c: char) {
+        self.cur.push(c);
+        self.started = true;
+    }
+
+    fn end_word(&mut self, heredocs: &mut Vec<String>) {
+        if !std::mem::take(&mut self.started) {
+            return;
+        }
+        let word = std::mem::take(&mut self.cur);
+        if std::mem::take(&mut self.heredoc) {
+            heredocs.push(word);
+        } else if !std::mem::take(&mut self.target) {
+            self.words.push(word);
+        }
+    }
+}
+
+impl Loose {
+    fn peek(&self, ahead: usize) -> Option<char> {
+        self.chars.get(self.i + ahead).copied()
+    }
+
+    fn escape(&self) -> char {
+        if self.powershell {
+            '`'
+        } else {
+            '\\'
+        }
+    }
+
+    fn quote_of(&self, c: char) -> Option<char> {
+        match c {
+            '\'' | '"' => Some(c),
+            '\u{2018}'..='\u{201b}' if self.powershell => Some('\''),
+            '\u{201c}'..='\u{201e}' if self.powershell => Some('"'),
+            _ => None,
+        }
+    }
+
+    fn end(&mut self, cmd: &mut LooseCmd, heredocs: &mut Vec<String>) {
+        cmd.end_word(heredocs);
+        let done = std::mem::take(cmd);
+        if !done.words.is_empty() {
+            self.found.push(done.words);
+        }
+    }
+
+    /// Reads commands up to `close`, or to the end.
+    fn commands(&mut self, close: Option<char>, depth: usize) {
+        if depth > 16 {
+            self.unsure = true;
+            return;
+        }
+        let mut cmd = LooseCmd::default();
+        let mut heredocs = Vec::new();
+        let mut open = 0usize;
+        while let Some(c) = self.peek(0) {
+            let next = self.peek(1);
+            self.i += 1;
+            if c == self.escape() {
+                self.escaped(&mut cmd);
+            } else if Some(c) == close && open == 0 {
+                self.end(&mut cmd, &mut heredocs);
+                return;
+            } else if let Some(q) = self.quote_of(c) {
+                cmd.started = true;
+                self.quoted(q, &mut cmd, depth);
+            } else if !self.substitution(c, &mut cmd, depth) {
+                match c {
+                    '$' if next == Some('{') => {
+                        cmd.push('$');
+                        while let Some(inner) = self.peek(0) {
+                            self.i += 1;
+                            cmd.push(inner);
+                            if inner == '}' {
+                                break;
+                            }
+                        }
+                    }
+                    '#' if !cmd.started => {
+                        while self
+                            .peek(0)
+                            .is_some_and(|c| c != '\n' && !(self.powershell && c == '\r'))
+                        {
+                            self.i += 1;
+                        }
+                    }
+                    '<' if self.powershell && next == Some('#') => {
+                        while self.peek(0).is_some()
+                            && !(self.peek(0) == Some('#') && self.peek(1) == Some('>'))
+                        {
+                            self.i += 1;
+                        }
+                        self.i += 2;
+                    }
+                    '&' if next == Some('>') && !self.powershell => {}
+                    '<' | '>' => {
+                        if cmd.cur.chars().all(|c| c.is_ascii_digit() || c == '*') {
+                            cmd.cur.clear();
+                            cmd.started = false;
+                        }
+                        cmd.end_word(&mut heredocs);
+                        let mut run = 1;
+                        while matches!(self.peek(0), Some('<' | '>' | '&' | '|')) {
+                            self.i += 1;
+                            run += 1;
+                        }
+                        if c == '<' && next == Some('<') && run == 2 && !self.powershell {
+                            if self.peek(0) == Some('-') {
+                                self.i += 1;
+                            }
+                            cmd.heredoc = true;
+                        } else {
+                            cmd.target = true;
+                        }
+                    }
+                    '\n' | '\r' => {
+                        self.end(&mut cmd, &mut heredocs);
+                        for end in heredocs.drain(..) {
+                            self.skip_heredoc(&end);
+                        }
+                    }
+                    '(' => {
+                        open += 1;
+                        self.end(&mut cmd, &mut heredocs);
+                    }
+                    ')' => {
+                        open = open.saturating_sub(1);
+                        self.end(&mut cmd, &mut heredocs);
+                    }
+                    ';' | '&' | '|' | '{' | '}' => self.end(&mut cmd, &mut heredocs),
+                    c if c.is_whitespace() => cmd.end_word(&mut heredocs),
+                    c => cmd.push(c),
+                }
+            }
+        }
+        self.end(&mut cmd, &mut heredocs);
+        self.unsure |= close.is_some();
+    }
+
+    fn escaped(&mut self, cmd: &mut LooseCmd) {
+        match self.peek(0) {
+            Some('\n') => self.i += 1,
+            Some('\r') if self.peek(1) == Some('\n') => self.i += 2,
+            Some(c) => {
+                self.i += 1;
+                cmd.push(c);
+            }
+            None => {}
+        }
+    }
+
+    /// Reads a `$(…)`, `<(…)` or backtick command that `c` opens.
+    fn substitution(&mut self, c: char, cmd: &mut LooseCmd, depth: usize) -> bool {
+        let close = match c {
+            '$' | '<' | '>' if self.peek(0) == Some('(') => ')',
+            '@' if self.powershell && self.peek(0) == Some('(') => ')',
+            '`' if !self.powershell => '`',
+            _ => return false,
+        };
+        if close == ')' {
+            self.i += 1;
+        }
+        self.commands(Some(close), depth + 1);
+        cmd.cur.push_str("$()");
+        cmd.started = true;
+        true
+    }
+
+    fn quoted(&mut self, q: char, cmd: &mut LooseCmd, depth: usize) {
+        while let Some(c) = self.peek(0) {
+            self.i += 1;
+            if self.quote_of(c) == Some(q) {
+                return;
+            }
+            if q == '\'' {
+                cmd.push(c);
+            } else if c == self.escape() {
+                match self.peek(0) {
+                    Some('"' | '\\' | '$' | '`' | '\n') => self.escaped(cmd),
+                    _ if self.powershell => self.escaped(cmd),
+                    _ => cmd.push(c),
+                }
+            } else if !(matches!(c, '$' | '`') && self.substitution(c, cmd, depth)) {
+                cmd.push(c);
+            }
+        }
+        self.unsure = true;
+    }
+
+    /// Steps over a heredoc's body. One with no end line was likely no
+    /// heredoc, so what follows is still read.
+    fn skip_heredoc(&mut self, end: &str) {
+        let mut at = self.i;
+        while at < self.chars.len() {
+            let len = self.chars[at..]
+                .iter()
+                .position(|c| *c == '\n')
+                .unwrap_or(self.chars.len() - at);
+            let line: String = self.chars[at..at + len].iter().collect();
+            at += len + 1;
+            if line.trim() == end {
+                self.i = at.min(self.chars.len());
+                return;
+            }
+        }
+    }
 }
