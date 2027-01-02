@@ -1,0 +1,1 @@
+- Helpers: in a project chat, Review and helpers you ask for by name now start even on a quick question. An on-device model gets the diff to review inline, and a refused helper no longer prompts a note that the tool was available.
