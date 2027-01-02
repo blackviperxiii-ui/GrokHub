@@ -274,13 +274,16 @@ struct State {
     hf: Option<HfJob>,
 }
 
+/// What a Hugging Face download came to.
+type HfOutcome = Result<String, String>;
+
 /// A download from the Hugging Face browse, queued as `model`.
 struct HfJob {
     model: &'static LocalModel,
     repo: String,
     path: String,
     /// Gets the result. Dropped with a stopped queue.
-    reply: Sender<Result<String, String>>,
+    reply: Sender<HfOutcome>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -1516,7 +1519,7 @@ fn hf_cancelled(name: &str) -> String {
     format!("Cancelled the {name} download.")
 }
 
-fn hf_result(name: &str, result: &Receiver<Result<String, String>>) -> Result<String, String> {
+fn hf_result(name: &str, result: &Receiver<HfOutcome>) -> HfOutcome {
     result.recv().unwrap_or_else(|_| Ok(hf_cancelled(name)))
 }
 
@@ -1549,7 +1552,7 @@ fn enqueue_hf(
     s: &mut State,
     repo: &str,
     path: &str,
-) -> Result<(&'static str, bool, Receiver<Result<String, String>>), String> {
+) -> Result<(&'static str, bool, Receiver<HfOutcome>), String> {
     md::hf_file_name(path.trim())?;
     let series = nyx_core::hf_gguf::split_series(path.trim().trim_start_matches('/'))?;
     let model = hf_model(md::hf_file_name(&series[0])?);

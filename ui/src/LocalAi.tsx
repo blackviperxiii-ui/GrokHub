@@ -283,13 +283,25 @@ export function LocalAi({
 
   // Runs each time this section shows. With unsaved edits the form stays as it
   // is and only the status refreshes.
-  function refreshFromLibrary(next: LocalAiView) {
+  const refresh = useEffectEvent((next: LocalAiView) => {
     const base = view?.config;
     const edited = base !== undefined && isFormEdited(base);
     if (!edited) return show(next);
     keepForm(next);
-  }
-  const refresh = useEffectEvent(refreshFromLibrary);
+  });
+  const [libraryChanges, setLibraryChanges] = useState(0);
+  useEffect(() => {
+    if (libraryChanges === 0) return;
+    let active = true;
+    void getLocalAi()
+      .then((next) => {
+        if (active) refresh(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [libraryChanges]);
 
   /** Saves a crash-card fix and loads the model again with it. */
   function reloadWith(next: LocalAiConfig, said = "") {
@@ -1236,21 +1248,21 @@ export function LocalAi({
           {config.ownFiles.length > 0 && (
             <ul aria-label="Added model files">
               {config.ownFiles.map((path) => {
-                  // Ollama names its files by hash; show the model's name.
-                  const known = /^sha256-[0-9a-f]{64}$/i.test(fileName(path))
-                    ? ([...view.picker.onThisPc, ...extraFiles].find((f) => f.path === path) ??
-                      view.modelChoices?.find((c) => c.id === path))
-                    : undefined;
-                  const name = known?.name ?? fileName(path);
-                  return (
-                    <li key={path} className="local-model file" aria-label={name}>
-                      <span className="local-model-name">{name}</span>
-                      <span className="local-model-meta">{path}</span>
-                      <button type="button" className="quiet remove-file" onClick={() => removePath(path)}>
-                        Remove
-                      </button>
-                    </li>
-                  );
+                // Ollama names its files by hash; show the model's name.
+                const known = /^sha256-[0-9a-f]{64}$/i.test(fileName(path))
+                  ? ([...view.picker.onThisPc, ...extraFiles].find((f) => f.path === path) ??
+                    view.modelChoices?.find((c) => c.id === path))
+                  : undefined;
+                const name = known?.name ?? fileName(path);
+                return (
+                  <li key={path} className="local-model file" aria-label={name}>
+                    <span className="local-model-name">{name}</span>
+                    <span className="local-model-meta">{path}</span>
+                    <button type="button" className="quiet remove-file" onClick={() => removePath(path)}>
+                      Remove
+                    </button>
+                  </li>
+                );
               })}
             </ul>
           )}
@@ -1421,7 +1433,7 @@ export function LocalAi({
         )}
       <ModelLibrary
         focus={focus}
-        onChanged={() => void getLocalAi().then(refreshFromLibrary).catch(() => undefined)}
+        onChanged={() => setLibraryChanges((n) => n + 1)}
       />
     </section>
   );

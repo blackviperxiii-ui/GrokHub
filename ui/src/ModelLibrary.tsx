@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   cancelModelDownloads,
   downloadHfGguf,
@@ -265,10 +265,7 @@ export function ModelLibrary({ focus, onChanged }: { focus?: LibraryFocus; onCha
     );
   };
 
-  const changedRef = useRef(onChanged);
-  useEffect(() => {
-    changedRef.current = onChanged;
-  }, [onChanged]);
+  const changed = useEffectEvent(() => onChanged?.());
 
   useEffect(() => {
     let stop: (() => void) | undefined;
@@ -292,7 +289,7 @@ export function ModelLibrary({ focus, onChanged }: { focus?: LibraryFocus; onCha
       }
       // The worker stopped: rows changed on disk, so read them again.
       if (!next.running) {
-        changedRef.current?.();
+        changed();
         const seq = ++seqRef.current;
         getModelLibrary().then(
           (fresh) => {
@@ -404,8 +401,9 @@ export function ModelLibrary({ focus, onChanged }: { focus?: LibraryFocus; onCha
       }
       return null;
     }
-    const remove = () =>
-      confirmRemove?.kind === "row" && confirmRemove.id === row.id ? (
+    const confirming = confirmRemove?.kind === "row" && confirmRemove.id === row.id;
+    const remove =
+      confirming ? (
         <ConfirmRow
           question={confirmRemove.question}
           action="Remove"
@@ -448,16 +446,16 @@ export function ModelLibrary({ focus, onChanged }: { focus?: LibraryFocus; onCha
           </button>
         );
         if (!row.needsEngine) return fetchButton;
-        if (confirmRemove?.kind === "row" && confirmRemove.id === row.id) return remove();
+        if (confirming) return remove;
         return (
           <div className="card-buttons">
             {fetchButton}
-            {remove()}
+            {remove}
           </div>
         );
       }
       case "downloaded":
-        return remove();
+        return remove;
       case "downloading":
         return barPlace === "row" && status.job?.id === row.id
           ? queueBar(row.id, `${row.name} download progress`, "local-draft-progress")
@@ -468,7 +466,7 @@ export function ModelLibrary({ focus, onChanged }: { focus?: LibraryFocus; onCha
         return (
           <>
             <p className="note">In use.</p>
-            {remove()}
+            {remove}
           </>
         );
       case "wontRun":
