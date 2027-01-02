@@ -158,6 +158,7 @@ pub fn set_channel(config_dir: &Path, channel: Channel) -> Result<(), String> {
     #[cfg(desktop)]
     if changed {
         plugin::clear_staged();
+        crate::update_defer::clear_deferred(config_dir);
     }
     Ok(())
 }
@@ -534,6 +535,18 @@ pub mod plugin {
         *phase = UpdatePhase::Idle;
     }
 
+    fn staged_version() -> Option<String> {
+        STAGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.update.version.clone())
+    }
+
+    fn downloading() -> bool {
+        DOWNLOAD_BUSY.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// What the chat strip and Updates page show right now.
     pub fn phase() -> UpdatePhase {
         PHASE.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -567,15 +580,48 @@ pub mod plugin {
     /// success, so a background check that fails still shows somewhere.
     /// Offline on purpose isn't a failed check, so it clears the record.
     pub async fn check(app: &AppHandle, config_dir: &Path) -> Result<Option<Update>, String> {
+        let epoch = epoch_now();
         let result = match nyx_core::offline::refuse() {
             Ok(()) => check_once(app, config_dir).await,
             Err(e) => Err(e),
         };
         record_check(&result);
         if let Ok(found) = &result {
-            crate::home_updates::note_app_update(found.as_ref().map(|u| u.version.clone()));
+            let offered = found.as_ref().map(|u| u.version.clone());
+            if epoch_holds(epoch) {
+                forget_stale_deferral(app, config_dir, epoch, offered.as_deref());
+            }
+            crate::home_updates::note_app_update(offered);
         }
         result
+    }
+
+    fn forget_stale_deferral(
+        app: &AppHandle,
+        config_dir: &Path,
+        epoch: u64,
+        offered: Option<&str>,
+    ) {
+        let staged = staged_version();
+        if !crate::update_defer::forget_stale(config_dir, offered, staged.as_deref()) {
+            return;
+        }
+        if let UpdatePhase::Ready {
+            version,
+            note: Some(note),
+        } = phase()
+        {
+            if note == crate::update_defer::DEFER_NOTE {
+                set_phase_for(
+                    app,
+                    epoch,
+                    UpdatePhase::Ready {
+                        version,
+                        note: None,
+                    },
+                );
+            }
+        }
     }
 
     /// What a failed plugin check tells the user. A release with no entry
@@ -649,6 +695,15 @@ pub mod plugin {
     /// install or restart: the chat stays free, and [`apply`] waits for a
     /// Restart tap. Progress goes out on [`PROGRESS_EVENT`].
     pub async fn download(app: &AppHandle, config_dir: &Path) -> Result<(), String> {
+        download_only(app, config_dir, None).await
+    }
+
+    /// [`download`], staging nothing when `only` names another version.
+    async fn download_only(
+        app: &AppHandle,
+        config_dir: &Path,
+        only: Option<&str>,
+    ) -> Result<(), String> {
         let Some(_busy) = DownloadGuard::claim() else {
             return Err("an update is already downloading".into());
         };
@@ -663,6 +718,9 @@ pub mod plugin {
             return Ok(());
         }
         let version = update.version.clone();
+        if only.is_some_and(|only| only != version) {
+            return Ok(());
+        }
         // Drop any earlier ready package so Retry always fetches fresh bytes.
         {
             let mut staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
@@ -723,7 +781,7 @@ pub mod plugin {
                     }
                     *staged = Some(Staged { update, bytes });
                 }
-                let note = ready_note_for(config_dir, &version);
+                let note = ready_note_for(config_dir, &version, epoch, only.is_some());
                 if !set_phase_for(
                     app,
                     epoch,
@@ -761,15 +819,31 @@ pub mod plugin {
     /// while a print is active). Auto install after a deferred print must pass
     /// `force: false` so a still-busy printer keeps the package staged.
     pub async fn apply(app: &AppHandle, config_dir: &Path, force: bool) -> Result<(), String> {
-        let version_hint = STAGED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|s| s.update.version.clone())
-            .ok_or_else(|| "no update ready to restart into".to_string())?;
+        apply_only(app, config_dir, force, None).await
+    }
+
+    /// [`apply`], installing nothing when `only` names another version.
+    async fn apply_only(
+        app: &AppHandle,
+        config_dir: &Path,
+        force: bool,
+        only: Option<&str>,
+    ) -> Result<(), String> {
+        let epoch = epoch_now();
+        let version_hint =
+            staged_version().ok_or_else(|| "no update ready to restart into".to_string())?;
+        if only.is_some_and(|only| only != version_hint) {
+            return Ok(());
+        }
         let busy = crate::update_defer::any_print_busy(config_dir);
         let plan = crate::update_defer::plan_apply(busy, force);
-        crate::update_defer::record_plan(config_dir, &version_hint, &plan);
+        {
+            let _phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+            if !epoch_holds(epoch) {
+                return Ok(());
+            }
+            crate::update_defer::record_plan(config_dir, &version_hint, &plan);
+        }
         match plan {
             crate::update_defer::ApplyPlan::Defer { note } => {
                 set_phase(
@@ -795,11 +869,14 @@ pub mod plugin {
             }
         }
 
-        let staged = STAGED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .ok_or_else(|| "no update ready to restart into".to_string())?;
+        let staged = {
+            let mut slot = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+            if only.is_some() && slot.as_ref().map(|s| s.update.version.as_str()) != only {
+                return Ok(());
+            }
+            slot.take()
+        }
+        .ok_or_else(|| "no update ready to restart into".to_string())?;
         let remote = staged.update.version.clone();
         let from = version();
         // Keep a signed copy of the previous version so a bad update can be
@@ -872,38 +949,66 @@ pub mod plugin {
         app.restart()
     }
 
-    /// When a print ends (or on launch), install a deferred staged update.
-    pub async fn apply_if_deferred_and_idle(app: &AppHandle, config_dir: &Path) -> Result<(), String> {
-        if crate::update_defer::load_deferred(config_dir).is_none() {
-            return Ok(());
-        }
-        if crate::update_defer::any_print_busy(config_dir) {
-            if let UpdatePhase::Ready { version, .. } = phase() {
-                set_phase(
-                    app,
-                    UpdatePhase::Ready {
-                        version,
-                        note: Some(crate::update_defer::DEFER_NOTE.to_string()),
-                    },
-                );
-            }
-            return Ok(());
-        }
-        if STAGED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            // Staged bytes are process-local; re-download then install.
-            download(app, config_dir).await?;
-        }
-        apply(app, config_dir, false).await
+    /// Install a print-deferred update once every known print is idle. Runs
+    /// beside the release checks for as long as the app does.
+    pub async fn watch_deferred(app: AppHandle, config_dir: PathBuf, at_launch: Duration) {
+        let host = DeferredHost {
+            app,
+            dir: config_dir.clone(),
+        };
+        crate::update_defer::watch(&config_dir, &host, at_launch).await;
     }
 
-    fn ready_note_for(config_dir: &Path, version: &str) -> Option<String> {
-        if crate::update_defer::any_print_busy(config_dir) {
-            let _ = crate::update_defer::save_deferred(config_dir, version);
-            Some(crate::update_defer::DEFER_NOTE.to_string())
-        } else {
-            crate::update_defer::clear_deferred(config_dir);
-            None
+    struct DeferredHost {
+        app: AppHandle,
+        dir: PathBuf,
+    }
+
+    impl crate::update_defer::Host for DeferredHost {
+        async fn sleep(&self, wait: Duration) {
+            tokio::time::sleep(wait).await;
         }
+
+        async fn print_busy(&self) -> bool {
+            let dir = self.dir.clone();
+            tauri::async_runtime::spawn_blocking(move || crate::update_defer::any_print_busy(&dir))
+                .await
+                .unwrap_or(true)
+        }
+
+        fn downloading(&self) -> bool {
+            downloading()
+        }
+
+        fn staged(&self) -> Option<String> {
+            staged_version()
+        }
+
+        async fn check(&self) -> Result<Option<String>, String> {
+            Ok(check(&self.app, &self.dir).await?.map(|u| u.version))
+        }
+
+        async fn download(&self, version: &str) -> Result<(), String> {
+            download_only(&self.app, &self.dir, Some(version)).await
+        }
+
+        async fn install(&self, version: &str) -> Result<(), String> {
+            apply_only(&self.app, &self.dir, false, Some(version)).await
+        }
+    }
+
+    fn ready_note_for(
+        config_dir: &Path,
+        version: &str,
+        epoch: u64,
+        refetched: bool,
+    ) -> Option<String> {
+        let busy = crate::update_defer::any_print_busy(config_dir);
+        let _phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+        if !epoch_holds(epoch) {
+            return None;
+        }
+        crate::update_defer::record_staged(config_dir, version, busy, refetched).map(str::to_string)
     }
 }
 

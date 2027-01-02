@@ -112,9 +112,12 @@ pub(crate) async fn restart_shell_update(
     }
 }
 
-/// One-click go-back to the lasting previous signed version (Windows / macOS).
+/// One-click go-back to the lasting previous version (Windows / macOS).
 #[tauri::command]
-pub(crate) fn go_back_shell_update(state: State<'_, ShellState>) -> Result<(), String> {
+pub(crate) fn go_back_shell_update(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
     #[cfg(desktop)]
     {
         use crate::update_rollback::{self, LaunchAction};
@@ -123,20 +126,25 @@ pub(crate) fn go_back_shell_update(state: State<'_, ShellState>) -> Result<(), S
         match update_rollback::go_back(&dir, &running)? {
             LaunchAction::Continue => Err("Couldn't go back to the previous version.".into()),
             LaunchAction::Relaunch(old) => {
+                // Also frees the single-instance lock, or the old version
+                // would hand over to this one and quit.
+                crate::before_update_exit(&app);
                 let mut cmd = nyx_core::proc_util::command(&old);
                 cmd.args(std::env::args_os().skip(1));
-                cmd.spawn()
-                    .map_err(|e| format!("Couldn't start the previous version: {e}"))?;
+                if let Err(e) = cmd.spawn() {
+                    eprintln!("couldn't start the previous version: {e}");
+                }
                 std::process::exit(0);
             }
             LaunchAction::ExitAfterInstaller => {
+                crate::before_update_exit(&app);
                 std::process::exit(0);
             }
         }
     }
     #[cfg(not(desktop))]
     {
-        let _ = state;
+        let _ = (app, state);
         Err("Going back isn't available on this device.".into())
     }
 }
@@ -145,8 +153,14 @@ pub(crate) fn go_back_shell_update(state: State<'_, ShellState>) -> Result<(), S
 /// Auto-install only runs for a deferred update once every known print is idle.
 #[cfg(desktop)]
 pub(crate) fn watch_for_updates(app: AppHandle, config_dir: PathBuf) {
+    const FIRST_LOOK: Duration = Duration::from_secs(90);
+    tauri::async_runtime::spawn(shell_update::plugin::watch_deferred(
+        app.clone(),
+        config_dir.clone(),
+        FIRST_LOOK,
+    ));
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(90)).await;
+        tokio::time::sleep(FIRST_LOOK).await;
         loop {
             let mut view = shell_update::UpdateView::now(&config_dir);
             if view.updatable {
@@ -161,23 +175,8 @@ pub(crate) fn watch_for_updates(app: AppHandle, config_dir: PathBuf) {
                 if view.available.is_some() || view.check_failed.is_some() || had_failed {
                     startup_timing::emit_or_queue(&app, shell_update::UPDATE_EVENT, &view);
                 }
-                // Deferred install after a print: once idle, finish the update.
-                if crate::update_defer::load_deferred(&config_dir).is_some() {
-                    if let Err(e) =
-                        shell_update::plugin::apply_if_deferred_and_idle(&app, &config_dir).await
-                    {
-                        eprintln!("deferred update install: {e}");
-                    }
-                }
             }
-            // While a print-deferred update is waiting, poll more often than
-            // the two-hour check so install happens soon after the job ends.
-            let wait = if crate::update_defer::load_deferred(&config_dir).is_some() {
-                Duration::from_secs(60)
-            } else {
-                shell_update::CHECK_EVERY
-            };
-            tokio::time::sleep(wait).await;
+            tokio::time::sleep(shell_update::CHECK_EVERY).await;
         }
     });
 }

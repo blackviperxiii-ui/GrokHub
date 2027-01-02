@@ -509,7 +509,7 @@ fn unpack(
             let _ = fs::remove_file(&app);
         }
         "zip" => rd::extract_archive(file, ArchiveFormat::Zip, into)?,
-        "dmg" => copy_from_disk_image(engine, host, file, into)?,
+        "dmg" => copy_from_disk_image(engine.name, engine.programs(Os::Macos), host, file, into)?,
         "msi" => {
             let file = with_extension(file, "msi")?;
             let args = format!(
@@ -557,8 +557,10 @@ fn run_setup(host: &Host, program: &Path, args: &str, admin: bool) -> Result<(),
     )
 }
 
-fn copy_from_disk_image(
-    engine: &Engine,
+/// Copy the app that holds one of `programs` out of a Mac disk image.
+pub(crate) fn copy_from_disk_image(
+    label: &str,
+    programs: &[&str],
     host: &Host,
     image: &Path,
     into: &Path,
@@ -591,8 +593,8 @@ fn copy_from_disk_image(
             attach(&plain)
         })
         .and_then(|()| {
-            let program = find_program(&mount, engine.programs(Os::Macos), 8)
-                .ok_or_else(|| format!("{} isn't in the maker's download.", engine.name))?;
+            let program = find_program(&mount, programs, 8)
+                .ok_or_else(|| format!("{label} isn't in the maker's download."))?;
             let app = program
                 .ancestors()
                 .filter(|p| p.extension().is_some_and(|e| e == "app"))

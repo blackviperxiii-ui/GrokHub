@@ -1,7 +1,8 @@
 //! Parametric CAD compilation, mandatory mesh repair gate, and closed-loop review.
 //!
 //! - OpenSCAD (`--backend=Manifold`, GPL-2.0+) always runs out-of-process from
-//!   `{config}/bin/openscad` (or `OPENSCAD_BIN` / `PATH`). It is never linked or bundled.
+//!   `{config}/bin/openscad` (or `OPENSCAD_BIN` / `PATH` / the usual install folders).
+//!   [`ensure_openscad`] downloads it on first use. It is never linked or bundled.
 //! - `build123d` (Apache-2.0) runs in the `nyx-mesh-worker` sidecar for B-Rep/STEP parts.
 //! - [`RepairedMesh`] seals the mandatory repair gate: every generated mesh must pass
 //!   `nyx-mesh-worker` repair, watertightness, positive volume, and build-volume checks
@@ -11,6 +12,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -20,8 +22,10 @@ use crate::model_download::{sha256_hex, Control, Progress};
 use crate::proc_util::{capture_cancellable, command, CaptureOutcome};
 use crate::runtime_download::{find_on_path, Fetch, Outcome, PlatformAsset};
 use crate::ssrf::runtime_download_url_ok;
-use crate::tool_engine::{Build, Tool};
+use crate::tool_engine::{self, Build, Tool};
 
+use super::engines::detect::{find_program, Host};
+use super::engines::Os;
 use super::mesh_worker::{
     BrepCompileRequest, BrepCompileResult, MeshInspect, MeshWorkerClient, WorkerError,
 };
@@ -60,8 +64,34 @@ pub const OPENSCAD: Tool = Tool {
             sha256: "539ef876d7f6fc3cda3b831938be33b31c6750defa5cdfd49a22df1dd5f39ac1",
             format: "zip",
         },
+        // Windows on Arm runs the x64 build.
+        Build {
+            key: "windows-aarch64",
+            url: "https://github.com/openscad/openscad/releases/download/openscad-2026.11-RC1/OpenSCAD-2026.11-RC1-x86-64.zip",
+            size: 70_568_953,
+            sha256: "539ef876d7f6fc3cda3b831938be33b31c6750defa5cdfd49a22df1dd5f39ac1",
+            format: "zip",
+        },
+        // One universal disk image for both kinds of Mac.
+        Build {
+            key: "macos-aarch64",
+            url: MAC_DMG,
+            size: 73_493_760,
+            sha256: MAC_DMG_SHA256,
+            format: tool_engine::DISK_IMAGE,
+        },
+        Build {
+            key: "macos-x86_64",
+            url: MAC_DMG,
+            size: 73_493_760,
+            sha256: MAC_DMG_SHA256,
+            format: tool_engine::DISK_IMAGE,
+        },
     ],
 };
+
+const MAC_DMG: &str = "https://github.com/openscad/openscad/releases/download/openscad-2026.11-RC1/OpenSCAD-2026.11-RC1.dmg";
+const MAC_DMG_SHA256: &str = "d89a28c7625e67d94708b39b2e2d8223a7c30b7f1027af3d3a610ec76e94fae6";
 
 pub fn openscad_asset_for(key: &str) -> Option<PlatformAsset> {
     OPENSCAD.asset_for(key)
@@ -93,7 +123,8 @@ pub fn validate_openscad_builds() -> Result<(), String> {
         if b.sha256.len() != 64 || !b.sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(format!("{}: sha256 must be 64 hex digits", b.key));
         }
-        if OPENSCAD
+        if b.format != tool_engine::DISK_IMAGE
+            && OPENSCAD
             .asset_for(b.key)
             .and_then(|a| a.archive_format())
             .is_none()
@@ -104,7 +135,8 @@ pub fn validate_openscad_builds() -> Result<(), String> {
     Ok(())
 }
 
-/// Locate OpenSCAD: managed install, then `OPENSCAD_BIN`, then `PATH`.
+/// Locate OpenSCAD: managed install, then `OPENSCAD_BIN`, then `PATH`, then
+/// the folders it is usually installed in.
 pub fn find_openscad(config_dir: &Path) -> Option<PathBuf> {
     if openscad_installed(config_dir) {
         return Some(openscad_cli_path(config_dir));
@@ -120,7 +152,79 @@ pub fn find_openscad(config_dir: &Path) -> Option<PathBuf> {
     } else {
         "openscad"
     };
-    find_on_path(exe)
+    find_on_path(exe).or_else(|| {
+        // Tests don't change with what this computer has installed.
+        if cfg!(test) {
+            return None;
+        }
+        openscad_in_usual_folders(&Host::current()?)
+    })
+}
+
+/// OpenSCAD where its installers put it, which is rarely on `PATH`.
+pub(crate) fn openscad_in_usual_folders(host: &Host) -> Option<PathBuf> {
+    let named = |dir: &Path| -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name().is_some_and(|n| {
+                    n.to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with("openscad")
+                })
+            })
+            .collect();
+        found.sort();
+        found.reverse();
+        found
+    };
+    let has_ext = |p: &Path, ext: &str| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    let in_roots = || host.roots.iter().flat_map(|root| named(root));
+    match host.os {
+        Os::Macos => in_roots()
+            .filter(|p| has_ext(p, "app"))
+            .map(|app| app.join("Contents/MacOS/OpenSCAD"))
+            .find(|p| p.is_file()),
+        // `openscad.com` is the console build, which waits and reports errors.
+        Os::Windows => in_roots()
+            .filter(|p| p.is_dir())
+            .find_map(|dir| find_program(&dir, &["openscad.com", "openscad.exe"], 1)),
+        Os::Linux => {
+            let apps = host.home.iter().flat_map(|h| named(&h.join(".local/bin")));
+            in_roots()
+                .chain(apps)
+                .find(|p| has_ext(p, "appimage") && p.is_file())
+                .or_else(|| {
+                    in_roots()
+                        .filter(|p| p.is_dir())
+                        .find_map(|dir| find_program(&dir, &["openscad", "AppRun"], 2))
+                })
+        }
+    }
+}
+
+/// Whether [`ensure_openscad`] can download OpenSCAD for this computer.
+pub fn openscad_downloadable() -> bool {
+    tool_engine::openscad().host_asset().is_some()
+}
+
+/// The OpenSCAD on this computer, or the pinned build downloaded now.
+pub fn ensure_openscad(
+    config_dir: &Path,
+    fetch: &dyn Fetch,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
+    if let Some(found) = find_openscad(config_dir) {
+        return Ok(found);
+    }
+    tool_engine::openscad()
+        .install_on_first_use(config_dir, "OpenSCAD", fetch, cancelled)
+        .map_err(|why| {
+            format!("{why} You can also install OpenSCAD yourself or set {OPENSCAD_ENV} to its program.")
+        })
 }
 
 /// Parameters for one headless OpenSCAD CLI invocation.
@@ -207,14 +311,51 @@ fn safe_input_path(path: &Path) -> OsString {
 
 /// Build CLI args for OpenSCAD (`--backend=Manifold`, out-of-process).
 pub fn build_openscad_args(req: &OpenScadRequest) -> Result<Vec<OsString>, OpenScadError> {
+    openscad_args(req, OpenScadOptions::CURRENT)
+}
+
+/// The options one OpenSCAD build takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenScadOptions {
+    /// Absent before 2024, in the 2021.01 release Linux distributions ship.
+    backend: bool,
+    binstl: bool,
+}
+
+impl OpenScadOptions {
+    const CURRENT: Self = Self {
+        backend: true,
+        binstl: true,
+    };
+
+    /// Read from `--help`. Text that isn't OpenSCAD's help changes nothing.
+    fn from_help(help: &str) -> Self {
+        if !help.contains("Usage: openscad") && !help.contains("Allowed options") {
+            return Self::CURRENT;
+        }
+        Self {
+            backend: help.contains("--backend"),
+            binstl: help.contains("binstl"),
+        }
+    }
+}
+
+fn openscad_args(
+    req: &OpenScadRequest,
+    options: OpenScadOptions,
+) -> Result<Vec<OsString>, OpenScadError> {
     if req.input_scad.as_os_str().is_empty() {
         return Err(OpenScadError::InvalidRequest("input_scad is empty".into()));
     }
     if req.output_path.as_os_str().is_empty() {
         return Err(OpenScadError::InvalidRequest("output_path is empty".into()));
     }
-    let mut args = vec![OsString::from("--backend=Manifold")];
-    if req
+    let mut args = Vec::new();
+    if options.backend {
+        args.push(OsString::from("--backend=Manifold"));
+    }
+    if options.binstl
+        && req
         .output_path
         .extension()
         .and_then(|e| e.to_str())
@@ -256,7 +397,61 @@ fn linux_launch_binary(binary: &Path) -> (PathBuf, bool) {
     (binary.to_path_buf(), is_appimage && !has_fuse)
 }
 
-/// Compile an OpenSCAD script out-of-process with `--backend=Manifold`.
+fn openscad_command(binary: &Path) -> Command {
+    #[cfg(target_os = "linux")]
+    let (launch, extract_and_run) = linux_launch_binary(binary);
+    #[cfg(not(target_os = "linux"))]
+    let (launch, extract_and_run) = (binary.to_path_buf(), false);
+    // The console build beside `openscad.exe` reports errors to the pipe.
+    #[cfg(windows)]
+    let launch = Some(launch.with_extension("com"))
+        .filter(|com| com.is_file())
+        .unwrap_or(launch);
+
+    let mut cmd = command(&launch);
+    if extract_and_run {
+        cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display && !has_wayland && std::env::var_os("QT_QPA_PLATFORM").is_none() {
+            cmd.env("QT_QPA_PLATFORM", "offscreen");
+        }
+    }
+    cmd
+}
+
+/// The pinned build takes every option; any other copy is asked.
+fn openscad_options(
+    binary: &Path,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<OpenScadOptions, OpenScadError> {
+    let pinned = binary.ancestors().skip(1).take(4).any(|dir| {
+        dir.file_name().is_some_and(|n| n == OPENSCAD.name)
+            && fs::read_to_string(dir.join("version.txt"))
+                .is_ok_and(|v| v.trim() == OPENSCAD_VERSION)
+    });
+    if pinned {
+        return Ok(OpenScadOptions::CURRENT);
+    }
+    let mut cmd = openscad_command(binary);
+    cmd.arg("--help");
+    match capture_cancellable(&mut cmd, timeout, STDOUT_CAP, cancelled) {
+        CaptureOutcome::Completed(c) => Ok(OpenScadOptions::from_help(&format!(
+            "{}\n{}",
+            c.stdout, c.stderr
+        ))),
+        CaptureOutcome::Cancelled => Err(OpenScadError::Cancelled),
+        CaptureOutcome::TimedOut => Err(OpenScadError::TimedOut),
+        CaptureOutcome::SpawnFailed(msg) => Err(OpenScadError::SpawnFailed(msg)),
+    }
+}
+
+/// Compile an OpenSCAD script out-of-process, with `--backend=Manifold` where
+/// the build has it.
 pub fn compile_openscad(
     binary: &Path,
     req: &OpenScadRequest,
@@ -274,26 +469,10 @@ pub fn compile_openscad(
                 .map_err(|e| OpenScadError::InvalidRequest(format!("create output dir: {e}")))?;
         }
     }
-    let args = build_openscad_args(req)?;
-
-    #[cfg(target_os = "linux")]
-    let (launch, extract_and_run) = linux_launch_binary(binary);
-    #[cfg(not(target_os = "linux"))]
-    let (launch, extract_and_run) = (binary.to_path_buf(), false);
-
-    let mut cmd = command(&launch);
-    cmd.args(&args);
-    if extract_and_run {
-        cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        if !has_display && !has_wayland && std::env::var_os("QT_QPA_PLATFORM").is_none() {
-            cmd.env("QT_QPA_PLATFORM", "offscreen");
-        }
-    }
+    build_openscad_args(req)?;
+    let options = openscad_options(binary, req.timeout, &cancelled)?;
+    let mut cmd = openscad_command(binary);
+    cmd.args(openscad_args(req, options)?);
 
     let captured = match capture_cancellable(&mut cmd, req.timeout, STDOUT_CAP, cancelled) {
         CaptureOutcome::Completed(c) => c,
@@ -661,6 +840,18 @@ fn parse_mm_after(lower: &str, keywords: &[&str]) -> Option<f64> {
 /// The widest a bracket gets, short of the bed.
 const BED_MARGIN_MM: f64 = 10.0;
 
+/// Why a part other than a bracket needs a script.
+pub const SOURCE_NEEDED: &str =
+    "write the part as a script in `source`. Only an L-bracket can be made from `prompt` alone.";
+
+/// Whether `prompt` asks for the one part there is a template for.
+pub fn asks_for_bracket(prompt: &str) -> bool {
+    prompt
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| matches!(word, "bracket" | "brackets" | "lbracket"))
+}
+
 /// Parse common L-bracket specifications from natural language text.
 pub fn parse_bracket_spec(prompt: &str, build_volume_mm: [f64; 3]) -> BracketSpec {
     let mut spec = BracketSpec::default();
@@ -937,6 +1128,12 @@ impl std::error::Error for CadLoopError {}
 
 /// Drivers for each step in the closed CAD loop (real host or test fakes).
 pub trait CadLoopDrivers {
+    /// Whether a later iteration can differ from the first. When it can't,
+    /// the first result or error is final.
+    fn refines(&self) -> bool {
+        true
+    }
+
     fn generate_source(
         &mut self,
         backend: CadBackend,
@@ -1013,7 +1210,11 @@ pub fn run_cad_loop(
     fs::create_dir_all(&cfg.work_dir)
         .map_err(|e| CadLoopError::Io(format!("create work_dir: {e}")))?;
 
-    let max_iters = cfg.max_iterations.clamp(1, MAX_LOOP_ITERATIONS);
+    let max_iters = if drivers.refines() {
+        cfg.max_iterations.clamp(1, MAX_LOOP_ITERATIONS)
+    } else {
+        1
+    };
     let mut feedback: Vec<String> = Vec::new();
     let mut records: Vec<IterationRecord> = Vec::new();
     let mut last_repaired: Option<(RepairedMesh, Option<PathBuf>, Option<PathBuf>)> = None;
@@ -1251,6 +1452,12 @@ pub struct HostCadDrivers<'a> {
 }
 
 impl<'a> CadLoopDrivers for HostCadDrivers<'a> {
+    /// The only generator here is a fixed template, which would replace the
+    /// caller's script or repeat itself.
+    fn refines(&self) -> bool {
+        false
+    }
+
     fn generate_source(
         &mut self,
         backend: CadBackend,
@@ -1258,6 +1465,9 @@ impl<'a> CadLoopDrivers for HostCadDrivers<'a> {
         _iteration: usize,
         _feedback: &[String],
     ) -> Result<String, String> {
+        if !asks_for_bracket(prompt) {
+            return Err(SOURCE_NEEDED.into());
+        }
         let spec = parse_bracket_spec(prompt, self.build_volume_mm);
         Ok(match backend {
             CadBackend::OpenScad => render_bracket_scad(&spec),

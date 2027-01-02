@@ -390,3 +390,54 @@ fn non_serve_subcommand_migrates_legacy_config_dir_and_version_skips_it() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn code_task_is_withdrawn_and_leaves_the_repo_alone() {
+    let root = temp_config("code-task");
+    let (config, repo) = (root.join("config"), root.join("repo"));
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=user", "-c", "user.email=user@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-b", "develop"]);
+    git(&["commit", "--allow-empty", "-m", "seed"]);
+    let seed = git(&["rev-parse", "HEAD"]);
+    let spec = root.join("spec.json");
+    let order = serde_json::json!({
+        "goal": "Add hello.rs",
+        "verify": "exit 0",
+        "target": {"writes": ["hello.rs"]},
+        "acceptance": [{"kind": "command", "run": "exit 0"}],
+        "report": {"format": "plain"}
+    });
+    std::fs::write(&spec, order.to_string()).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_nyx-hub"))
+        .arg("code-task")
+        .arg("--repo")
+        .arg(&repo)
+        .args(["--branch", "feat/x", "--local-only", "--spec"])
+        .arg(&spec)
+        .env("GROKHUB_CONFIG", &config)
+        .env_remove("NYX_CONFIG")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(said.contains("code-task is unavailable"), "{said}");
+    assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"]), "develop");
+    assert_eq!(git(&["rev-parse", "HEAD"]), seed);
+    assert_eq!(git(&["branch", "--list", "feat/x"]), "");
+    assert!(!repo.join("hello.rs").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}

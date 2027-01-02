@@ -72,7 +72,7 @@ Chat runs on the native engine on this desktop (full filesystem and shell; Grok 
 | `nyx-hub` | `crates/nyx-hub` | Standalone LAN `/v1` hub (port **18766**) and the headless modes (`--mcp-*`, `--doctor`, `--oauth`, `--update`) |
 | `grokhub` | `crates/nyx-hub` | Renamed-binary shim: forwards the headless modes to `nyx-hub` for one more release |
 
-Config and memory: `~/.config/NyxAgent` (migrated from `~/.config/GrokHub`; `app.json`, `projects.json`, `updates.json`, `suggestions.json`, `secrets.json` mode 0600 / Windows user-only DACL, `memory/SOUL.md`, `USER.md`, `MEMORY.md`). `/recall` reads those memory files when `app.json` omits `memory_backend` or sets `"legacy"`. A new install with no `app.json` uses `"memory_backend": "amr"` and still reads legacy `MEMORY.md` alongside `amr/nodes`. Set `"memory_backend": "legacy"` to stay on the old files only.
+Config and memory: `~/.config/NyxAgent` (migrated from `~/.config/GrokHub`; `app.json`, `projects.json`, `updates.json`, `suggestions.json`, `secrets.json` mode 0600 / Windows user-only DACL, `memory/SOUL.md`, `USER.md`, `MEMORY.md`). `/recall` reads `amr/nodes` alongside legacy `MEMORY.md` by default. Lines of a hand-written `USER.md` become Personal cards before the generated view replaces it, and lines that can't be cards move to `MEMORY.md`. Set `"memory_backend": "legacy"` to stay on the old files only.
 
 ## Channels: stable and beta
 
