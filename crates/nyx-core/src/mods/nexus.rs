@@ -69,7 +69,8 @@ pub fn search_request(
     let mut filter = json!({ "gameDomainName": [{ "value": domain, "op": "EQUALS" }] });
     let sort = match (q.text(), q.browse) {
         (Some(text), _) => {
-            filter["name"] = json!([{ "value": format!("*{text}*"), "op": "WILDCARD" }]);
+            // `WILDCARD` takes the plain text; wrapping it in `*` matches nothing.
+            filter["name"] = json!([{ "value": text, "op": "WILDCARD" }]);
             json!([{ "downloads": { "direction": "DESC" } }])
         }
         (None, Browse::Popular) => json!([{ "downloads": { "direction": "DESC" } }]),
@@ -182,14 +183,15 @@ pub fn detail_request(
     id: &str,
     key: Option<&str>,
 ) -> Result<Request, SourceError> {
-    let (domain, _) = game(game_key)?;
+    let (_, game_id) = game(game_key)?;
     let id = mod_id(id)?;
     let query = format!(
         "query Mod($filter: ModsFilter) {{ mods(filter: $filter, count: 1) \
          {{ nodes {{ {MOD_FIELDS} description }} }} }}"
     );
+    // The API refuses `modId` without `gameId`; `gameDomainName` won't do.
     let filter = json!({
-        "gameDomainName": [{ "value": domain, "op": "EQUALS" }],
+        "gameId": [{ "value": game_id.to_string(), "op": "EQUALS" }],
         "modId": [{ "value": id.to_string(), "op": "EQUALS" }],
     });
     Ok(graphql(&query, json!({ "filter": filter }), key))
@@ -220,12 +222,25 @@ pub fn files_request(
     let id = mod_id(id)?;
     let query =
         "query Files($modId: ID!, $gameId: ID!) { modFiles(modId: $modId, gameId: $gameId) \
-                 { fileId name version sizeInBytes date category primary uri } }";
+                 { fileId name version sizeInBytes date category primary uri sqid } }";
     Ok(graphql(
         query,
         json!({ "modId": id.to_string(), "gameId": game_id.to_string() }),
         key,
     ))
+}
+
+/// Newer files have a storage key (`be/db/9d/<uuid>`) in place of a name.
+/// Nexus puts the file's `sqid` in the name the browser saves, so it rides
+/// along on the key for [`super::pickup::find`].
+fn file_name(f: &Value) -> String {
+    let uri = text(&f["uri"]);
+    let token = f["sqid"].as_str().unwrap_or_default();
+    if uri.contains('/') && !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        format!("{uri}#{token}")
+    } else {
+        uri
+    }
 }
 
 /// Current files only (main, optional, update, misc), newest first. Each
@@ -251,7 +266,7 @@ pub fn parse_files(game_key: GameKey, id: &str, body: &[u8]) -> Result<Vec<ModFi
             (fid != 0).then(|| ModFile {
                 id: fid.to_string(),
                 name: text(&f["name"]),
-                file_name: text(&f["uri"]),
+                file_name: file_name(f),
                 version: text(&f["version"]),
                 size: num(&f["sizeInBytes"]),
                 hash: None,
@@ -338,7 +353,7 @@ mod tests {
         let r = search_request(SKY, &Query::search("sky ui"), None).unwrap();
         assert_eq!(r.url, "https://api.nexusmods.com/v2/graphql");
         let body: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
-        assert_eq!(body["variables"]["filter"]["name"][0]["value"], "*sky ui*");
+        assert_eq!(body["variables"]["filter"]["name"][0]["value"], "sky ui");
         assert_eq!(
             body["variables"]["filter"]["gameDomainName"][0]["value"],
             "skyrimspecialedition"
@@ -449,6 +464,18 @@ mod tests {
             d.summary.page_url,
             "https://www.nexusmods.com/skyrimspecialedition/mods/12604"
         );
+    }
+
+    #[test]
+    fn a_storage_key_carries_the_token_of_the_saved_name() {
+        let body = json!({ "data": { "modFiles": [
+            { "fileId": 2, "date": 2, "sizeInBytes": "0", "uri": "b5/ac/03/b5ac034b", "sqid": "587RqTYjW" },
+            { "fileId": 1, "date": 1, "sizeInBytes": "9", "uri": "SkyUI-12604.7z", "sqid": "AbCdEf123" },
+        ] } });
+        let files = parse_files(SKY, "120352", body.to_string().as_bytes()).unwrap();
+        assert_eq!(files[0].file_name, "b5/ac/03/b5ac034b#587RqTYjW");
+        assert_eq!(files[0].size, 0);
+        assert_eq!(files[1].file_name, "SkyUI-12604.7z");
     }
 
     #[test]

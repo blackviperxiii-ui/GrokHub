@@ -6,7 +6,7 @@
 
 use super::{Reply, Request, Source, SourceError};
 
-/// Largest body read for a source's package list (Thunderstore's is big).
+/// Largest body read for one part of Thunderstore's package list.
 pub const LIST_CAP: u64 = 96 * 1024 * 1024;
 /// Largest body read for anything else.
 pub const BODY_CAP: u64 = 8 * 1024 * 1024;
@@ -65,9 +65,10 @@ pub fn redirect_target(from: &str, location: &str) -> Option<String> {
     None
 }
 
-/// The body cap for a URL: a package list may be large.
+/// The body cap for a URL: a package list may be large. Thunderstore keeps
+/// its list index and chunks under `/blob-storage/` on its CDN.
 pub fn cap_for(url: &str) -> u64 {
-    if url.contains("/api/v1/package/") {
+    if url.contains("/api/v1/package-listing-index/") || url.contains("/blob-storage/") {
         LIST_CAP
     } else {
         BODY_CAP
@@ -228,7 +229,11 @@ mod tests {
     #[test]
     fn a_package_list_gets_the_large_cap() {
         assert_eq!(
-            cap_for("https://thunderstore.io/c/x/api/v1/package/"),
+            cap_for("https://thunderstore.io/c/x/api/v1/package-listing-index/"),
+            LIST_CAP
+        );
+        assert_eq!(
+            cap_for("https://ccdn.thunderstore.io/live/blob-storage/sha256/ab.cd.blob"),
             LIST_CAP
         );
         assert_eq!(cap_for("https://api.modrinth.com/v2/search"), BODY_CAP);
