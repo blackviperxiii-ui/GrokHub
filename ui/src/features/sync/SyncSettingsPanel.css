@@ -1,0 +1,108 @@
+.sync-settings-panel {
+  --sync-columns: 2;
+  container-type: inline-size;
+  width: 100%;
+  min-width: 0;
+}
+
+.sync-settings-panel:focus {
+  outline: none;
+}
+
+.sync-settings-panel .sync-category-grid,
+.sync-settings-panel .sync-never-list {
+  grid-template-columns: repeat(
+    auto-fill,
+    minmax(
+      min(100%, max(280px, calc((100% - (var(--sync-columns) - 1) * var(--space-16)) / var(--sync-columns) - 1px))),
+      1fr
+    )
+  );
+}
+
+@container (min-width: 1300px) {
+  .sync-settings-panel .sync-category-grid,
+  .sync-settings-panel .sync-never-list {
+    --sync-columns: 3;
+  }
+}
+
+@container (min-width: 2000px) {
+  .sync-settings-panel .sync-category-grid {
+    --sync-columns: 4;
+  }
+}
+
+@container (min-width: 2800px) {
+  .sync-settings-panel .sync-category-grid {
+    --sync-columns: 5;
+  }
+}
+
+.sync-settings-panel .sync-category-card,
+.sync-settings-panel .sync-attachment-card {
+  min-width: 0;
+}
+
+.sync-settings-panel .sync-category-help,
+.sync-settings-panel .sync-never-item {
+  overflow-wrap: anywhere;
+}
+
+.sync-settings-panel .sync-slider {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0;
+}
+
+.sync-settings-panel input.sync-slider[type="range"]:focus-visible,
+.sync-settings-panel button.toggle:focus-visible,
+.sync-settings-panel .sync-settings-error button:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+.sync-settings-panel .sync-slider-ticks {
+  width: 100%;
+}
+
+.sync-settings-panel .sync-attachment-card label.toggle-row {
+  width: 100%;
+  max-width: none;
+}
+
+.sync-settings-loading,
+.sync-settings-error {
+  margin: 0;
+  padding: var(--space-12) var(--space-16);
+  border-radius: var(--radius-md);
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.sync-settings-loading {
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  background: var(--panel);
+  color: var(--muted);
+}
+
+.sync-settings-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8) var(--space-12);
+  border: 1px solid color-mix(in srgb, var(--danger) 60%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  color: var(--text);
+}
+
+.sync-settings-panel .sync-category-card .sync-settings-error {
+  margin-top: var(--space-4);
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-caption);
+}

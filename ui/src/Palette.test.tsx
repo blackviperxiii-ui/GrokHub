@@ -20,6 +20,7 @@ import {
   type PaletteExtras,
   type PaletteSources,
 } from "./Palette";
+import { SAVED_CHATS } from "./features/rail/paletteShell";
 import {
   answersTo,
   PALETTE_SYNONYMS,
@@ -29,7 +30,15 @@ import {
   type CommandRunners,
 } from "./paletteCommands";
 
-vi.mock("./api", () => ({}));
+const saved = vi.hoisted(() => [
+  { id: "shell-old", title: "Pinned notes", created: 1, updated: 10, pinned: true },
+  { id: "shell-new", title: "Budget for the trip", created: 2, updated: 20 },
+]);
+vi.mock("./api", () => ({
+  listChats: async () => saved,
+  // The search also finds chats by what was said in them.
+  searchChats: async () => saved,
+}));
 
 const DESKTOP: Capabilities = {
   desktopControl: true,
@@ -495,6 +504,20 @@ describe("Palette", () => {
     await userEvent.keyboard("{Enter}");
     expect(onPick).toHaveBeenCalledWith({ kind: "chat", id: "shell-c1" });
     expect(chats).toHaveBeenCalledWith("budget");
+  });
+
+  it("lists saved chats newest first and finds one by its title", async () => {
+    const onPick = vi.fn();
+    render(<Palette caps={PHONE} sources={{ ...NO_SOURCES, chats: SAVED_CHATS }} onPick={onPick} onClose={vi.fn()} />);
+    await screen.findByRole("option", { name: "Chat: Pinned notes" });
+    expect(screen.getAllByRole("option", { name: /^Chat: / }).map((row) => row.textContent)).toEqual([
+      "Chat: Budget for the trip",
+      "Chat: Pinned notes",
+    ]);
+    await userEvent.keyboard("budget");
+    await userEvent.keyboard("{Enter}");
+    expect(onPick).toHaveBeenCalledWith({ kind: "chat", id: "shell-new" });
+    expect(await SAVED_CHATS("budget")).toEqual([{ id: "shell-new", title: "Budget for the trip" }]);
   });
 
   it("asks the slash source for a slash query, and a pick fills the chat box", async () => {

@@ -3248,15 +3248,13 @@ const STREAM_DONE: &str = "[DONE]";
 const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Byte index right after the earliest SSE event boundary (`\n\n` or `\r\n\r\n`).
-fn next_frame_end(buf: &[u8]) -> Option<usize> {
-    let lf = buf.windows(2).position(|w| w == b"\n\n");
-    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n");
-    match (lf, crlf) {
-        (Some(a), Some(b)) => Some(if a < b { a + 2 } else { b + 4 }),
-        (Some(a), None) => Some(a + 2),
-        (None, Some(b)) => Some(b + 4),
-        (None, None) => None,
-    }
+/// No boundary starts before `from`.
+fn next_frame_end(buf: &[u8], from: usize) -> Option<usize> {
+    (from..buf.len()).find_map(|i| match buf[i] {
+        b'\n' if buf.get(i + 1) == Some(&b'\n') => Some(i + 2),
+        b'\r' if buf[i..].starts_with(b"\r\n\r\n") => Some(i + 4),
+        _ => None,
+    })
 }
 
 /// The frames complete in `buf` so far, drained: events split on blank
@@ -3265,11 +3263,18 @@ fn next_frame_end(buf: &[u8]) -> Option<usize> {
 /// is never decoded in pieces.
 ///
 /// The `[DONE]` that ends an OpenAI-shaped stream comes back as [`STREAM_DONE`].
-fn stream_frames(buf: &mut Vec<u8>) -> Vec<Value> {
+///
+/// `scanned` leading bytes of `buf` were searched before and held no
+/// boundary, so a long frame is searched once however many reads bring it.
+fn stream_frames(buf: &mut Vec<u8>, scanned: usize) -> Vec<Value> {
     let mut out = Vec::new();
-    while let Some(at) = next_frame_end(buf) {
-        let frame: Vec<u8> = buf.drain(..at).collect();
-        let text = String::from_utf8_lossy(&frame);
+    let mut start = 0;
+    // A boundary can begin in the last three bytes searched before.
+    let mut from = scanned.saturating_sub(3);
+    while let Some(len) = next_frame_end(&buf[start..], from) {
+        let text = String::from_utf8_lossy(&buf[start..start + len]);
+        start += len;
+        from = 0;
         let mut data = String::new();
         for line in text.split(['\n', '\r']) {
             if let Some(rest) = line.trim_end().strip_prefix("data:") {
@@ -3288,6 +3293,7 @@ fn stream_frames(buf: &mut Vec<u8>) -> Vec<Value> {
             }
         }
     }
+    buf.drain(..start);
     out
 }
 
@@ -3411,8 +3417,9 @@ fn read_stream(
                 ClientError::Protocol("SSE frame exceeded 4 MiB buffer cap".into()),
             ));
         }
+        let scanned = buf.len();
         buf.extend_from_slice(&chunk);
-        for v in stream_frames(&mut buf) {
+        for v in stream_frames(&mut buf, scanned) {
             whole = None;
             if let Err(e) = st.event(&v, sink) {
                 return Err(cut_off_if_shown(st.shown(), e));
@@ -3421,8 +3428,9 @@ fn read_stream(
     }
     // Whatever frame the stream ended on still counts.
     if !buf.is_empty() {
+        let scanned = buf.len();
         buf.extend_from_slice(b"\n\n");
-        for v in stream_frames(&mut buf) {
+        for v in stream_frames(&mut buf, scanned) {
             whole = None;
             if let Err(e) = st.event(&v, sink) {
                 return Err(cut_off_if_shown(st.shown(), e));
@@ -5097,7 +5105,7 @@ mod tests {
     #[test]
     fn stream_frames_splits_earliest_crlf_or_lf_boundary() {
         let mut buf = b"data: {\"n\":1}\r\n\r\ndata: {\"n\":2}\n\n".to_vec();
-        let frames = stream_frames(&mut buf);
+        let frames = stream_frames(&mut buf, 0);
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0]["n"], 1);
         assert_eq!(frames[1]["n"], 2);
@@ -5210,6 +5218,45 @@ mod tests {
         assert!(read.unwrap().is_none());
         assert_eq!(shown, ["Caf\u{e9} \u{1f30a}", " ok"]);
         assert_eq!(st.end().unwrap().turn.text, "Caf\u{e9} \u{1f30a} ok");
+    }
+
+    #[test]
+    fn a_frame_boundary_split_across_reads_still_parses() {
+        let raw = "data: {\"n\":1}\r\n\r\ndata: {\"n\":2}\n\n: ping\r\n\r\ndata: {\"n\":3}";
+        let mut fold = DummyFold { events: Vec::new() };
+        read_stream(
+            ByteByByte(Cursor::new(raw.as_bytes().to_vec())),
+            &CancelToken::new(),
+            &mut |_| {},
+            &mut fold,
+        )
+        .unwrap();
+        assert_eq!(
+            fold.events,
+            [json!({"n": 1}), json!({"n": 2}), json!({"n": 3})]
+        );
+    }
+
+    #[test]
+    fn a_frame_near_the_cap_is_read_in_seconds() {
+        let pad = "a".repeat(MAX_SSE_FRAME_BYTES - 1024);
+        let raw = format!("data: {{\"pad\":\"{pad}\"}}\n\n");
+        let mut fold = DummyFold { events: Vec::new() };
+        let started = std::time::Instant::now();
+        read_stream(
+            Cursor::new(raw.into_bytes()),
+            &CancelToken::new(),
+            &mut |_| {},
+            &mut fold,
+        )
+        .unwrap();
+        let took = started.elapsed();
+        assert_eq!(fold.events.len(), 1);
+        assert_eq!(
+            fold.events[0]["pad"].as_str().map(str::len),
+            Some(pad.len())
+        );
+        assert!(took < Duration::from_secs(15), "{took:?}");
     }
 
     #[test]
