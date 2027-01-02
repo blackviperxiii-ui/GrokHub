@@ -197,6 +197,50 @@ describe("PcFiles", () => {
     expect(api.setPcFilesSwitch).toHaveBeenCalledWith("printCamera", true);
   });
 
+  it("asks for an API key when the printer wants one and adds it with the key", async () => {
+    const printer = { key: "192.168.1.60:5000", name: "Octo", kind: "OctoPrint", enabled: true };
+    api.getPcFiles.mockResolvedValue({ ...FRESH, printAlerts: true });
+    api.addPcPrinter
+      .mockRejectedValueOnce("That printer needs an API key.")
+      .mockRejectedValueOnce("That printer refused the API key. Check it and try again.")
+      .mockResolvedValueOnce({ ...FRESH, printAlerts: true, printers: [printer] });
+    render(<PcFiles />);
+    await userEvent.type(await screen.findByLabelText("Printer address"), "192.168.1.60:5000");
+    expect(screen.queryByLabelText("Printer API key")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Add printer" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("That printer needs an API key.");
+    const key = screen.getByLabelText("Printer API key");
+    expect(key).toHaveAttribute("type", "password");
+    await userEvent.type(key, "wrong");
+    await userEvent.click(screen.getByRole("button", { name: "Add printer" }));
+    expect(api.addPcPrinter).toHaveBeenLastCalledWith("192.168.1.60:5000", "wrong");
+    expect(await screen.findByText(/refused the API key/)).toBeVisible();
+    await userEvent.clear(key);
+    await userEvent.type(key, "fake-key");
+    await userEvent.click(screen.getByRole("button", { name: "Add printer" }));
+    expect(api.addPcPrinter).toHaveBeenLastCalledWith("192.168.1.60:5000", "fake-key");
+    expect(await screen.findByRole("button", { name: "Watch Octo" })).toBeVisible();
+    expect(screen.queryByLabelText("Printer API key")).toBeNull();
+  });
+
+  it("asks for an API key when a discovered printer wants one", async () => {
+    const found = { name: "Octo", kind: "OctoPrint", endpoint: "192.168.1.60:5000" };
+    const printer = { key: "192.168.1.60:5000", name: "Octo", kind: "OctoPrint", enabled: true };
+    api.getPcFiles.mockResolvedValue({ ...FRESH, printAlerts: true });
+    api.findPcPrinters.mockResolvedValueOnce([found]);
+    api.addPcPrinter
+      .mockRejectedValueOnce("That printer needs an API key.")
+      .mockResolvedValueOnce({ ...FRESH, printAlerts: true, printers: [printer] });
+    render(<PcFiles />);
+    await userEvent.click(await screen.findByRole("button", { name: "Find printers on my network" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Add Octo" }));
+    await userEvent.type(await screen.findByLabelText("Printer API key"), "fake-key");
+    expect(screen.getByLabelText("Printer address")).toHaveValue("192.168.1.60:5000");
+    await userEvent.click(screen.getByRole("button", { name: "Add printer" }));
+    expect(api.addPcPrinter).toHaveBeenLastCalledWith("192.168.1.60:5000", "fake-key");
+    expect(await screen.findByRole("button", { name: "Watch Octo" })).toBeVisible();
+  });
+
   it("shows the drops by hour, runs a speed test and exports the log", async () => {
     const byHour = Array(24).fill(0);
     byHour[7] = 3;
