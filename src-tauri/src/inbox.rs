@@ -26,8 +26,10 @@ pub struct Decision {
     pub kind: String,
     /// The chat the ask belongs to.
     pub chat_id: String,
-    /// The decision in plain words, cut to one row.
+    /// The decision in plain words, redacted and cut to one row.
     pub what: String,
+    /// The full redacted request text, preserving line breaks.
+    pub full_what: String,
     /// A hard stop. Hard rows never offer Always, and Enter never approves
     /// them: a pointer click on the row's own buttons only.
     pub hard: bool,
@@ -45,36 +47,59 @@ fn clip(text: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
-/// The plain-words line for one ask, mirroring the cabin inbox's words.
-fn ask_words(ui: &UiEvent) -> Option<(String, bool)> {
+fn redact_for_chat(chat_id: &str, text: &str) -> String {
+    let redacted = nyx_core::redact_secrets(text);
+    let held = nyx_agent::held_secrets(chat_id);
+    if held.is_empty() {
+        return redacted;
+    }
+    nyx_core::redact_held_secrets(&redacted, &held)
+}
+
+fn is_inbox_ask(ui: &UiEvent) -> bool {
+    matches!(ui, UiEvent::Permission { .. } | UiEvent::Elicit { .. })
+}
+
+/// The redacted short and full plain-words text for one ask.
+fn ask_texts(chat_id: &str, ui: &UiEvent) -> Option<(String, String, bool)> {
     match ui {
         UiEvent::Permission {
             title,
             action,
             hard,
             ..
-        } => Some((
-            if action.trim().is_empty() {
+        } => {
+            let raw = if action.trim().is_empty() {
                 title.clone()
             } else {
                 format!("{title}: {action}")
-            },
-            *hard,
-        )),
+            };
+            let full_what = redact_for_chat(chat_id, &raw);
+            let what = clip(&full_what);
+            Some((what, full_what, *hard))
+        }
         UiEvent::Elicit {
             server, message, ..
-        } => Some((
+        } => {
             if server == "Question" {
-                message
+                let full_what = redact_for_chat(chat_id, message);
+                let short_line = full_what
                     .lines()
                     .find(|line| !line.trim().is_empty())
-                    .unwrap_or(message)
-                    .to_string()
+                    .unwrap_or(&full_what);
+                let what = clip(short_line);
+                Some((what, full_what, false))
             } else {
-                format!("{server} wants input")
-            },
-            false,
-        )),
+                let redacted_short = redact_for_chat(chat_id, &format!("{server} wants input"));
+                let what = clip(&redacted_short);
+                let full_what = if message.trim().is_empty() {
+                    redacted_short
+                } else {
+                    redact_for_chat(chat_id, message)
+                };
+                Some((what, full_what, false))
+            }
+        }
         _ => None,
     }
 }
@@ -94,7 +119,7 @@ impl Noted {
             self.answered(chat, id);
             return;
         }
-        if ask_words(event).is_none() {
+        if !is_inbox_ask(event) {
             return;
         }
         let id = match event {
@@ -183,7 +208,7 @@ fn build(
         if !seen.insert(id.clone()) {
             continue;
         }
-        let Some((words, hard)) = ask_words(&ui) else {
+        let Some((what, full_what, hard)) = ask_texts(&chat, &ui) else {
             continue;
         };
         let row = Decision {
@@ -195,7 +220,8 @@ fn build(
             }
             .to_string(),
             chat_id: chat,
-            what: clip(&words),
+            what,
+            full_what,
             hard,
         };
         if row.kind == "permission" {
@@ -316,5 +342,162 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, "permission");
         assert_eq!(rows[0].id, "c1");
+    }
+
+    #[test]
+    fn long_permission_and_multiline_elicits_preserve_full_what_and_short_what() {
+        let config = temp_dir("full-what");
+        let noted = Noted::default();
+        let long_action = "a".repeat(300);
+        let expected_full = format!("run_command: {long_action}");
+        noted.note(
+            "chat-long",
+            &UiEvent::Permission {
+                id: "p-long".into(),
+                title: "run_command".into(),
+                action: long_action,
+                reason: String::new(),
+                hard: false,
+            },
+        );
+        noted.note(
+            "chat-long",
+            &UiEvent::Elicit {
+                id: "e-question".into(),
+                server: "Question".into(),
+                message: "\nFirst line of question\nSecond line with details\nThird line".into(),
+                mode: "form".into(),
+                url: String::new(),
+                field_name: None,
+                field_title: String::new(),
+                secret: false,
+                options: Vec::new(),
+                chips: Vec::new(),
+            },
+        );
+        noted.note(
+            "chat-long",
+            &UiEvent::Elicit {
+                id: "e-server".into(),
+                server: "github".into(),
+                message: "Approve repo access\nfor branch beta".into(),
+                mode: "form".into(),
+                url: String::new(),
+                field_name: None,
+                field_title: String::new(),
+                secret: false,
+                options: Vec::new(),
+                chips: Vec::new(),
+            },
+        );
+
+        let rows = build(&config, noted.all(), Vec::new());
+        assert_eq!(rows.len(), 3);
+
+        let perm = rows.iter().find(|r| r.id == "p-long").expect("perm row");
+        assert_eq!(perm.what.chars().count(), WHAT_MAX);
+        assert!(perm.what.ends_with('…'));
+        assert_eq!(perm.what, clip(&expected_full));
+        assert_eq!(perm.full_what, expected_full);
+        let json = serde_json::to_value(perm).expect("serialize decision");
+        assert_eq!(json["fullWhat"], expected_full);
+        assert_eq!(json["what"], perm.what);
+
+        let question = rows
+            .iter()
+            .find(|r| r.id == "e-question")
+            .expect("question row");
+        assert_eq!(question.what, "First line of question");
+        assert_eq!(
+            question.full_what,
+            "\nFirst line of question\nSecond line with details\nThird line"
+        );
+
+        let server = rows
+            .iter()
+            .find(|r| r.id == "e-server")
+            .expect("server row");
+        assert_eq!(server.what, "github wants input");
+        assert_eq!(server.full_what, "Approve repo access\nfor branch beta");
+
+        let _ = std::fs::remove_dir_all(&config);
+    }
+
+    #[test]
+    fn secrets_and_held_values_are_redacted_before_clipping_in_what_and_full_what() {
+        let config = temp_dir("redact");
+        let chat = "inbox-redact-test-chat-unique";
+        let pattern_secret = "sk-live1234567890abcdef";
+        let held_secret = "held-token-987654";
+        nyx_agent::hold_secret(chat, held_secret);
+
+        let noted = Noted::default();
+        noted.note(
+            chat,
+            &UiEvent::Permission {
+                id: "p-secret".into(),
+                title: "run_command".into(),
+                action: format!("curl -H {pattern_secret} --token {held_secret}"),
+                reason: String::new(),
+                hard: false,
+            },
+        );
+        // Secret straddling the 120-character clip boundary must be redacted before clipping.
+        let prefix = "x".repeat(95);
+        noted.note(
+            chat,
+            &UiEvent::Permission {
+                id: "p-boundary".into(),
+                title: "run_command".into(),
+                action: format!("{prefix} {pattern_secret} {held_secret} tail"),
+                reason: String::new(),
+                hard: false,
+            },
+        );
+        noted.note(
+            chat,
+            &UiEvent::Elicit {
+                id: "e-secret".into(),
+                server: "Question".into(),
+                message: format!("Use key {pattern_secret}?\nFallback token: {held_secret}"),
+                mode: "form".into(),
+                url: String::new(),
+                field_name: None,
+                field_title: String::new(),
+                secret: false,
+                options: Vec::new(),
+                chips: Vec::new(),
+            },
+        );
+
+        let rows = build(&config, noted.all(), Vec::new());
+        nyx_agent::forget_session(chat);
+
+        let perm = rows.iter().find(|r| r.id == "p-secret").expect("perm");
+        assert!(!perm.what.contains(pattern_secret));
+        assert!(!perm.what.contains(held_secret));
+        assert!(!perm.full_what.contains(pattern_secret));
+        assert!(!perm.full_what.contains(held_secret));
+        assert!(perm.what.contains("[redacted]"));
+        assert!(perm.full_what.contains("[redacted]"));
+
+        let boundary = rows
+            .iter()
+            .find(|r| r.id == "p-boundary")
+            .expect("boundary perm");
+        assert!(!boundary.what.contains("sk-live"));
+        assert!(!boundary.full_what.contains(pattern_secret));
+        assert!(!boundary.full_what.contains(held_secret));
+        assert!(boundary.what.contains("[redacted]"));
+        assert!(boundary.full_what.contains("[redacted]"));
+
+        let elicit = rows.iter().find(|r| r.id == "e-secret").expect("elicit");
+        assert!(!elicit.what.contains(pattern_secret));
+        assert!(!elicit.full_what.contains(pattern_secret));
+        assert!(!elicit.full_what.contains(held_secret));
+        assert!(elicit.what.contains("[redacted]"));
+        assert_eq!(elicit.full_what.matches("[redacted]").count(), 2);
+
+        let _ = std::fs::remove_dir_all(&config);
     }
 }
