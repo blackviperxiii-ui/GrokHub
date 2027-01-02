@@ -24,11 +24,16 @@ function linkTo(name: string, telemetry: TelemetryView | null): PrinterLink {
   return telemetry && telemetry.reachable !== false ? { kind: "online", name, telemetry } : { kind: "offline", name };
 }
 
+/** A model without its maker, spacing or CFS-C upgrade, which the printer may not report. */
+function hardware(model: string): string {
+  return model.trim().toLowerCase().replace(/^creality[\s_-]+/, "").replace(/_cfs-c$/, "").replace(/[^a-z0-9]/g, "");
+}
+
 async function findPrinter(model: string): Promise<PrinterLink> {
   const { printers } = await printLabFleet();
   if (printers.length === 0) return { kind: "none" };
   const seen = await Promise.all(printers.map(async ({ name }) => ({ name, telemetry: await answers(name) })));
-  const ours = seen.filter(({ telemetry: t }) => t?.model && model.toLowerCase().includes(t.model.toLowerCase()));
+  const ours = seen.filter(({ telemetry: t }) => t?.model && hardware(t.model) === hardware(model));
   // With two alike, nothing says which one will print.
   if (ours.length > 1) return { kind: "several" };
   if (ours.length === 1) return linkTo(ours[0].name, ours[0].telemetry);

@@ -85,6 +85,40 @@ fn looks_like_k2_plus(s: &str) -> bool {
         .any(|w| w == "f008")
 }
 
+/// What Creality firmware calls a printer, and that printer's catalog model.
+/// From `resources/profiles/Creality/machineList.json` in Creality Print 8.
+pub(crate) const MODEL_CODES: &[(&str, &str)] = &[
+    ("F001", "Creality Ender-3 V3"),
+    ("F002", "Creality Ender-3 V3 Plus"),
+    ("F003", "Creality CR-10 SE"),
+    ("F004", "Creality Ender-5 Max"),
+    ("F005", "Creality Ender-3 V3 KE"),
+    ("F006", "Creality CR-M4 SE"),
+    ("F008", "Creality K2 Plus"),
+    ("F009", "Creality Ender-3 V4"),
+    ("F012", "Creality K2 Pro"),
+    ("F016", "Creality K2 SE"),
+    ("F018", "Creality Hi"),
+    ("F021", "Creality K2"),
+    ("F022", "Creality SPARKX i7"),
+    ("F025", "Creality Sermoon M300"),
+    ("CR-K1", "Creality K1"),
+    ("CR-K1 Max", "Creality K1 Max"),
+    ("Fast-Ender-3 S1", "Creality Ender-3 S1 Sonic"),
+    ("Sonic_Ender-3 S1", "Creality Ender-3 S1 Sonic"),
+    ("Fast-Ender-5 S1", "Creality Ender-5 S1 Sonic"),
+    ("Sonic_Ender-5 S1", "Creality Ender-5 S1 Sonic"),
+];
+
+/// The catalog model behind a firmware code such as `F008`.
+pub(crate) fn coded_model(reported: &str) -> Option<&'static str> {
+    let reported = reported.trim();
+    MODEL_CODES
+        .iter()
+        .find(|(code, _)| code.eq_ignore_ascii_case(reported))
+        .map(|(_, model)| *model)
+}
+
 /// Why nothing was recognized. No command goes to such a printer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {

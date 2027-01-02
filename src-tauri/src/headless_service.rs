@@ -141,11 +141,80 @@ fn service_file_in(home: &Path, xdg_config: Option<&std::ffi::OsStr>) -> Option<
     }
 }
 
+/// The program a login service starts. Inside an AppImage the running binary
+/// sits in a mount that goes away with the app, so that is the AppImage file.
+pub(crate) fn service_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Couldn't find this app: {e}"))?;
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+    Ok(service_exe_from(exe, appimage, appdir.as_deref()))
+}
+
+/// `appimage` when it names a file and `exe` runs from inside it. A binary
+/// started from another AppImage's terminal inherits both variables.
+pub(crate) fn service_exe_from(
+    exe: PathBuf,
+    appimage: Option<PathBuf>,
+    appdir: Option<&Path>,
+) -> PathBuf {
+    let inside = appdir.is_none_or(|dir| {
+        exe.starts_with(dir) || dir.canonicalize().is_ok_and(|real| exe.starts_with(real))
+    });
+    match appimage {
+        Some(path) if inside && path.is_file() => path,
+        _ => exe,
+    }
+}
+
+/// The file a login service for `exe` is written as.
+pub(crate) fn service_text(
+    exe: &Path,
+    plist: fn(&Path) -> String,
+    unit: fn(&Path) -> String,
+) -> String {
+    if cfg!(target_os = "macos") {
+        plist(exe)
+    } else {
+        unit(exe)
+    }
+}
+
+/// Whether the unit file is there. One an older build pointed into an
+/// AppImage mount is rewritten for this app and started.
+pub(crate) fn unit_installed(file: &Path, name: &str, unit: fn(&Path) -> String) -> bool {
+    if !file.is_file() {
+        return false;
+    }
+    if cfg!(target_os = "linux") && !cfg!(test) {
+        if let Ok(exe) = service_exe() {
+            if repair_unit(file, &exe, unit) {
+                let _ = run("systemctl", &["--user", "daemon-reload"])
+                    .and_then(|()| run("systemctl", &["--user", "restart", "--no-block", name]));
+            }
+        }
+    }
+    true
+}
+
+/// Rewrites `file` with `unit(exe)` when its `ExecStart` is inside an
+/// AppImage mount or extraction folder. True when it did.
+pub(crate) fn repair_unit(file: &Path, exe: &Path, unit: fn(&Path) -> String) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    let stale = text
+        .lines()
+        .filter(|l| l.starts_with("ExecStart="))
+        .any(|l| l.contains("/.mount_") || l.contains("/appimage_extracted_"));
+    let fixed = unit(exe);
+    stale && fixed != text && std::fs::write(file, fixed).is_ok()
+}
+
 /// Whether the login service is set up for this user.
 pub fn installed() -> Result<bool, String> {
     let home = nyx_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
     match service_file(&home) {
-        Some(file) => Ok(file.is_file()),
+        Some(file) => Ok(unit_installed(&file, UNIT, systemd_unit)),
         None => Ok(windows_run_registered() || windows_legacy_task_registered()),
     }
 }
@@ -153,15 +222,11 @@ pub fn installed() -> Result<bool, String> {
 /// Sets the service up for this binary and starts it. The text says what
 /// was done.
 pub fn install() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Couldn't find this app: {e}"))?;
+    let exe = service_exe()?;
     let home = nyx_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
     match service_file(&home) {
         Some(file) => {
-            let text = if cfg!(target_os = "macos") {
-                launchd_plist(&exe)
-            } else {
-                systemd_unit(&exe)
-            };
+            let text = service_text(&exe, launchd_plist, systemd_unit);
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
@@ -417,5 +482,52 @@ mod tests {
                 "/home/user/cfg/systemd/user/nyx-automations.service"
             ))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_appimage_unit_starts_the_appimage_file() {
+        let dir = std::env::temp_dir().join(format!("svc--automations-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("Nyx.AppImage");
+        std::fs::write(&image, "image").unwrap();
+        let mount = dir.join(".mount_nyxabc");
+        let mounted = mount.join("usr").join("bin").join("nyx-agent");
+        let exe = service_exe_from(mounted.clone(), Some(image.clone()), Some(&mount));
+        let want = format!("ExecStart=\"{}\" --automations\n", image.display());
+        assert!(systemd_unit(&exe).contains(&want), "{}", systemd_unit(&exe));
+
+        // A unit an older build wrote is repaired once.
+        let file = dir.join(UNIT);
+        std::fs::write(&file, systemd_unit(&mounted)).unwrap();
+        assert!(repair_unit(&file, &exe, systemd_unit));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            systemd_unit(&image)
+        );
+        assert!(!repair_unit(&file, &exe, systemd_unit));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plain_binary_keeps_its_own_path() {
+        let dir = std::env::temp_dir().join(format!("svc-plain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("Other.AppImage");
+        std::fs::write(&other, "image").unwrap();
+        let exe = PathBuf::from("/usr/bin/nyx-agent");
+        let pick = |image: Option<PathBuf>, appdir: Option<&Path>| {
+            service_exe_from(exe.clone(), image, appdir)
+        };
+        assert_eq!(pick(None, None), exe);
+        assert_eq!(pick(Some(dir.join("gone.AppImage")), None), exe);
+        assert_eq!(pick(Some(other), Some(&dir.join(".mount_other"))), exe);
+        let file = dir.join(UNIT);
+        std::fs::write(&file, systemd_unit(Path::new("/opt/nyx/nyx-agent"))).unwrap();
+        assert!(!repair_unit(&file, &exe, systemd_unit));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

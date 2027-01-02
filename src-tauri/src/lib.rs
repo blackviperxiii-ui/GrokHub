@@ -4884,6 +4884,9 @@ fn start_scheduler(app: &tauri::App) {
             if fired.worth_a_notification() {
                 os_extras::automation_finished(&handle, &fired.name, !failed);
             }
+            if fired.result.stopped() {
+                return;
+            }
             let body = scheduled_run_alert_body(&fired.result);
             let web = handle.state::<Arc<remote::WebAccess>>();
             web.notify_alert(&remote::RemoteAlert {
@@ -5058,7 +5061,9 @@ pub fn run_automations() -> ! {
         &config_dir,
         move || scheduled_route(&dir),
         |fired| {
-            let how = if fired.result.failed() {
+            let how = if fired.result.stopped() {
+                "stopped".to_string()
+            } else if fired.result.failed() {
                 format!("failed: {}", fired.result.error)
             } else {
                 "ok".to_string()
@@ -5485,8 +5490,7 @@ pub fn run() {
             error_reports::drop_test_fixtures(&config_dir);
             let t_settings = std::time::Instant::now();
             let loaded = settings::load(&config_dir);
-            nyx_agent::providers::grok_cli_proxy::set_enabled(loaded.grok_cli_proxy);
-            nyx_agent::route::refusal_retry::set_enabled(loaded.retry_refused_locally);
+            automations::apply_run_settings(&loaded);
             startup_timing::mark_step_if_slow("settings_load", t_settings);
             #[cfg(desktop)]
             {
@@ -5715,10 +5719,7 @@ pub fn run() {
                     }),
                 ));
             }
-            // Home Assistant tools when the user has consented and configured them.
-            home_assistant::register(app.state::<ShellState>().config_dir.clone());
-            // Matter tools: no required setup; sidecar downloads on first use.
-            home_matter::register(app.state::<ShellState>().config_dir.clone());
+            automations::wire_home_tools(&app.state::<ShellState>().config_dir);
             #[cfg(desktop)]
             start_scheduler(app);
             #[cfg(desktop)]

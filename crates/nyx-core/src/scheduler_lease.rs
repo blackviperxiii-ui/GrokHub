@@ -9,9 +9,18 @@
 //! With the window closed, `grokhub-shell --automations` keeps the jobs
 //! firing and beats as `headless`. An open shell takes the lease from it at
 //! once, and the headless run waits until the shell's beat goes stale.
+//!
+//! A run can outlast [`LEASE_FRESH_MS`], so [`keep_fresh`] renews the lease
+//! while it goes. The shell may also take over while the headless run is
+//! mid-job, so each run holds a [`RunLock`] on its job: an OS file lock the
+//! OS drops when the process dies, with an owner record beside it.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +117,182 @@ pub fn beat_cabin_lease(config_dir: &Path, now_ms: u64, last: &AtomicU64) -> boo
         beat_ms: now_ms,
     };
     write_lease(config_dir, &lease).is_ok()
+}
+
+/// Keeps a lease fresh from its own thread until dropped, so a run longer
+/// than [`LEASE_FRESH_MS`] doesn't look like a dead process.
+pub struct Renewal {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Renew the lease this process holds as `owner` every `every`. A lease
+/// someone else took is left with them.
+pub fn keep_fresh(config_dir: &Path, owner: LeaseOwner, every: Duration) -> Renewal {
+    let (stop, stopped) = mpsc::channel::<()>();
+    let dir = config_dir.to_path_buf();
+    let pid = std::process::id();
+    let thread = std::thread::Builder::new()
+        .name("scheduler-lease".into())
+        .spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+                if read_lease(&dir).is_some_and(|l| l.owner == owner && l.pid == pid) {
+                    let beat_ms = crate::now_ms();
+                    let _ = write_lease(
+                        &dir,
+                        &SchedulerLease {
+                            owner,
+                            pid,
+                            beat_ms,
+                        },
+                    );
+                }
+            }
+        })
+        .ok();
+    Renewal {
+        stop: Some(stop),
+        thread,
+    }
+}
+
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The folder under the config dir with one lock per job that ran.
+pub const RUN_LOCKS_DIR: &str = "run-locks";
+
+/// Who runs a job now, or ran it when its process died.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOwner {
+    pub id: String,
+    pub pid: u32,
+    pub started_ms: u64,
+}
+
+/// One job's run, held across processes until dropped. The owner record sits
+/// beside the lock file, since Windows refuses reads of a locked file.
+#[derive(Debug)]
+pub struct RunLock {
+    /// `None` when the folder can't hold locks; the run goes ahead.
+    _file: Option<File>,
+    record: Option<PathBuf>,
+}
+
+fn lock_stem(config_dir: &Path, id: &str) -> PathBuf {
+    // FNV-1a: the same name in every process and build.
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    config_dir.join(RUN_LOCKS_DIR).join(format!("{hash:016x}"))
+}
+
+fn open_lock(stem: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(stem.with_extension("lock"))
+}
+
+fn read_owner(record: &Path) -> Option<RunOwner> {
+    serde_json::from_slice(&std::fs::read(record).ok()?).ok()
+}
+
+impl RunLock {
+    /// `None` while any process, this one included, runs `id`.
+    pub fn take(config_dir: &Path, id: &str) -> Option<RunLock> {
+        let unlocked = RunLock {
+            _file: None,
+            record: None,
+        };
+        let stem = lock_stem(config_dir, id);
+        let _ = std::fs::create_dir_all(config_dir.join(RUN_LOCKS_DIR));
+        let Ok(file) = open_lock(&stem) else {
+            return Some(unlocked);
+        };
+        // [`run_held`] touches the lock for an instant, so a held one is
+        // tried again before the run gives way.
+        let mut tries = 0;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if tries < 5 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TryLockError::WouldBlock) => return None,
+                Err(TryLockError::Error(_)) => return Some(unlocked),
+            }
+        }
+        let owner = RunOwner {
+            id: id.to_string(),
+            pid: std::process::id(),
+            started_ms: crate::now_ms(),
+        };
+        let record = stem.with_extension("json");
+        if let Ok(raw) = serde_json::to_vec(&owner) {
+            let _ = std::fs::write(&record, raw);
+        }
+        Some(RunLock {
+            _file: Some(file),
+            record: Some(record),
+        })
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // Before the lock goes, so the next holder's record stays.
+        if let Some(record) = &self.record {
+            let _ = std::fs::remove_file(record);
+        }
+    }
+}
+
+/// Some process holds `id`'s [`RunLock`] now.
+pub fn run_held(config_dir: &Path, id: &str) -> bool {
+    let path = lock_stem(config_dir, id).with_extension("lock");
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+        return false;
+    };
+    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+}
+
+/// Runs whose process died holding them. Each comes with its lock, so one
+/// process settles it; dropping the lock clears the record.
+pub fn dead_runs(config_dir: &Path) -> Vec<(RunOwner, RunLock)> {
+    let Ok(entries) = std::fs::read_dir(config_dir.join(RUN_LOCKS_DIR)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|record| {
+            let owner = read_owner(&record)?;
+            if run_held(config_dir, &owner.id) {
+                return None;
+            }
+            let file = open_lock(&lock_stem(config_dir, &owner.id)).ok()?;
+            file.try_lock().ok()?;
+            // It may have ended, or started again, since the first read.
+            (read_owner(&record)? == owner).then_some((
+                owner,
+                RunLock {
+                    _file: Some(file),
+                    record: Some(record),
+                },
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -207,6 +392,59 @@ mod tests {
         assert_eq!(read_lease(&dir).expect("kept").beat_ms, NOW);
         assert!(beat_cabin_lease(&dir, NOW + 30_000, &last));
         assert_eq!(read_lease(&dir).expect("next").beat_ms, NOW + 30_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_renewal_keeps_its_own_lease_fresh_and_leaves_others() {
+        let dir = temp_dir("renew");
+        let pid = std::process::id();
+        let every = Duration::from_millis(10);
+        write_lease(&dir, &lease(LeaseOwner::Headless, pid, 1_000)).expect("write");
+        let renewal = keep_fresh(&dir, LeaseOwner::Headless, every);
+        let renewed = (0..500).any(|_| {
+            std::thread::sleep(every);
+            read_lease(&dir).is_some_and(|l| l.beat_ms > 1_000)
+        });
+        assert!(renewed, "the lease was never renewed");
+        let theirs = lease(LeaseOwner::Cabin, pid + 1, 5);
+        write_lease(&dir, &theirs).expect("write");
+        std::thread::sleep(every * 8);
+        drop(renewal);
+        assert_eq!(read_lease(&dir), Some(theirs));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_lock_holds_one_job_until_dropped() {
+        let dir = temp_dir("run-lock");
+        assert!(!run_held(&dir, "auto-1"));
+        let held = RunLock::take(&dir, "auto-1").expect("free");
+        assert!(run_held(&dir, "auto-1"));
+        assert!(RunLock::take(&dir, "auto-1").is_none());
+        assert!(RunLock::take(&dir, "auto-2").is_some());
+        assert!(dead_runs(&dir).is_empty(), "a live run isn't dead");
+        drop(held);
+        assert!(!run_held(&dir, "auto-1"));
+        assert!(dead_runs(&dir).is_empty(), "a clean end leaves nothing");
+        assert!(RunLock::take(&dir, "auto-1").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_whose_process_died_is_settled_once() {
+        let dir = temp_dir("dead-run");
+        let mut held = RunLock::take(&dir, "routine:../a b").expect("free");
+        // The OS drops the lock and the record stays.
+        held.record = None;
+        drop(held);
+        let dead = dead_runs(&dir);
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].0.id, "routine:../a b");
+        assert_eq!(dead[0].0.pid, std::process::id());
+        assert!(dead_runs(&dir).is_empty(), "another sweep has it");
+        drop(dead);
+        assert!(dead_runs(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
