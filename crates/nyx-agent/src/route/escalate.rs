@@ -1,55 +1,32 @@
 //! Stall recovery step 4 (Order 0.1292): the next rung up for the rest of a
-//! stalled turn. Online, the router's Escalate rank picks it. Under `Local
-//! only` (or offline) it is the largest installed local model bigger than the
-//! current one, and nothing online is ever picked.
+//! stalled turn. Online turns try a bigger capable installed local model first
+//! before escalating to online models (free before paid), unless gaming or GPU
+//! contention calls for cloud on a non-casual turn. Under `Local only`, offline,
+//! or casual chat, only a stronger local model is picked and nothing online is
+//! ever chosen.
 
 use nyx_core::model_registry::{ModelState, Registry};
 
 use super::attention::{rank_models, Attention};
-use super::local::{is_local, is_local_model, model_params_b};
+use super::local::is_local_model;
 use super::table::RoutingTable;
 
 /// The stronger model to switch to, or `None` when nothing beats `current`.
 pub fn pick_stronger(reg: &Registry, current: &str, local_only: bool) -> Option<String> {
+    if local_only {
+        return super::action_escalate::pick_stronger_local_in(reg, current, &[], true);
+    }
+    let current_is_local = is_local_model(reg, current);
+    if current_is_local && super::action_escalate::situational_cloud_required().is_none() {
+        if let Some(local) = super::action_escalate::pick_stronger_local_in(reg, current, &[], true)
+        {
+            return Some(local);
+        }
+    }
     let live = |id: &&str| {
         reg.get(id)
             .is_some_and(|r| matches!(r.state, ModelState::Live | ModelState::Degraded))
     };
-    if local_only {
-        let engine_build = super::local_ladder::current_engine_build();
-        let locals: Vec<(&str, f64, nyx_core::local_facts::ToolStanding)> = reg
-            .models
-            .keys()
-            .map(String::as_str)
-            .filter(|id| is_local_model(reg, id) && !is_local(id))
-            .filter(live)
-            .map(|id| {
-                (
-                    id,
-                    super::local_ladder::coding_tool_standing(id, engine_build),
-                )
-            })
-            .filter(|(_, standing)| *standing != nyx_core::local_facts::ToolStanding::Held)
-            .filter_map(|(id, standing)| model_params_b(id).map(|p| (id, p, standing)))
-            .collect();
-        // A tier alias (`local:small`) has no size of its own: it runs one of
-        // the installed models, so only something bigger than the smallest counts.
-        let floor = model_params_b(current).or_else(|| {
-            locals
-                .iter()
-                .map(|(_, p, _)| *p)
-                .fold(None, |m: Option<f64>, p| Some(m.map_or(p, |m| m.min(p))))
-        })?;
-        return locals
-            .into_iter()
-            .filter(|(id, p, _)| *p > floor && *id != current)
-            .max_by(|a, b| {
-                a.2.cmp(&b.2)
-                    .then_with(|| a.1.total_cmp(&b.1))
-                    .then_with(|| b.0.cmp(a.0))
-            })
-            .map(|(id, _, _)| id.to_string());
-    }
     let online: Vec<&str> = reg
         .models
         .keys()
@@ -66,7 +43,17 @@ pub fn pick_stronger(reg: &Registry, current: &str, local_only: bool) -> Option<
         current,
         0,
     );
-    ranked.into_iter().next().filter(|top| top != current)
+    if current_is_local {
+        let (free, paid): (Vec<_>, Vec<_>) = ranked
+            .into_iter()
+            .partition(|id| super::providers::is_free_model(id));
+        free.into_iter()
+            .chain(paid)
+            .next()
+            .filter(|top| top != current)
+    } else {
+        ranked.into_iter().next().filter(|top| top != current)
+    }
 }
 
 static HELD: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>> =
@@ -356,7 +343,9 @@ pub fn stronger_route(conversation_id: &str, current: &str) -> Option<String> {
     pick_stronger(&registry(), current, local_only(&dir, conversation_id))
 }
 
-/// Step 4 for this session, also respecting explicit stay-local asks in `history`.
+/// Step 4 for this session, also respecting explicit stay-local asks and
+/// casual chat in `history` (casual chat stays local even during gaming or
+/// contention).
 pub fn stronger_route_for_history(
     conversation_id: &str,
     current: &str,
@@ -364,7 +353,8 @@ pub fn stronger_route_for_history(
 ) -> Option<String> {
     let dir = crate::perm::config_dir();
     let local = local_only(&dir, conversation_id)
-        || super::action_escalate::stay_local_from_history(history);
+        || super::action_escalate::stay_local_from_history(history)
+        || super::action_escalate::casual_chat_from_history(history);
     pick_stronger(&registry(), current, local)
 }
 
@@ -423,6 +413,8 @@ pub(crate) mod tests {
 
     #[test]
     fn online_escalation_leaves_the_device_and_skips_held_models() {
+        // Only one local model is installed, so escalating from `local:small`
+        // finds no bigger local model and leaves the device for cloud.
         let mut r = reg(&[
             ("qwen3-coder-30b-a3b", SourceKind::Local),
             ("grok-4", SourceKind::XaiApi),
@@ -446,9 +438,236 @@ pub(crate) mod tests {
             ("grok-4", SourceKind::XaiApi),
         ]);
         let _build = super::super::local_ladder::EngineBuildForTests::set(None);
+        let _mem = super::super::action_escalate::MemoryBudgetForTests::set(0);
         assert_eq!(
             pick_stronger(&r, "qwen2.5-coder-7b", true).as_deref(),
             Some("devstral-small2-24b-q4_k_m")
         );
+    }
+
+    #[test]
+    fn online_escalation_tries_bigger_local_before_cloud() {
+        let r = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("qwen3-coder-14b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        assert_eq!(
+            pick_stronger(&r, "qwen2.5-coder-4b", false).as_deref(),
+            Some("qwen3-coder-14b")
+        );
+        assert_eq!(
+            pick_stronger(&r, "qwen3-coder-14b", false).as_deref(),
+            Some("grok-4")
+        );
+
+        let r_free = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("qwen3-coder-14b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+            (
+                "openrouter/qwen/qwen3-coder:free",
+                SourceKind::OpenAiCompatible,
+            ),
+        ]);
+        assert_eq!(
+            pick_stronger(&r_free, "qwen3-coder-14b", false).as_deref(),
+            Some("openrouter/qwen/qwen3-coder:free")
+        );
+    }
+
+    #[test]
+    fn online_escalation_with_no_local_models_picks_cloud() {
+        let r = reg(&[("grok-4", SourceKind::XaiApi)]);
+        assert_eq!(
+            pick_stronger(&r, "local:small", false).as_deref(),
+            Some("grok-4")
+        );
+        assert_eq!(
+            pick_stronger(&r, "qwen2.5-coder-4b", false).as_deref(),
+            Some("grok-4")
+        );
+    }
+
+    #[test]
+    fn local_only_escalation_never_returns_cloud() {
+        let r = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("qwen3-coder-14b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        assert_eq!(
+            pick_stronger(&r, "qwen2.5-coder-4b", true).as_deref(),
+            Some("qwen3-coder-14b")
+        );
+        assert_eq!(pick_stronger(&r, "qwen3-coder-14b", true), None);
+
+        let cloud_only = reg(&[("grok-4", SourceKind::XaiApi)]);
+        assert_eq!(pick_stronger(&cloud_only, "qwen2.5-coder-4b", true), None);
+    }
+
+    #[test]
+    fn online_escalation_skips_held_benched_unavailable_and_oversized_locals_to_cloud() {
+        let _build = super::super::local_ladder::EngineBuildForTests::set(None);
+
+        // Held model (Qwen4) skipped -> cloud.
+        let r_held = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("qwen4-35b-a3b-uncensored-q4_k_m", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        assert_eq!(
+            pick_stronger(&r_held, "qwen2.5-coder-4b", false).as_deref(),
+            Some("grok-4")
+        );
+
+        // Unavailable (Quarantined) larger model skipped -> cloud.
+        let mut r_unavail = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("qwen3-coder-14b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        r_unavail.models.get_mut("qwen3-coder-14b").unwrap().state = ModelState::Quarantined;
+        assert_eq!(
+            pick_stronger(&r_unavail, "qwen2.5-coder-4b", false).as_deref(),
+            Some("grok-4")
+        );
+
+        // Benched larger model skipped -> cloud.
+        let dir = crate::harness::test_dir("escalate-bench-skip");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let bench = super::super::user_bench::UserBench {
+            schema: 1,
+            entries: vec![super::super::user_bench::BenchEntry {
+                id: "qwen3-coder-14b".into(),
+                label: "Qwen3 Coder 14B".into(),
+                benched_at_ms: 0,
+            }],
+        };
+        super::super::user_bench::save(&dir, &bench).unwrap();
+        let r_bench = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("qwen3-coder-14b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        assert_eq!(
+            pick_stronger(&r_bench, "qwen2.5-coder-4b", false).as_deref(),
+            Some("grok-4")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Oversized catalog model (run_mb = 47713 > 16384 budget) skipped -> cloud.
+        let _mem = super::super::action_escalate::MemoryBudgetForTests::set(16_384);
+        let r_mem = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("qwen3-coder-next-80b-a3b-q4_k_m", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        assert_eq!(
+            pick_stronger(&r_mem, "qwen2.5-coder-4b", false).as_deref(),
+            Some("grok-4")
+        );
+    }
+
+    #[test]
+    fn escalating_from_cloud_never_returns_local() {
+        let r = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("qwen3-coder-14b", SourceKind::Local),
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+            ("grok-4-mini", SourceKind::XaiApi),
+        ]);
+        assert_eq!(pick_stronger(&r, "grok-4", false), None);
+        assert_eq!(
+            pick_stronger(&r, "grok-4-mini", false).as_deref(),
+            Some("grok-4")
+        );
+    }
+
+    #[test]
+    fn gaming_or_contention_skips_bigger_local_for_non_casual_but_keeps_casual_local() {
+        let dir = crate::harness::test_dir("escalate-situational");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _online = nyx_core::offline::force_for_thread(false);
+        let r = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("qwen3-coder-14b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        let _reg = RegistryForTests::set(r);
+        let user_msg = |text: &str| crate::InputItem::Message {
+            role: "user".into(),
+            content: vec![crate::ContentPart::InputText(text.into())],
+        };
+        let coding = vec![user_msg("fix the bug in src/main.rs")];
+        let casual = vec![user_msg("hey, how is your day going?")];
+
+        {
+            let _gaming = super::super::gaming::ForceGamingGuard::set(Some(true));
+            assert_eq!(
+                stronger_route_for_history("esc-game-code", "qwen2.5-coder-4b", &coding).as_deref(),
+                Some("grok-4")
+            );
+            assert_eq!(
+                stronger_route_for_history("esc-game-casual", "qwen2.5-coder-4b", &casual)
+                    .as_deref(),
+                Some("qwen3-coder-14b")
+            );
+            assert_eq!(
+                stronger_route_for_history("esc-game-casual-top", "qwen3-coder-14b", &casual),
+                None
+            );
+        }
+        {
+            let _gaming = super::super::gaming::ForceGamingGuard::set(Some(false));
+            let _contend = super::super::contention::ForceContendedGuard::set(true);
+            assert_eq!(
+                stronger_route_for_history("esc-busy-code", "qwen2.5-coder-4b", &coding).as_deref(),
+                Some("grok-4")
+            );
+            assert_eq!(
+                stronger_route_for_history("esc-busy-casual", "qwen2.5-coder-4b", &casual)
+                    .as_deref(),
+                Some("qwen3-coder-14b")
+            );
+            assert_eq!(
+                stronger_route_for_history("esc-busy-casual-top", "qwen3-coder-14b", &casual),
+                None
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_escalation_loop_terminates_without_cycles() {
+        let _build = super::super::local_ladder::EngineBuildForTests::set(None);
+        let _mem = super::super::action_escalate::MemoryBudgetForTests::set(0);
+        let r = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("gemma-4-e4b", SourceKind::Local),
+            ("devstral-small2-24b-q4_k_m", SourceKind::Local),
+            ("gemma-4-26b-a4b-it-abliterated-q4_k", SourceKind::Local),
+            ("qwen4-35b-a3b-uncensored-q4_k_m", SourceKind::Local),
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        for start in ["local:small", "gemma-4-e4b", "qwen2.5-coder-4b"] {
+            let mut cur = start.to_string();
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(cur.clone());
+            let mut steps = 0;
+            while let Some(next) = pick_stronger(&r, &cur, true) {
+                steps += 1;
+                assert!(steps <= 10, "loop exceeded step cap from {start}");
+                assert!(
+                    seen.insert(next.clone()),
+                    "cycle detected from {start}: revisited {next}"
+                );
+                assert_ne!(next, "grok-4");
+                assert_ne!(next, "qwen4-35b-a3b-uncensored-q4_k_m");
+                cur = next;
+            }
+        }
     }
 }

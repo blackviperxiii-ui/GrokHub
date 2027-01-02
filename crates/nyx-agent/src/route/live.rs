@@ -1384,7 +1384,7 @@ fn decide_inspect_inner(
                 crate::skills::heavy_skill_in_prompt(&ws, call.text).is_some()
             });
     // Order 0.1292: stall step 4 moved this turn to a stronger model.
-    let stall_model = super::escalate::held(call.session);
+    let raw_stall_model = super::escalate::held(call.session);
     super::local_vision::HelperScope::note_privacy(call.sensitive, call.cloud_grant);
     let mut local_gate = LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool);
     if crate::code_panel::app_wide_local_only(config_dir) {
@@ -1472,6 +1472,41 @@ fn decide_inspect_inner(
     if gaming_guard {
         super::local_prewarm::cancel();
     }
+    let sent_away = super::escalate::frontier_turn(call.session);
+    let stall_model = raw_stall_model.filter(|m| {
+        if super::local::is_local_model(&reg, m) {
+            let live_state = reg.get(m).is_some_and(|r| {
+                matches!(
+                    r.state,
+                    nyx_core::model_registry::ModelState::Live
+                        | nyx_core::model_registry::ModelState::Degraded
+                )
+            });
+            !retry
+                && sent_away.is_none()
+                && local_gate.enabled
+                && !user_bench.matches_model(m)
+                && !(off_device && !casual_stay)
+                && !(code_holds_local && chat_online_first && !casual_chat)
+                && live_state
+        } else {
+            let local_only_turn = code_local_only
+                || local_gate.offline_switch
+                || local_gate.offline
+                || (local_gate.sensitive && !local_gate.cloud_grant)
+                || call.adult
+                || matches!(voice_reply, Some(super::voice_route::ReplyPref::LocalOnly))
+                || casual_chat;
+            !local_only_turn
+        }
+    });
+    let held_local_stall = stall_model.as_deref().filter(|m| {
+        heavy_cloud_override.is_none()
+            && super::local::is_local_model(&reg, m)
+            && !super::local::is_local(m)
+            && !call.class.trim().starts_with("background:")
+            && !super::connectivity::is_cloud_only(call.class)
+    });
     let class_key_for_bias = row.map(|r| r.class).unwrap_or(call.class);
     let escalate_bias = super::feedback::load(config_dir).bias(class_key_for_bias);
     let same_turn_sticky = if key.is_empty() {
@@ -1625,7 +1660,6 @@ fn decide_inspect_inner(
                 .unwrap_or_else(super::local::ctx_cap),
         ),
     });
-    let sent_away = super::escalate::frontier_turn(call.session);
     // Prefer Cloud is the dial (and a one-turn Retry). Always Local / Keep
     // Local / offline already set the local-only gate, so this pin stays off.
     let prefer_cloud = (route_steer.prefer_cloud || super::prefs::read(config_dir).prefer_cloud)
@@ -2090,6 +2124,27 @@ fn decide_inspect_inner(
         input.pin_turns = pin_turns;
         route = Router::choose(&input, &reg, &profiles, &table, now_ms);
     }
+    if let Some(held_local) = held_local_stall {
+        route.model = held_local.to_string();
+        route.provider = super::local::PROVIDER_LOCAL.to_string();
+        route.cost_class = nyx_core::model_registry::CostClass::Included;
+        route.effort = None;
+        route.base = None;
+        route.settings = profiles
+            .get(held_local)
+            .map(|p| super::RuntimeSettings::from_profile(p, call.class));
+        route.no_route = false;
+        route.rule_ids.retain(|r| {
+            r != super::task_steer::MODEL_MISSING_RULE
+                && r != "local:reuse_loaded"
+                && r != "local:cloud_down"
+                && r != "local:no_keys"
+                && r != super::CLOUD_WANTED_UNSIGNED
+        });
+        if !route.rule_ids.iter().any(|r| r == "escalate:held_local") {
+            route.rule_ids.push("escalate:held_local".into());
+        }
+    }
     if sent_away == Some(super::escalate::Frontier::StruckOut) {
         if let Some(detail) = super::escalate::strike_detail(call.session) {
             let rule = detail.trigger.rule();
@@ -2141,6 +2196,7 @@ fn decide_inspect_inner(
         HELD_RULES.contains(&r.as_str()) || r.starts_with("offline:") || r == "voice:local_only"
     });
     let chosen = (call.providers
+        && held_local_stall.is_none()
         && !held
         && !is_offline
         && !call.adult
@@ -2627,7 +2683,7 @@ fn decide_inspect_inner(
             && !call.step_up
             && !call.sensitive
             && st.mark.is_none()
-            && !super::local::is_local(model)
+            && !super::local::is_local_model(&reg, model)
             && nyx_core::adult_guard::check(super::ask::own_words(call.text))
                 == nyx_core::adult_guard::Risk::Clean;
         if ours {
@@ -5924,5 +5980,290 @@ mod effort_floor_tests {
             assert_eq!(floored(Some("high".into())), Some("max".into()));
         }
         assert_eq!(floored(Some("medium".into())), Some("high".into()));
+    }
+}
+
+#[cfg(test)]
+mod stall_local_tests {
+    use super::*;
+    use nyx_core::model_registry::{Credential, Listing, ModelMeta, SourceKind};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    struct FakeLocalRt;
+    impl super::super::local::LocalRuntime for FakeLocalRt {
+        fn classify(&self, _t: &str, l: &[&str]) -> Result<Value, String> {
+            Ok(json!({ "label": l[0], "score": 0.9 }))
+        }
+        fn summarize(&self, _t: &str, _m: u32) -> Result<Value, String> {
+            Ok(json!({ "summary": "x" }))
+        }
+        fn difficulty(&self, _t: &str) -> Result<Value, String> {
+            Ok(json!({ "d": 0.4 }))
+        }
+        fn chat_stream(
+            &self,
+            _m: &[super::super::local::ChatMessage],
+            d: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            d("ok");
+            Ok("ok".into())
+        }
+        fn warmed(&self) -> bool {
+            false
+        }
+    }
+
+    fn save_mixed_registry(dir: &Path) -> Registry {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::ApiKey;
+        let mut locals: Vec<ModelMeta> = super::super::local::TIERS
+            .iter()
+            .map(|t| super::super::local::tier_meta(t))
+            .collect();
+        locals.extend(
+            ["qwen2.5-coder-4b", "qwen3-coder-14b"]
+                .into_iter()
+                .map(|id| ModelMeta {
+                    id: id.into(),
+                    context_length: Some(32_768),
+                    tool_calling: Some(true),
+                    ..ModelMeta::default()
+                }),
+        );
+        let cloud = vec![ModelMeta {
+            id: "grok-4".into(),
+            context_length: Some(256_000),
+            prices: nyx_core::model_registry::Prices {
+                prompt: Some(120_000),
+                cached: Some(30_000),
+                completion: Some(600_000),
+                ..nyx_core::model_registry::Prices::default()
+            },
+            efforts: Some(vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+            ]),
+            tool_calling: Some(true),
+            api_shape: Some("responses".into()),
+            ..ModelMeta::default()
+        }];
+        reg.apply_refresh(
+            &[
+                Listing::new(SourceKind::Local, locals),
+                Listing::new(SourceKind::XaiApi, cloud),
+            ],
+            &[],
+            1,
+        );
+        for rec in reg.models.values_mut() {
+            rec.state = nyx_core::model_registry::ModelState::Live;
+        }
+        nyx_core::model_registry::store::save_registry(dir, &reg).unwrap();
+        super::super::table::rebuild(dir, None, true, 999_998);
+        reg
+    }
+
+    #[test]
+    fn stall_recovery_4b_to_14b_local_is_honored_by_live_decide() {
+        let dir = crate::harness::test_dir("live-stall-4b-14b");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _online = nyx_core::offline::force_for_thread(false);
+        let _local = super::super::local::ForceOn::with(Some(Arc::new(FakeLocalRt)));
+        let _gaming = super::super::gaming::ForceGamingGuard::set(Some(false));
+        let _contend = super::super::contention::ForceContendedGuard::set(false);
+        let reg = save_mixed_registry(&dir);
+        let _esc_reg = super::super::escalate::RegistryForTests::set(reg);
+
+        let history = vec![crate::InputItem::Message {
+            role: "user".into(),
+            content: vec![crate::ContentPart::InputText(
+                "fix the bug in src/main.rs".into(),
+            )],
+        }];
+        let next = super::super::escalate::stronger_route_for_history(
+            "s-stall-local",
+            "qwen2.5-coder-4b",
+            &history,
+        );
+        assert_eq!(next.as_deref(), Some("qwen3-coder-14b"));
+
+        let call = RouteCall {
+            provider: super::super::PROVIDER_XAI,
+            class: "chat:default",
+            model: "grok-4",
+            episode: "ep-stall-local",
+            session: "s-stall-local",
+            text: "fix the bug in src/main.rs",
+            needs_tools: true,
+            ..RouteCall::default()
+        };
+        {
+            let _turn = super::super::escalate::TurnScope::begin("s-stall-local");
+            super::super::escalate::hold("s-stall-local", next.as_deref().unwrap());
+            let d = decide(&dir, &call, 1_000_000);
+            assert_eq!(d.route.model, "qwen3-coder-14b", "{:?}", d.route.rule_ids);
+            assert_eq!(d.route.provider, super::super::local::PROVIDER_LOCAL);
+            assert!(d.on_device(), "{:?}", d.route.rule_ids);
+            assert!(
+                d.route.rule_ids.iter().any(|r| r == "escalate:held_local"),
+                "{:?}",
+                d.route.rule_ids
+            );
+        }
+        assert_eq!(super::super::escalate::held("s-stall-local"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn held_cloud_stall_model_never_bypasses_casual_privacy_or_local_only() {
+        let dir = crate::harness::test_dir("live-stall-cloud-guard");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _local = super::super::local::ForceOn::with(Some(Arc::new(FakeLocalRt)));
+        let _gaming = super::super::gaming::ForceGamingGuard::set(Some(false));
+        let _contend = super::super::contention::ForceContendedGuard::set(false);
+        let _reg = save_mixed_registry(&dir);
+
+        // Baseline: online non-casual non-private coding turn honors held grok-4.
+        {
+            let _online = nyx_core::offline::force_for_thread(false);
+            let _turn = super::super::escalate::TurnScope::begin("s-guard-baseline");
+            super::super::escalate::hold("s-guard-baseline", "grok-4");
+            let call = RouteCall {
+                provider: super::super::PROVIDER_XAI,
+                class: "chat:default",
+                model: "grok-4",
+                episode: "ep-guard-baseline",
+                session: "s-guard-baseline",
+                text: "fix the bug in src/main.rs",
+                needs_tools: true,
+                ..RouteCall::default()
+            };
+            let d = decide(&dir, &call, 999_999);
+            assert_eq!(d.route.model, "grok-4", "{:?}", d.route.rule_ids);
+            assert!(!d.paused(), "{:?}", d.route.rule_ids);
+        }
+
+        // (a) Casual chat with local installed stays local even if cloud is held.
+        {
+            let _online = nyx_core::offline::force_for_thread(false);
+            let _turn = super::super::escalate::TurnScope::begin("s-guard-casual");
+            super::super::escalate::hold("s-guard-casual", "grok-4");
+            let call = RouteCall {
+                provider: super::super::PROVIDER_XAI,
+                class: "chat:default",
+                model: "grok-4",
+                episode: "ep-guard-casual",
+                session: "s-guard-casual",
+                text: "hey how is your day going",
+                ..RouteCall::default()
+            };
+            let d = decide(&dir, &call, 1_000_000);
+            assert!(
+                d.on_device() && !d.paused() && d.route.model != "grok-4",
+                "casual must route on-device: paused={} on_device={} model={} rules={:?}",
+                d.paused(),
+                d.on_device(),
+                d.route.model,
+                d.route.rule_ids
+            );
+            assert!(
+                !d.route.rule_ids.iter().any(|r| r == "task:model"),
+                "held cloud model must be filtered for casual chat: {:?}",
+                d.route.rule_ids
+            );
+        }
+
+        // (b) Private/sensitive turn without cloud grant never uses held cloud model.
+        {
+            let _online = nyx_core::offline::force_for_thread(false);
+            let _turn = super::super::escalate::TurnScope::begin("s-guard-private");
+            super::super::escalate::hold("s-guard-private", "grok-4");
+            let chat_call = RouteCall {
+                provider: super::super::PROVIDER_XAI,
+                class: "chat:default",
+                model: "grok-4",
+                episode: "ep-guard-private-chat",
+                session: "s-guard-private",
+                text: "summarize my tax return notes",
+                sensitive: true,
+                cloud_grant: false,
+                ..RouteCall::default()
+            };
+            let d = decide(&dir, &chat_call, 1_000_001);
+            assert!(
+                d.paused() && d.route.rule_ids.iter().any(|r| r == "privacy:no_local"),
+                "online private chat must pause with privacy:no_local: paused={} on_device={} model={} rules={:?}",
+                d.paused(),
+                d.on_device(),
+                d.route.model,
+                d.route.rule_ids
+            );
+            assert!(
+                !d.route.rule_ids.iter().any(|r| r == "task:model"),
+                "held cloud model must be filtered for private turns: {:?}",
+                d.route.rule_ids
+            );
+
+            let bg_call = RouteCall {
+                provider: super::super::PROVIDER_XAI,
+                class: "background:summarize",
+                model: "grok-4",
+                episode: "ep-guard-private-bg",
+                session: "s-guard-private",
+                text: "summarize my tax return notes",
+                sensitive: true,
+                cloud_grant: false,
+                ..RouteCall::default()
+            };
+            let d_bg = decide(&dir, &bg_call, 1_000_001);
+            assert!(
+                d_bg.on_device() && !d_bg.paused() && d_bg.route.model != "grok-4",
+                "private background turn must route on-device: paused={} on_device={} model={} rules={:?}",
+                d_bg.paused(),
+                d_bg.on_device(),
+                d_bg.route.model,
+                d_bg.route.rule_ids
+            );
+            assert!(
+                !d_bg.route.rule_ids.iter().any(|r| r == "task:model"),
+                "held cloud model must be filtered for private background turns: {:?}",
+                d_bg.route.rule_ids
+            );
+        }
+
+        // (c) Offline / local-only turn stays local.
+        {
+            let _off = nyx_core::offline::force_for_thread(true);
+            let _turn = super::super::escalate::TurnScope::begin("s-guard-offline");
+            super::super::escalate::hold("s-guard-offline", "grok-4");
+            let call = RouteCall {
+                provider: super::super::PROVIDER_XAI,
+                class: "chat:default",
+                model: "grok-4",
+                episode: "ep-guard-offline",
+                session: "s-guard-offline",
+                text: "fix the bug in src/main.rs",
+                needs_tools: true,
+                ..RouteCall::default()
+            };
+            let d = decide(&dir, &call, 1_000_002);
+            assert!(
+                d.on_device() && !d.paused() && d.route.model != "grok-4",
+                "offline turn must route on-device: paused={} on_device={} model={} rules={:?}",
+                d.paused(),
+                d.on_device(),
+                d.route.model,
+                d.route.rule_ids
+            );
+            assert!(
+                !d.route.rule_ids.iter().any(|r| r == "task:model"),
+                "held cloud model must be filtered for offline turns: {:?}",
+                d.route.rule_ids
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

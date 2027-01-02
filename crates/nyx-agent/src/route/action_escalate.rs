@@ -81,10 +81,8 @@ pub(crate) fn stay_local_for_turn(user_text: &str, prior_user: &[&str]) -> bool 
     inherits && prior_user.iter().any(|t| explicit_stay_local(t))
 }
 
-/// True when the latest user turn in `history` (or a prior ask it continues)
-/// explicitly asked to stay offline / on-device / local coding.
-pub(crate) fn stay_local_from_history(history: &[crate::InputItem]) -> bool {
-    let newest = history.iter().rev().find_map(|item| {
+fn latest_visible_user_text(history: &[crate::InputItem]) -> Option<&str> {
+    history.iter().rev().find_map(|item| {
         let crate::InputItem::Message { role, content } = item else {
             return None;
         };
@@ -99,13 +97,44 @@ pub(crate) fn stay_local_from_history(history: &[crate::InputItem]) -> bool {
             return None;
         }
         Some(text)
-    });
-    let Some(current) = newest else {
+    })
+}
+
+/// True when the latest user turn in `history` (or a prior ask it continues)
+/// explicitly asked to stay offline / on-device / local coding.
+pub(crate) fn stay_local_from_history(history: &[crate::InputItem]) -> bool {
+    let Some(current) = latest_visible_user_text(history) else {
         return false;
     };
     let prior = super::action_intent::prior_user_from_input(history);
     let prior_refs = super::action_intent::prior_refs(&prior);
     stay_local_for_turn(current, &prior_refs)
+}
+
+/// True when the latest visible user turn in `history` is casual chat with
+/// nothing hard at stake (matches `live.rs` `casual_chat`). Empty or missing
+/// history returns `false` so callers without turn text keep normal routing.
+pub(crate) fn casual_chat_from_history(history: &[crate::InputItem]) -> bool {
+    let Some(current) = latest_visible_user_text(history).filter(|t| !t.trim().is_empty()) else {
+        return false;
+    };
+    let prior = super::action_intent::prior_user_from_input(history);
+    let prior_refs = super::action_intent::prior_refs(&prior);
+    let ask = super::ask::read(
+        current,
+        &super::ask::AskContext {
+            prior_user: &prior_refs,
+            ..super::ask::AskContext::default()
+        },
+    );
+    let hard_chat = super::cost_aware::classify(&super::cost_aware::Signals {
+        text: current,
+        ask: Some(&ask),
+        class: super::ask::CHAT_CLASS,
+        ..super::cost_aware::Signals::default()
+    })
+    .hard;
+    ask.light_chat() && !hard_chat
 }
 
 /// Situational conditions that justify escalating directly to cloud in Auto mode.
@@ -132,11 +161,39 @@ pub(crate) fn situational_cloud_required() -> Option<SituationalCloud> {
     None
 }
 
+#[cfg(test)]
+thread_local! {
+    static MEMORY_BUDGET_FOR_TESTS: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: overrides the memory budget (in MiB) checked by `model_fits_memory`.
+#[cfg(test)]
+pub(crate) struct MemoryBudgetForTests(Option<u64>);
+
+#[cfg(test)]
+impl MemoryBudgetForTests {
+    pub(crate) fn set(budget_mb: u64) -> Self {
+        Self(MEMORY_BUDGET_FOR_TESTS.with(|c| c.replace(Some(budget_mb))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for MemoryBudgetForTests {
+    fn drop(&mut self) {
+        MEMORY_BUDGET_FOR_TESTS.with(|c| c.set(self.0));
+    }
+}
+
 fn model_fits_memory(id: &str) -> bool {
     let bare = id.strip_prefix(super::local::LOCAL_PREFIX).unwrap_or(id);
     let Some(meta) = nyx_core::local_setup::model_by_id(bare) else {
         return true;
     };
+    #[cfg(test)]
+    if let Some(budget_mb) = MEMORY_BUDGET_FOR_TESTS.with(std::cell::Cell::get) {
+        return budget_mb == 0 || meta.run_mb <= budget_mb;
+    }
     let budget_mb = if let Some(p) = super::local_autoconfig::launch_profile() {
         let mem = crate::local_harness::Memory::of_local(&p);
         if mem.unified {
@@ -157,14 +214,20 @@ fn model_fits_memory(id: &str) -> bool {
     budget_mb == 0 || meta.run_mb <= budget_mb
 }
 
-/// Pick a stronger installed local model not in `tried`.
+/// Shared core: pick a stronger installed local model from `reg` not in `tried`.
 ///
-/// When `prefer_coding` is true, skips models with open blocking tool-call
-/// bugs (`ToolStanding::Held`, e.g. Qwen4 #34529), prefers `Clear` models over
-/// `NotDefault` (e.g. Gemma 4), and prefers coding-tagged local models before
-/// falling back to any stronger fitting local model. Never returns an online
-/// model.
-pub(crate) fn pick_stronger_local(
+/// Always excludes non-local models, tier aliases (`local:*`), non-live states,
+/// benched models, models that do not fit in memory, and models with open
+/// blocking tool-call bugs (`ToolStanding::Held`, e.g. Qwen4 #34529).
+///
+/// For a tier alias (`local:small`), only models strictly bigger than the
+/// smallest live/degraded non-alias local model count, and standing is not
+/// compared against the alias id itself.
+///
+/// For a concrete model, candidates must strictly advance strength so calling
+/// this in a loop (even with `tried = &[]`) terminates without cycles.
+pub(crate) fn pick_stronger_local_in(
+    reg: &Registry,
     current: &str,
     tried: &[String],
     prefer_coding: bool,
@@ -175,19 +238,22 @@ pub(crate) fn pick_stronger_local(
     };
     use nyx_core::local_facts::ToolStanding;
 
-    let reg = registry();
     let bench = super::user_bench::load(&crate::perm::app_config_dir());
     let engine_build = current_engine_build();
     let tried_set: HashSet<&str> = tried.iter().map(String::as_str).collect();
-    let locals: Vec<(&str, f64, u64, ToolStanding)> = reg
+    let live_locals: Vec<&str> = reg
         .models
         .keys()
         .map(String::as_str)
-        .filter(|id| is_local_model(&reg, id) && !super::local::is_local(id))
+        .filter(|id| is_local_model(reg, id) && !super::local::is_local(id))
         .filter(|id| {
             reg.get(id)
                 .is_some_and(|r| matches!(r.state, ModelState::Live | ModelState::Degraded))
         })
+        .collect();
+    let locals: Vec<(&str, f64, u64, ToolStanding)> = live_locals
+        .iter()
+        .copied()
         .filter(|id| !tried_set.contains(id) && *id != current && !bench.matches_model(id))
         .filter(|id| model_fits_memory(id))
         .map(|id| {
@@ -198,77 +264,111 @@ pub(crate) fn pick_stronger_local(
                 coding_tool_standing(id, engine_build),
             )
         })
-        .filter(|(_, _, _, standing)| !prefer_coding || *standing != ToolStanding::Held)
+        .filter(|(_, _, _, standing)| *standing != ToolStanding::Held)
         .collect();
     if locals.is_empty() {
         return None;
     }
 
-    let cur_params = model_params_b(current).or_else(|| {
-        reg.models
-            .keys()
-            .map(String::as_str)
-            .filter(|id| is_local_model(&reg, id) && !super::local::is_local(id))
-            .filter(|id| {
-                reg.get(id)
-                    .is_some_and(|r| matches!(r.state, ModelState::Live | ModelState::Degraded))
-            })
-            .filter_map(model_params_b)
-            .fold(None, |m: Option<f64>, p| Some(m.map_or(p, |m| m.min(p))))
-    });
-    let cur_mb = rank_mb(current);
+    let current_is_alias = super::local::is_local(current);
+    let explicit_params = if current_is_alias {
+        None
+    } else {
+        model_params_b(current)
+    };
     let cmp_strength = |a: &(&str, f64, u64, ToolStanding), b: &(&str, f64, u64, ToolStanding)| {
         a.3.cmp(&b.3)
             .then_with(|| a.1.total_cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| b.0.cmp(a.0))
     };
-    let is_stronger = |params: f64, mb: u64| match cur_params {
+
+    if current_is_alias {
+        let floor = live_locals
+            .iter()
+            .copied()
+            .filter_map(model_params_b)
+            .fold(None, |m: Option<f64>, p| Some(m.map_or(p, |m| m.min(p))))?;
+        let qualifying: Vec<(&str, f64, u64, ToolStanding)> = locals
+            .into_iter()
+            .filter(|(_, p, _, _)| *p > floor)
+            .collect();
+        if prefer_coding {
+            if let Some((id, _, _, _)) = qualifying
+                .iter()
+                .copied()
+                .filter(|(id, _, _, _)| fits_surface(LocalSurface::Code, id))
+                .max_by(cmp_strength)
+            {
+                return Some(id.to_string());
+            }
+        }
+        return qualifying
+            .into_iter()
+            .max_by(cmp_strength)
+            .map(|(id, _, _, _)| id.to_string());
+    }
+
+    let cur_mb = rank_mb(current);
+    let current_is_coding = fits_surface(LocalSurface::Code, current);
+    let current_standing = coding_tool_standing(current, engine_build);
+    let strictly_bigger_size = |params: f64, mb: u64, is_coding: bool| match explicit_params {
         Some(floor) => {
-            params > floor || (params.total_cmp(&floor).is_eq() && mb > cur_mb && params > 0.0)
+            params > floor
+                || (params.total_cmp(&floor).is_eq()
+                    && params > 0.0
+                    && if prefer_coding {
+                        (!current_is_coding && is_coding)
+                            || (current_is_coding == is_coding && mb > cur_mb)
+                    } else {
+                        mb > cur_mb
+                    })
         }
         None => params > 0.0 || mb > cur_mb,
     };
 
+    let qualifying: Vec<(&str, f64, u64, ToolStanding)> = locals
+        .into_iter()
+        .filter(|(id, p, mb, standing)| {
+            let is_coding = fits_surface(LocalSurface::Code, id);
+            if prefer_coding {
+                *standing >= current_standing
+                    && (*standing > current_standing || strictly_bigger_size(*p, *mb, is_coding))
+            } else {
+                strictly_bigger_size(*p, *mb, is_coding)
+            }
+        })
+        .collect();
+
     if prefer_coding {
-        let coding: Vec<(&str, f64, u64, ToolStanding)> = locals
+        if let Some((id, _, _, _)) = qualifying
             .iter()
             .copied()
             .filter(|(id, _, _, _)| fits_surface(LocalSurface::Code, id))
-            .collect();
-        let current_is_coding =
-            super::local::is_local(current) || fits_surface(LocalSurface::Code, current);
-        if !current_is_coding {
-            if let Some((id, _, _, _)) = coding.into_iter().max_by(cmp_strength) {
-                return Some(id.to_string());
-            }
-        } else if let Some((id, _, _, _)) = coding
-            .into_iter()
-            .filter(|(_, p, mb, _)| is_stronger(*p, *mb))
             .max_by(cmp_strength)
         {
             return Some(id.to_string());
         }
     }
 
-    // If current is Held or NotDefault for coding, any Clear fitting local beats it.
-    let current_standing = coding_tool_standing(current, engine_build);
-    if prefer_coding && current_standing < ToolStanding::Clear {
-        if let Some((id, _, _, _)) = locals
-            .iter()
-            .copied()
-            .filter(|(_, _, _, standing)| *standing > current_standing)
-            .max_by(cmp_strength)
-        {
-            return Some(id.to_string());
-        }
-    }
-
-    locals
+    qualifying
         .into_iter()
-        .filter(|(_, p, mb, _)| is_stronger(*p, *mb))
         .max_by(cmp_strength)
         .map(|(id, _, _, _)| id.to_string())
+}
+
+/// Pick a stronger installed local model not in `tried`.
+///
+/// When `prefer_coding` is true, prefers `Clear` models over `NotDefault`
+/// (e.g. Gemma 4) and prefers coding-tagged local models before falling back to
+/// any stronger fitting local model. Never returns `ToolStanding::Held` or an
+/// online model.
+pub(crate) fn pick_stronger_local(
+    current: &str,
+    tried: &[String],
+    prefer_coding: bool,
+) -> Option<String> {
+    pick_stronger_local_in(&registry(), current, tried, prefer_coding)
 }
 
 /// Next capable model not in `tried`, or `None` when exhausted.
@@ -286,11 +386,13 @@ pub fn pick_next(
     let reg = registry();
 
     let mut probe = current.to_string();
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(probe.clone());
     while let Some(next) = escalate::pick_stronger(&reg, &probe, true) {
         if !tried_set.contains(next.as_str()) && next != probe {
             return Some(next);
         }
-        if next == probe {
+        if !seen.insert(next.clone()) {
             break;
         }
         probe = next;
@@ -474,5 +576,37 @@ mod tests {
             "gemma-4-26b-a4b-it-abliterated-q4_k".to_string(),
         ];
         assert_eq!(pick_stronger_local("qwen2.5-coder-7b", &tried, true), None);
+    }
+
+    #[test]
+    fn pick_next_loop_over_mixed_tried_locals_terminates() {
+        let r = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("gemma-4-e4b", SourceKind::Local),
+            ("devstral-small2-24b-q4_k_m", SourceKind::Local),
+            ("gemma-4-26b-a4b-it-abliterated-q4_k", SourceKind::Local),
+            ("qwen4-35b-a3b-uncensored-q4_k_m", SourceKind::Local),
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        let _guard = RegistryForTests::set(r);
+        let _build = super::super::local_ladder::EngineBuildForTests::set(None);
+        let _online = nyx_core::offline::force_for_thread(false);
+        let tried = vec![
+            "qwen2.5-coder-4b".to_string(),
+            "gemma-4-e4b".to_string(),
+            "devstral-small2-24b-q4_k_m".to_string(),
+            "gemma-4-26b-a4b-it-abliterated-q4_k".to_string(),
+            "qwen3-coder-30b-a3b".to_string(),
+        ];
+        assert_eq!(
+            pick_next("conv-loop", "gemma-4-e4b", &tried, "fix it", &[]).as_deref(),
+            Some("grok-4")
+        );
+        let _off = nyx_core::offline::force_for_thread(true);
+        assert_eq!(
+            pick_next("conv-loop-local", "gemma-4-e4b", &tried, "fix it", &[]),
+            None
+        );
     }
 }
