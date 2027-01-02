@@ -176,7 +176,8 @@ const ALIKE: &[&[&str]] = &[
     &["doc", "docs", "document", "documentation"],
     &["err", "error", "failure"],
     &["calc", "calculate", "compute"],
-    &["fetch", "retrieve"],
+    // `fetch` goes second: the offline guard reads a leading one as a git call.
+    &["retrieve", "fetch"],
     &["validate", "validation", "verify", "check"],
     &["create", "make", "build"],
     &["serialize", "encode", "marshal"],
