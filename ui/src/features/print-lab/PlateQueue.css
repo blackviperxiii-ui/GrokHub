@@ -255,6 +255,43 @@
   margin-inline-start: auto;
 }
 
+.plate-queue-loading {
+  color: var(--muted);
+}
+
+.plate-queue-load-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-inline-size: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--danger-text);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.plate-queue-load-error-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 200px;
+  min-inline-size: 0;
+}
+
+.plate-queue-load-error-text .print-lab-fault {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.plate-queue-error-detail {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  overflow-wrap: anywhere;
+}
+
 .plate-queue-add {
   display: flex;
   flex-wrap: wrap;
@@ -267,6 +304,11 @@
 .plate-queue-add select {
   flex: 1 1 180px;
   min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.plate-queue-add button {
+  flex: 0 0 auto;
   max-inline-size: 100%;
 }
 
