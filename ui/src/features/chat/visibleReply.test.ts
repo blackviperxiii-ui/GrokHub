@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import cases from "../../../../crates/nyx-core/testdata/visible_reply/reply_filters.json";
 import FIXTURE from "./fixtures/reported_tuneup_monologue.txt?raw";
 import {
   classifyVisibleReply,
@@ -107,6 +108,13 @@ describe("visibleReply fixture", () => {
     expect(once).toContain("Dear team");
     expect(visibleReplyText(once, { requestedWriting: true })).toContain("Dear team");
     expect(visibleReplyText(once, { requestedWriting: false }).includes("Dear team")).toBe(false);
+  });
+
+  // crates/nyx-core/src/visible_reply.rs runs the same cases.
+  it.each(cases.leaks)("shared case: $input", ({ input, tools, leaked }) => {
+    const parts = classifyVisibleReply(input, { offeredTools: tools });
+    expect(parts.leaked).toBe(leaked);
+    expect(parts.answer).toBe(leaked ? "" : input);
   });
 
   it("preserves whitespace-only stream chunks", () => {

@@ -2016,7 +2016,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     *text = tool_tags.feed(text);
                     // Harness steering and raw MCP ids never reach the bubble.
                     // Keep requested_writing so a draft ask survives this pass.
-                    *text = nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
+                    *text = nyx_core::harness_view::scrub_visible_assistant_delta(
+                        reply_fold.open_segment(),
+                        text,
+                        requested_writing,
+                    );
                     if text.is_empty() {
                         return;
                     }
@@ -2122,7 +2126,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     tail.push_str(&tool_tags.finish());
                     if !tail.is_empty() {
                         let mut tail = nyx_core::strip_prompt_echo(&tail, &echo);
-                        tail = nyx_core::scrub_visible_assistant_text_for(&tail, requested_writing);
+                        tail = nyx_core::harness_view::scrub_visible_assistant_delta(
+                            reply_fold.open_segment(),
+                            &tail,
+                            requested_writing,
+                        );
                         if !tail.is_empty() {
                             reply_fold.push_text(&tail);
                             reply = reply_fold.text().to_string();
@@ -2593,6 +2601,72 @@ mod tests {
         nyx_agent::route::policy::set_show_thinking(false);
         assert_eq!(result, Ok("end_turn".to_string()));
         assert_eq!(*seen.lock().expect("page"), "Rain is likely.");
+        let _ = std::fs::remove_dir_all(&config);
+    }
+
+    /// Answers in several pieces, each ending a sentence.
+    struct InPieces(&'static [&'static str]);
+
+    impl ModelClient for InPieces {
+        fn stream(
+            &self,
+            _: &ResponsesRequest,
+            _: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            for piece in self.0 {
+                sink(StreamEvent::TextDelta((*piece).into()));
+            }
+            Ok(TurnOutput {
+                text: self.0.concat(),
+                ..TurnOutput::default()
+            })
+        }
+    }
+
+    #[test]
+    fn code_streamed_in_pieces_keeps_its_identifiers() {
+        const PIECES: &[&str] = &[
+            "Here is the lookup you asked for.\n```python\n# Find the books.\n",
+            "lookup = author__name\n# That is all.\n",
+            "```\nI used notion__notion-get-self for it.",
+        ];
+        let (workspace, config) = (temp_dir("pieces-ws"), temp_dir("pieces-cfg"));
+        let session = Session::spawn_with("shell-pieces-test", config.clone(), fake_desktop);
+        let route = Route {
+            client: Arc::new(InPieces(PIECES)),
+            auth_kind: AuthKind::ApiKey,
+            workspace,
+            mode: PermMode::Auto,
+            desktop: false,
+            session: SessionMode::Chat,
+            voice: String::new(),
+            voice_session: None,
+            suggestions: false,
+            lead: false,
+        };
+        let seen = Arc::new(Mutex::new((String::new(), String::new())));
+        let page = Arc::clone(&seen);
+        let result = session.prompt(
+            "how do I find books?",
+            Vec::new(),
+            route,
+            Box::new(move |event| {
+                let mut page = page.lock().expect("page");
+                match event {
+                    UiEvent::Text { text } => page.0.push_str(&text),
+                    UiEvent::Done { reply, .. } => page.1 = reply.unwrap_or_default().concat(),
+                    _ => {}
+                }
+            }),
+        );
+        assert_eq!(result, Ok("end_turn".to_string()));
+        let want = PIECES
+            .concat()
+            .replace("notion__notion-get-self", "Get self");
+        let (streamed, done) = seen.lock().expect("seen").clone();
+        assert_eq!(streamed, want);
+        assert_eq!(done, want);
         let _ = std::fs::remove_dir_all(&config);
     }
 
