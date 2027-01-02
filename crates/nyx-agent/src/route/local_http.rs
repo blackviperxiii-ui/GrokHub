@@ -1048,14 +1048,25 @@ impl LocalRuntime for HttpLocalRuntime {
         let mut prepared = prepared;
         prepared.saved = saved;
         prepared.original = original;
-        let prefix = super::local_kv::prefix_key(&body["messages"], &body["tools"]);
-        let chat = nyx_core::http::with_stop(&stop, || {
-            super::local_kv::begin_chat(&self.token, &prefix, &|| cancel.is_cancelled())
-        });
+        let chat = if super::local::whole_call() {
+            body["max_tokens"] = json!(super::local::WHOLE_REPLY_TOKENS);
+            let side = self
+                .background_slot()
+                .or_else(|| super::local_kv::side_slot(&self.token, false));
+            if let Some(id) = side {
+                body["id_slot"] = json!(id);
+            }
+            None
+        } else {
+            let prefix = super::local_kv::prefix_key(&body["messages"], &body["tools"]);
+            Some(nyx_core::http::with_stop(&stop, || {
+                super::local_kv::begin_chat(&self.token, &prefix, &|| cancel.is_cancelled())
+            }))
+        };
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        if let Some(id) = chat.id() {
+        if let Some(id) = chat.as_ref().and_then(|c| c.id()) {
             body["id_slot"] = json!(id);
         }
         let _prompt = LocalPromptGuard::set(LocalPromptState {
