@@ -216,6 +216,9 @@ fn score_with_knn(
             .filter(|(j, _)| Some(*j) != skip)
             .filter_map(|(_, e)| e.as_ref());
         let r = super::knn::blend(r, &v, others, &cx);
+        if !r.rules.iter().any(|x| x.starts_with("knn:")) {
+            *fired.entry("abstained".to_string()).or_insert(0) += 1;
+        }
         for rule in r.rules.iter().filter(|x| x.starts_with("knn:")) {
             *fired.entry(rule.clone()).or_insert(0) += 1;
         }
@@ -250,7 +253,7 @@ fn knn_blend_keeps_the_tuning_set_whole() {
     let fired_total: usize = fired.values().sum();
     assert_eq!(
         fired_total, 100,
-        "every row with an embedding logs one knn verdict"
+        "every row with an embedding logs one knn verdict or abstains"
     );
 }
 
@@ -266,6 +269,111 @@ fn knn_blend_keeps_the_held_out_set_whole() {
     println!("  knn rules: {fired:?}");
     assert_eq!(s.n, 48);
     assert_whole("held-out+knn", &s);
+}
+
+// ---------------------------------------------------------------- calibration
+
+/// The real embedding model when `GROKHUB_EMBED_DIR` names its folder.
+fn real_model() -> Option<nyx_core::static_embed::StaticModel> {
+    let dir = std::env::var_os("GROKHUB_EMBED_DIR")?;
+    Some(
+        nyx_core::static_embed::StaticModel::load(
+            &crate::memory_embed::MODEL,
+            std::path::Path::new(&dir),
+        )
+        .expect("a valid embedding model"),
+    )
+}
+
+/// Refits [`super::knn::CALIBRATION`] and prints it. With
+/// `GROKHUB_EMBED_DIR` set it checks the shipped points against the real model.
+#[test]
+fn knn_calibration_refit() {
+    let real = real_model();
+    let toy = super::knn_tests::toy_model();
+    let model = real.as_ref().unwrap_or(&toy);
+    let fit = super::knn::refit(model);
+    let n = super::knn::samples(model, SET, SET, true).len();
+    println!(
+        "knn calibration ({}): {n} samples · {}",
+        if real.is_some() {
+            "real model"
+        } else {
+            "fake model"
+        },
+        fit.fallback
+            .map_or("fitted".to_string(), |why| format!("fallback: {why}"))
+    );
+    println!("  points: {:?}", fit.points);
+    assert!(super::knn::valid_calibration(&fit.points));
+    assert!(super::knn::valid_calibration(super::knn::CALIBRATION));
+    assert_eq!(fit, super::knn::refit(model));
+    if real.is_some() {
+        assert_eq!(fit.points, super::knn::CALIBRATION);
+    }
+}
+
+/// ECE before and after `points` on the held-out rows, and how many of them
+/// the blend leaves alone.
+fn calibration_report(
+    model: &nyx_core::static_embed::StaticModel,
+    points: &[(f64, f64)],
+) -> (f64, f64, usize, String) {
+    use super::knn;
+    let rows = knn::samples(model, HELD_OUT, SET, false);
+    let before = knn::ece(&rows.iter().map(|s| (s.share, s.hit)).collect::<Vec<_>>());
+    let after = knn::ece(
+        &rows
+            .iter()
+            .map(|s| (knn::calibrate(points, s.input).unwrap(), s.hit))
+            .collect::<Vec<_>>(),
+    );
+    let bank: Vec<knn::Entry> = SET
+        .iter()
+        .filter_map(|r| knn::seed_entry(model, r, false))
+        .collect();
+    let cx = AskContext::default();
+    let (mut abstained, mut thin) = (0, 0);
+    for (text, ..) in HELD_OUT {
+        let r = read(text, &cx);
+        let Some(v) = model.encode(super::ask::own_words(text)) else {
+            abstained += 1;
+            continue;
+        };
+        let out = knn::blend_with(points, r.clone(), &v, &bank, &cx, 0);
+        if out == r {
+            abstained += 1;
+        } else if out.rules.last().is_some_and(|x| x == "knn:thin") {
+            thin += 1;
+        }
+    }
+    let n = HELD_OUT.len();
+    let pct = |x: usize| 100.0 * x as f64 / n as f64;
+    let line = format!(
+        "knn calibration held-out: {} votes · ECE before {before:.3} · after {after:.3} · abstained {abstained}/{n} ({:.1}%) · thin {thin}/{n} ({:.1}%)",
+        rows.len(),
+        pct(abstained),
+        pct(thin)
+    );
+    (before, after, abstained, line)
+}
+
+#[test]
+fn knn_calibration_error_on_the_held_out_set() {
+    let real = real_model();
+    let toy = super::knn_tests::toy_model();
+    let model = real.as_ref().unwrap_or(&toy);
+    let shipped = calibration_report(model, super::knn::CALIBRATION);
+    println!("{}", shipped.3);
+    assert_eq!(shipped, calibration_report(model, super::knn::CALIBRATION));
+    let fitted = calibration_report(model, &super::knn::refit(model).points);
+    println!("{} (refit on this model)", fitted.3);
+    for (before, after, ..) in [shipped, fitted] {
+        assert!((0.0..=1.0).contains(&before) && (0.0..=1.0).contains(&after));
+    }
+    // Two bins: 0.25 with no hit in two, 0.75 with one hit in two.
+    let e = super::knn::ece(&[(0.25, false), (0.25, false), (0.75, true), (0.75, false)]);
+    assert_eq!(e, 0.25);
 }
 
 // ---------------------------------------------------------------- M37: the learner
