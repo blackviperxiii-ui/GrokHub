@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as appApi from "../../api";
@@ -218,10 +218,10 @@ describe("Changes", () => {
     render(<ChatActionCard item={card("changes")} />);
     expect(await screen.findByText("src/app.rs")).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    await userEvent.click(screen.getByRole("button", { name: "Undo changes to src/app.rs" }));
     expect(api.chatTurnUndo).not.toHaveBeenCalled();
     expect(screen.getByRole("group", { name: "Put src/app.rs back?" })).toBeInTheDocument();
-    await userEvent.click(screen.getAllByRole("button", { name: "Undo" }).at(-1)!);
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(api.chatTurnUndo).toHaveBeenCalledWith(CHAT, "src/app.rs");
     expect(await screen.findByText(NO_CHANGES)).toBeInTheDocument();
   });
@@ -234,9 +234,9 @@ describe("Changes", () => {
     });
     vi.mocked(api.chatRangeDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
     render(<ChatActionCard item={card("changes")} />);
-    await userEvent.click(await screen.findByRole("button", { name: "Show" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Show changes to a.txt" }));
     expect(api.chatRangeDiff).toHaveBeenCalledWith(CHAT, "a.txt", "turn");
-    expect(await screen.findByRole("button", { name: "Hide" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Hide changes to a.txt" })).toBeInTheDocument();
   });
 
   it("drops a file's shown diff once it is kept", async () => {
@@ -248,12 +248,41 @@ describe("Changes", () => {
     vi.mocked(api.chatRangeDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
     vi.mocked(api.chatTurnKeep).mockResolvedValue();
     render(<ChatActionCard item={card("changes")} />);
-    await userEvent.click(await screen.findByRole("button", { name: "Show" }));
-    expect(await screen.findByRole("button", { name: "Hide" })).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Keep" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Show changes to a.txt" }));
+    expect(await screen.findByRole("button", { name: "Hide changes to a.txt" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Keep changes to a.txt" }));
     expect(api.chatTurnKeep).toHaveBeenCalledWith(CHAT, "a.txt");
-    expect(await screen.findByRole("button", { name: "Show" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Hide" })).toBeNull();
+    expect(await screen.findByRole("button", { name: "Show changes to a.txt" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Hide changes to a.txt" })).toBeNull();
+  });
+
+  it("recovers from a failed load inside the card", async () => {
+    vi.mocked(api.chatRangeChanges)
+      .mockRejectedValueOnce(new Error("The folder is busy."))
+      .mockResolvedValueOnce({ files: [{ path: "src/app.rs", status: "modified", staged: false }], more: false, base: null });
+    render(<ChatActionCard item={card("changes")} />);
+    const changes = within(screen.getByRole("group", { name: "Changes" }));
+    expect(await changes.findByRole("alert")).toHaveTextContent("Couldn't read the changes. The folder is busy.");
+    await userEvent.click(changes.getByRole("button", { name: "Try again" }));
+    expect(await changes.findByRole("button", { name: "Keep changes to src/app.rs" })).toBeEnabled();
+    expect(changes.queryByRole("alert")).toBeNull();
+  });
+
+  it("starts over when the card moves to another chat", async () => {
+    vi.mocked(api.chatRangeChanges).mockImplementation(async (chat) => ({
+      files: [{ path: `${chat}.txt`, status: "modified", staged: false }],
+      more: false,
+      base: null,
+    }));
+    vi.mocked(api.chatRangeDiff).mockResolvedValue({ path: "chat-1.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
+    const item = card("changes");
+    const { rerender } = render(<ChatActionCard item={item} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Show changes to chat-1.txt" }));
+    await screen.findByRole("region", { name: "Diff of chat-1.txt" });
+    rerender(<ChatActionCard item={{ ...item, conversationId: "chat-2" }} />);
+    expect(await screen.findByRole("button", { name: "Show changes to chat-2.txt" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("region", { name: "Diff of chat-1.txt" })).toBeNull();
+    expect(api.chatRangeChanges).toHaveBeenLastCalledWith("chat-2", "turn");
   });
 });
 

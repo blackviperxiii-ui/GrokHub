@@ -130,6 +130,10 @@ pub struct Job {
 pub fn run(job: Job) -> UnattendedDone {
     let set = nyx_agent::tool_set_from_job(job.tools_from.as_deref().unwrap_or(&job.prompt));
     let _set = nyx_agent::bind_job_tool_set(job.session_id.clone(), set);
+    let _job = job
+        .tools_from
+        .as_deref()
+        .map(|text| nyx_agent::harness::provenance::bind_job_text(&job.session_id, text));
     // The folder whose settings hold the switch: the caller pins it.
     let config_dir = nyx_agent::perm::config_dir();
     // The run starts here with its origin, which its helpers, its routine

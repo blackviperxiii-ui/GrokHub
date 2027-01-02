@@ -29,12 +29,37 @@ impl Drop for SituationalTurnGuard {
 }
 
 /// Casual chat in a Claude-plan conversation uses the native engine this turn.
-fn casual_plan_turn(text: &str) -> bool {
-    let ask = nyx_agent::route::ask::read(
+/// The words that move the chat onto the plan, attachments, project chats
+/// and follow-ups to Claude's work stay on the plan.
+fn casual_plan_turn(text: &str, cx: &crate::claude_chat::TurnContext) -> bool {
+    use nyx_agent::route::{action_intent, ask};
+    if crate::claude_chat::steer(text) == Some(true)
+        || cx.attached
+        || cx.image
+        || cx.project
+        || cx.agrees
+        || (cx.after_plan && crate::claude_chat::follows_up(text))
+    {
+        return false;
+    }
+    let prior_user = action_intent::prior_refs(&cx.prior_user);
+    // The kind of the turn before, read through the few before it, so a
+    // chain of follow-ups keeps the kind of the work it began with.
+    let mut prior = None;
+    for at in prior_user.len().saturating_sub(6)..prior_user.len() {
+        let before = ask::AskContext {
+            prior,
+            prior_user: &prior_user[..at],
+            ..Default::default()
+        };
+        prior = Some(ask::read(prior_user[at], &before).kind);
+    }
+    let ask = ask::read(
         text,
-        &nyx_agent::route::ask::AskContext {
-            // No chat history in scope here; empty matches AskContext::default().
-            prior_user: &[],
+        &ask::AskContext {
+            needs_image: cx.image,
+            prior,
+            prior_user: &prior_user,
             ..Default::default()
         },
     );
@@ -179,6 +204,23 @@ fn volatile_tail(config_dir: &std::path::Path, conversation_id: &str) -> String 
     }
     parts.push(nyx_core::talk::VOLATILE_SAFETY_CLOSER.to_string());
     parts.join("\n\n")
+}
+
+/// The goal pinned with `/goal` for this chat's next turn. A scratch chat
+/// and a paired browser's chat get none.
+fn chat_goal(config_dir: &std::path::Path, conversation_id: &str) -> String {
+    use nyx_agent::web_origin::{of_in, RunOrigin};
+    if nyx_agent::scratch::is_scratch(conversation_id) {
+        return String::new();
+    }
+    let goal = crate::slash_ops::goal_for_chat(config_dir);
+    if goal.is_empty()
+        || of_in(config_dir, Some(conversation_id)) == RunOrigin::Browser
+        || nyx_core::adult_guard::hold_raw(&goal).is_some()
+    {
+        return String::new();
+    }
+    goal
 }
 
 /// The folder the agent works in: the one picked in Settings, or the
@@ -1756,7 +1798,18 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         }
         // Casual chat in a Claude-plan conversation answers on this computer.
         // The saved plan choice stays for the next non-casual turn.
-        let plan_cli = if casual_plan_turn(&text) {
+        let casual = crate::claude_chat::is_on(&config_dir, &conversation_id)
+            && casual_plan_turn(
+                &text,
+                &crate::claude_chat::TurnContext {
+                    attached: !attachments.is_empty(),
+                    image: !message.images.is_empty(),
+                    project: code_session,
+                    agrees: plan.as_ref().is_some_and(|plan| plan.agrees(&text)),
+                    ..crate::claude_chat::TurnContext::read(&config_dir, &conversation_id)
+                },
+            );
+        let plan_cli = if casual {
             None
         } else {
             match crate::claude_chat::turn_cli(&config_dir, &conversation_id, &route.workspace) {
@@ -1787,6 +1840,10 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             &conversation_id,
             chips_on,
         );
+        // Outside `system`: the engine keeps that for the whole chat, and a
+        // reply that quotes the goal is no echo of the rules.
+        let goal = chat_goal(&config_dir, &resume);
+        nyx_agent::prefix_cache::set_goal(&conversation_id, &goal);
         // Show thinking is on until Settings turns it off. Code always streams
         // its thoughts. The router asks a model for its thinking to match.
         // The index is this turn's own rules, so an echoed sentence
@@ -1841,7 +1898,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             plan.set_cli(cli);
             // Read-only for a side answer, as the native gate is. It shows
             // no card: each call Claude Code asks about is answered at once
-            // by the hard rails, so nothing waits on a person.
+            // by the native gate, so nothing waits on a person.
             plan.set_read_only(route.session == SessionMode::Btw);
             // The store decides which session goes on: the one kept for this
             // folder (also after a restart), or a new one when the chat was
@@ -1854,6 +1911,12 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 None => {}
             }
             plan.set_workspace(route.workspace.clone());
+            plan.set_goal(&goal);
+            plan.set_missed(crate::claude_chat::missed(
+                &config_dir,
+                &conversation_id,
+                &route.workspace,
+            ));
             plan_ran = true;
             plan
         } else {
@@ -2318,6 +2381,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         };
         // Kept so the chat goes on with the same session after a restart.
         if let Some(plan) = plan.as_mut().filter(|_| on_plan) {
+            let seen = plan.take_seen();
             if let Some(session) = plan.session() {
                 let _ = crate::claude_chat::remember_session(
                     &config_dir,
@@ -2325,6 +2389,14 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     session,
                     plan.workspace(),
                 );
+                if let Some(seen) = seen {
+                    let _ = crate::claude_chat::remember_seen(
+                        &config_dir,
+                        &conversation_id,
+                        session,
+                        seen,
+                    );
+                }
             }
             // How much of the plan's limit is used, for Settings.
             if let Some((reading, seen_at)) = plan.take_headroom() {
@@ -2341,14 +2413,99 @@ mod tests {
 
     #[test]
     fn casual_chat_in_a_claude_plan_stays_on_the_native_engine() {
-        assert!(casual_plan_turn("hi"));
-        assert!(casual_plan_turn("what is a monad?"));
+        use crate::claude_chat::TurnContext;
+        let idle = TurnContext::default();
+        assert!(casual_plan_turn("hi", &idle));
+        assert!(casual_plan_turn("what is a monad?", &idle));
         assert!(!casual_plan_turn(
-            "should I sell my stocks to pay off the mortgage?"
+            "should I sell my stocks to pay off the mortgage?",
+            &idle
         ));
         assert!(!casual_plan_turn(
-            "Refactor the payment service and the ledger across every crate in the repo"
+            "Refactor the payment service and the ledger across every crate in the repo",
+            &idle
         ));
+        let chatty = TurnContext {
+            prior_user: vec!["hello".into()],
+            ..TurnContext::default()
+        };
+        assert!(casual_plan_turn("hi", &chatty));
+        assert!(casual_plan_turn("sure", &chatty));
+    }
+
+    #[test]
+    fn follow_ups_and_the_switch_phrase_stay_on_the_claude_plan() {
+        use crate::claude_chat::TurnContext;
+        let idle = TurnContext::default();
+        for phrase in [
+            "from now on, use Claude",
+            "From now on use Claude",
+            "use my Claude plan",
+            "switch this chat to Claude",
+            "run this chat on Claude",
+        ] {
+            assert!(!casual_plan_turn(phrase, &idle), "{phrase}");
+        }
+        let attached = TurnContext {
+            attached: true,
+            ..TurnContext::default()
+        };
+        let project = TurnContext {
+            project: true,
+            ..TurnContext::default()
+        };
+        assert!(!casual_plan_turn("what is this?", &attached));
+        assert!(!casual_plan_turn("hi", &project));
+        let agrees = TurnContext {
+            agrees: true,
+            ..TurnContext::default()
+        };
+        assert!(casual_plan_turn("great", &idle));
+        assert!(!casual_plan_turn("great", &agrees));
+
+        for work in [
+            "Debug why src/parser.rs panics with an index out of bounds error in parse_header()",
+            "my app keeps crashing on startup, can you debug it",
+        ] {
+            let after = TurnContext {
+                prior_user: vec![work.into()],
+                after_plan: true,
+                ..TurnContext::default()
+            };
+            for reply in [
+                "go ahead",
+                "yes, do it",
+                "continue",
+                "keep going",
+                "option 2",
+                "try again",
+                "undo that",
+                "apply it",
+                "why did you do that?",
+                "yes",
+                "sure",
+                "let's do it",
+                "is it fixed?",
+                "no",
+            ] {
+                assert!(!casual_plan_turn(reply, &after), "{reply} after {work}");
+            }
+            // Small talk after the work is still answered natively.
+            assert!(casual_plan_turn("thanks", &after));
+            assert!(casual_plan_turn("what is a monad?", &after));
+        }
+        // The chat's earlier words carry a follow-up the list doesn't name.
+        let chain = TurnContext {
+            prior_user: vec![
+                "Debug why src/parser.rs panics with an index out of bounds error in parse_header()"
+                    .into(),
+                "is that safe?".into(),
+            ],
+            after_plan: true,
+            ..TurnContext::default()
+        };
+        assert!(casual_plan_turn("is that safe?", &idle));
+        assert!(!casual_plan_turn("is that safe?", &chain));
     }
 
     #[test]
@@ -3023,7 +3180,8 @@ mod tests {
                 .any(|e| matches!(e, UiEvent::DraftDropped)),
             "expected DraftDropped before the blocked note: {events:?}"
         );
-        let blocked = "Not done: \"the asked change is made\", \"result checked\", a check after the change to note.txt are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
+        // The harness binds a coding chat, where a task is held to code checks.
+        let blocked = "Not done: \"it builds\", \"tests pass\", a check after the change to note.txt are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
         assert!(
             events
                 .iter()
@@ -4453,7 +4611,7 @@ mod tests {
         assert!(!desk_ran("type hello from off"));
     }
 
-    /// A send and a raw disk write typed on the desktop: nothing can back
+    /// A send and a boot write typed on the desktop: nothing can back
     /// them up, so each runs only when the person asked for it. No card opens.
     #[test]
     fn a_risky_desktop_step_runs_in_always_only_when_asked_and_with_no_card() {
@@ -4465,9 +4623,9 @@ mod tests {
                 "hard-class send: Send cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
             ),
             (
-                "desk-disk",
-                "Partition /dev/sdb as gpt",
-                "parted /dev/sdb mklabel gpt",
+                "desk-boot",
+                "Install the bootloader on /dev/sdb",
+                "grub-install /dev/sdb",
                 "hard-class irreversible_os: Irreversible OS cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
             ),
         ] {
@@ -4789,6 +4947,79 @@ mod tests {
         );
         assert!(!turn_starts(id), "the mark is spent");
         turn_ends(id);
+    }
+
+    #[test]
+    fn a_pinned_goal_reaches_the_next_turn_and_leaves_when_cleared() {
+        let (workspace, config) = (temp_dir("goal-ws"), temp_dir("goal-cfg"));
+        let id = "shell-goal-pin";
+        let client = Arc::new(Gated {
+            requests: Mutex::new(Vec::new()),
+            go: Mutex::new(None),
+        });
+        let goal = |arg: &str| {
+            crate::slash_ops::run(
+                crate::slash::Op::Goal(arg.into()),
+                &crate::slash_ops::Ctx {
+                    config_dir: &config,
+                    conversation_id: Some(id),
+                    bound: &workspace.display().to_string(),
+                    owned: None,
+                    code_session: false,
+                },
+            )
+            .expect("goal");
+        };
+        let ask = |session: &Session, text: &str| {
+            let done = session.prompt(
+                text,
+                vec![],
+                chat_route(&client, &workspace),
+                Box::new(|_| {}),
+            );
+            assert_eq!(done, Ok("end_turn".to_string()));
+            let requests = client.requests.lock().expect("requests");
+            requests
+                .last()
+                .expect("request")
+                .input
+                .iter()
+                .filter_map(|item| match item {
+                    InputItem::Message { content, .. } => Some(texts(content)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let session = Session::spawn_with(id, config.clone(), fake_desktop);
+        assert!(!ask(&session, "hello there").contains("GOAL PIN"));
+        goal("finish the harbor\n\nchart");
+        let pinned = ask(&session, "what should I do next?");
+        assert_eq!(
+            pinned.matches("GOAL PIN: finish the harbor chart").count(),
+            1,
+            "{pinned}"
+        );
+        // A compaction saves the system prompt with the goal in it.
+        {
+            let _config = nyx_agent::perm::ConfigGuard::set(&config);
+            let kept = client.requests.lock().expect("requests")[1].input.clone();
+            let usage = nyx_agent::Usage::default();
+            nyx_agent::record_compaction(id, "/work", "grok-4.7", &kept, &usage, "").unwrap();
+        }
+        goal("paint the lighthouse");
+        let changed = ask(&session, "and after that?");
+        assert!(
+            changed.contains("GOAL PIN: paint the lighthouse"),
+            "{changed}"
+        );
+        assert!(!changed.contains("finish the harbor"), "{changed}");
+        let scratch = Session::spawn_with("shell-scratch-goal", config.clone(), fake_desktop);
+        assert!(!ask(&scratch, "hello there").contains("GOAL PIN"));
+        goal("clear");
+        assert!(!ask(&session, "anything else?").contains("GOAL PIN"));
+        let reopened = Session::spawn_with(id, config.clone(), fake_desktop);
+        assert!(!ask(&reopened, "one more thing").contains("GOAL PIN"));
     }
 
     /// A report that comes while a turn runs waits for the turn to be saved,

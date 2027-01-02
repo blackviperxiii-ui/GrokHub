@@ -322,6 +322,11 @@ fn spawn_python(cwd: &Path) -> Result<PtcProcess, String> {
 }
 
 pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
+    run_with_clock(ctx, args, &Instant::now)
+}
+
+/// [`run`], timing the script against `clock`.
+fn run_with_clock(ctx: &ToolCtx<'_>, args: &Value, clock: &dyn Fn() -> Instant) -> ToolOutput {
     let script = args
         .get("script")
         .and_then(Value::as_str)
@@ -401,7 +406,7 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
             .unwrap_or_default()
     });
 
-    let deadline = Instant::now() + timeout;
+    let deadline = clock() + timeout;
     let mut call_count = 0usize;
     let mut final_out: Option<ToolOutput> = None;
 
@@ -412,7 +417,7 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
             drop(line_rx);
             return ToolOutput::err(crate::gate::user_cancelled(NAME));
         }
-        let now = Instant::now();
+        let now = clock();
         if now >= deadline {
             proc.kill_tree();
             drop(stdin);
@@ -675,12 +680,25 @@ print("HIT_CAP" if hit else "NO_CAP")
         assert!(PYTHON_HARNESS.contains("LOADOUT_PTC_MEM_BYTES"));
     }
 
+    /// A killed grandchild stays a zombie until init collects it, which a
+    /// container's init may never do.
+    #[cfg(unix)]
+    fn is_zombie(pid: i32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| Some(stat.rsplit_once(')')?.1.trim_start().starts_with('Z')))
+            .unwrap_or(false)
+    }
+
     #[cfg(unix)]
     fn wait_pid_gone(pid: i32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             let rc = unsafe { libc::kill(pid, 0) };
             if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+            if is_zombie(pid) {
                 return true;
             }
             thread::sleep(Duration::from_millis(20));
@@ -688,26 +706,46 @@ print("HIT_CAP" if hit else "NO_CAP")
         false
     }
 
+    /// Starts a grandchild that outlives any wait in these tests, then
+    /// publishes its pid in one rename so the file is never seen half written.
+    #[cfg(unix)]
+    const TREE_SCRIPT: &str = r#"
+import os, subprocess, time
+p = subprocess.Popen(['sleep', '600'])
+with open('grandchild.tmp', 'w') as f:
+    f.write(str(p.pid))
+os.replace('grandchild.tmp', 'grandchild.pid')
+time.sleep(600)
+"#;
+
     #[cfg(unix)]
     #[test]
     fn ptc_timeout_kills_grandchild_process_tree() {
         let ws = temp_ws("tree-timeout");
         let pid_file = ws.join("grandchild.pid");
-        let stop = || false;
+        let give_up = Instant::now() + Duration::from_secs(60);
+        let stop = || Instant::now() >= give_up;
         let ctx = ctx_for(&ws, &stop);
-        let script = format!(
-            "import subprocess, time\np = subprocess.Popen(['sleep', '30'])\nopen({:?}, 'w').write(str(p.pid))\ntime.sleep(30)\n",
-            pid_file.to_string_lossy()
-        );
-        let out = run(
+        // The timeout clock stands still until the grandchild runs, however
+        // long Python takes to start.
+        let start = Instant::now();
+        let clock = || {
+            if pid_file.exists() {
+                start + Duration::from_secs(1)
+            } else {
+                start
+            }
+        };
+        let out = run_with_clock(
             &ctx,
             &json!({
-                "script": script,
+                "script": TREE_SCRIPT,
                 "timeout_ms": 400
             }),
+            &clock,
         );
         assert!(out.failed, "expected timeout failure: {}", out.text);
-        assert!(out.text.contains("timed out"), "{}", out.text);
+        assert_eq!(out.text, "PTC script timed out after 400 ms");
         let pid: i32 = fs::read_to_string(&pid_file)
             .expect("grandchild pid file")
             .trim()
@@ -728,18 +766,15 @@ print("HIT_CAP" if hit else "NO_CAP")
         let stop_path = pid_file.clone();
         let stop = move || stop_path.exists();
         let ctx = ctx_for(&ws, &stop);
-        let script = format!(
-            "import subprocess, time\np = subprocess.Popen(['sleep', '30'])\nopen({:?}, 'w').write(str(p.pid))\ntime.sleep(30)\n",
-            pid_file.to_string_lossy()
-        );
         let out = run(
             &ctx,
             &json!({
-                "script": script,
-                "timeout_ms": 5000
+                "script": TREE_SCRIPT,
+                "timeout_ms": MAX_TIMEOUT_MS
             }),
         );
         assert!(out.failed, "expected cancel failure: {}", out.text);
+        assert_eq!(out.text, crate::gate::user_cancelled(NAME));
         let pid: i32 = fs::read_to_string(&pid_file)
             .expect("grandchild pid file")
             .trim()

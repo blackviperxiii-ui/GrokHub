@@ -384,8 +384,8 @@ pub fn untrusted_sentence(key: &str) -> String {
     format!("This repository's own git config sets {key}; push from your terminal.")
 }
 
-/// Refuses when the repository's own git config names a program to run or
-/// redirects a push; read just before the agent window spawns git or gh.
+/// Refuses when the repository's own git config names an unusual program or
+/// transport; read just before the agent window spawns git or gh.
 pub(crate) fn refuse_untrusted(dir: &Path) -> Result<(), String> {
     let (top, _) =
         ship_tree::head(dir).map_err(|err| format!("The repository could not be read: {err}."))?;
@@ -401,14 +401,21 @@ pub(crate) fn refuse_untrusted(dir: &Path) -> Result<(), String> {
 /// What `refs/heads/<branch>` names on origin, read with the agent window's
 /// pins: the commit a pull request for `branch` would carry. `None` when
 /// origin has no such branch. It talks to origin, so Offline only refuses it.
+/// With a push address of its own, that address is read: the push went there.
 pub(crate) fn origin_branch(dir: &Path, branch: &str) -> Result<Option<String>, String> {
     nyx_core::offline::refuse()?;
     refuse_untrusted(dir)?;
     let refname = format!("refs/heads/{branch}");
+    let fetch = git_line(dir, &["remote", "get-url", "origin"]);
+    let push = git_line(dir, &["remote", "get-url", "--push", "origin"]);
+    let target = match push {
+        Some(push) if Some(&push) != fetch.as_ref() => push,
+        _ => "origin".to_string(),
+    };
     let (code, out) = git_with(
         dir,
         &PUSH_PINS,
-        &["ls-remote", "--refs", "origin", &refname],
+        &["ls-remote", "--refs", "--", &target, &refname],
     )?;
     if code != 0 {
         return Err(format!(

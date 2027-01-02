@@ -6,7 +6,7 @@
 //!   are active, and turn off when running on battery.
 //! - Always reserve slot 0 for the host's own interactive chat; remote calls
 //!   only use slots `>= 1`.
-//! - Admit remote compute turns only at [`Level::Normal`].
+//! - Admit remote compute turns only at [`Level::Normal`] or [`Level::RampUp`].
 //! - Preempt active remote turns immediately (within 1 sample tick) and return
 //!   `503 host_busy` on fullscreen/game start, governor downgrade, or battery.
 
@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 use super::local_http::{self, ProxyCompletion};
 
-/// Bumped whenever the governor leaves [`Level::Normal`] or a game/fullscreen
+/// Bumped whenever the governor drops below [`Level::Normal`] or a game/fullscreen
 /// sample arrives, so any in-flight remote proxy call aborts within one poll.
 static PREEMPT_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// True on the very first sample tick where `Sampler::observe` sees a game or
@@ -43,7 +43,7 @@ pub fn preemption_epoch() -> u64 {
 
 /// Called from [`super::local_gov::apply`] whenever the governor moves.
 pub fn on_governor_change(level: Level, reason: &str) {
-    if level != Level::Normal || super::local_scale::gaming_reason(reason) {
+    if level < Level::Normal || super::local_scale::gaming_reason(reason) {
         preempt_now(reason);
     }
 }
@@ -524,7 +524,7 @@ impl HostGate {
         if snap.paused_for_game || snap.governor_level == Level::Unload {
             return Err(ComputeRejection::busy("paused for game or unload"));
         }
-        if snap.governor_level != Level::Normal {
+        if snap.governor_level < Level::Normal {
             return Err(ComputeRejection::busy("host governor is not Normal"));
         }
         if snap.total_slots < 2 {
@@ -618,7 +618,7 @@ impl ComputeDoor for HostGate {
             return None;
         }
         let paused_for_game = snap.paused_for_game || snap.governor_level == Level::Unload;
-        let ready = !paused_for_game && snap.governor_level == Level::Normal;
+        let ready = !paused_for_game && snap.governor_level >= Level::Normal;
         let remote_cap = snap.total_slots.saturating_sub(1);
         let in_flight = self.remote_in_flight.load(Ordering::SeqCst);
         let available_slots = if ready {
@@ -904,7 +904,13 @@ mod tests {
             epoch,
         }));
 
-        for lvl in [Level::Throttle, Level::Unload, Level::RampUp] {
+        // An idle host is the best time to share.
+        st.lock().unwrap().governor_level = Level::RampUp;
+        let status = gate.compute_status(true).unwrap();
+        assert_eq!((status.available_slots, status.busy), (1, false));
+        assert!(gate.list_models(true).is_ok());
+
+        for lvl in [Level::Throttle, Level::Unload] {
             st.lock().unwrap().governor_level = lvl;
             let status = gate.compute_status(true).unwrap();
             assert_eq!(status.available_slots, 0);

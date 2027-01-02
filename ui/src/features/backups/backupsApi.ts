@@ -13,6 +13,12 @@ export interface ActionBackupRow {
   verified: boolean;
   restoredMs: number | null;
   targetCount: number;
+  /** False when the backup holds nothing Undo can put back. */
+  restorable?: boolean;
+  /** Some of what the command deleted could not be named, so it is not saved here. */
+  partial?: boolean;
+  /** Name of the Windows restore point made before the action. */
+  restorePoint?: string | null;
 }
 
 export interface ActionBackupsAnswer {

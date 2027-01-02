@@ -372,6 +372,61 @@ impl SessionInfo {
     pub fn input(&self) -> Vec<InputItem> {
         replay_items(&self.records)
     }
+
+    /// Tokens the live context holds and the window it fills: this
+    /// computer's while the chat runs here, else that of the model that
+    /// answered last.
+    pub fn context_fill(&self, config_dir: &Path) -> (u64, u64) {
+        let input = self.input();
+        let model = self
+            .records
+            .iter()
+            .rev()
+            .find_map(|record| match record {
+                // Kept across a compaction, which `turn_routes` clears at.
+                Record::TurnRoute { origin, .. } if !origin.model.is_empty() => {
+                    Some(origin.model.as_str())
+                }
+                _ => None,
+            })
+            .unwrap_or(self.model.as_str());
+        let window = model_window(config_dir, model);
+        match crate::local_harness::window::current(&self.id, window) {
+            Some(device) => (device.used(&input), device.tokens),
+            None => (crate::compact::estimate_input_tokens(&input), window),
+        }
+    }
+}
+
+/// `model`'s context window: as listed, else as its profile, the free list
+/// or the built-in profiles give it.
+fn model_window(config_dir: &Path, model: &str) -> u64 {
+    use nyx_core::model_registry::{builtin, free_roster};
+    let model = model.trim();
+    if model.is_empty() {
+        return crate::models::context_length_for(model, &[]);
+    }
+    let known = |len: &u64| *len > 0;
+    let (registry, profiles) = crate::route::live::snapshot(config_dir);
+    registry
+        .get(model)
+        .and_then(|r| r.meta.context_length)
+        .filter(known)
+        .or_else(|| {
+            profiles
+                .get(model)
+                .and_then(|p| p.metadata.context_length)
+                .filter(known)
+        })
+        .or_else(|| {
+            let wire = model.strip_prefix("openrouter/").unwrap_or(model);
+            free_roster::is_free_wire(wire)
+                .then(|| free_roster::load(config_dir).get(wire)?.context)
+                .flatten()
+                .filter(known)
+        })
+        .or_else(|| builtin::get(model).and_then(|p| p.context).filter(known))
+        .unwrap_or_else(|| crate::models::context_length_for(model, &[]))
 }
 
 /// One History row. CLI rows are read-only copies of `discover_session_files_in`.

@@ -413,7 +413,7 @@ fn find(command: &str, own: Own) -> Result<Vec<Push>, String> {
 
 /// The values git has for a config key in `dir`, read by git itself with
 /// no program the repository names run (hooks and fsmonitor off).
-fn config(dir: &Path, args: &[&str]) -> Vec<String> {
+pub(crate) fn config(dir: &Path, args: &[&str]) -> Vec<String> {
     let mut c = nyx_core::git_cmd::git();
     c.arg("config")
         .args(args)
@@ -616,15 +616,18 @@ pub(crate) fn decide_with(
         }
         branches.push(branch);
     }
-    log(
-        config_dir,
-        cfg,
-        ActKind::Push,
-        command,
-        &branches.join(", "),
-        "rails",
-        "the agent's push ran with no confirm",
-    );
+    let (config_dir, cfg, command) = (config_dir.to_path_buf(), cfg.clone(), command.to_string());
+    nyx_agent::code_guard::when_allowed(move || {
+        log(
+            &config_dir,
+            &cfg,
+            ActKind::Push,
+            &command,
+            &branches.join(", "),
+            "rails",
+            "the agent's push ran with no confirm",
+        );
+    });
     Some(Verdict::Run)
 }
 

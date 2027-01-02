@@ -129,7 +129,10 @@ pub fn run_with(
             }
             let source = format!("chat:{}", here.session);
             match save_task_pref(store, &kind, doing, answer, &source, here.now_ms) {
-                Ok(_) => ToolOutput::ok(format!("Saved. Carry on with {doing}.")),
+                Ok(_) => ToolOutput {
+                    preference_saved: true,
+                    ..ToolOutput::ok(format!("Saved. Carry on with {doing}."))
+                },
                 Err(TaskSaveError::Store(AmrError::WritesOff | AmrError::Scratch)) => {
                     ToolOutput::ok(off)
                 }

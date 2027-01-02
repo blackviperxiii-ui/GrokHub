@@ -896,3 +896,138 @@ fn structural_coding_evidence_needs_fence_path_or_stack() {
         "everyday Debug phrasing is not structural"
     );
 }
+
+#[test]
+fn demon_skull_3d_prompt_routes_to_capable_local_model_and_casual_stays_light() {
+    use super::super::{ask, local_ladder, local_swap};
+
+    let prompt =
+        "generate me a detailed 3d printable model of a demon skull using black and red pla";
+    let classified = classify(&turn("chat:default", prompt));
+    assert_eq!(
+        classified,
+        Classified {
+            class: TaskClass::Agentic,
+            ambiguous: false,
+        }
+    );
+
+    // Tier is never Light outside Starved pressure.
+    assert_eq!(tier_for(classified.class, Pressure::Idle), Tier::Heavy);
+    assert_eq!(
+        tier_for(classified.class, Pressure::Normal),
+        Tier::Standard
+    );
+    assert_eq!(tier_for(classified.class, Pressure::Busy), Tier::Standard);
+    assert_ne!(tier_for(classified.class, Pressure::Normal), Tier::Light);
+
+    // local_ladder also elevates to Standard (never Light).
+    assert_eq!(
+        local_ladder::tier_for_turn(
+            prompt,
+            "chat:default",
+            256,
+            0.2,
+            super::super::ladder::Steer::None,
+            None,
+            None,
+            false,
+            &[],
+            None,
+        ),
+        local_ladder::LocalTier::Standard
+    );
+
+    // ask::read does not force cloud-only routing for this prompt.
+    let read_3d = ask::read(prompt, &ask::AskContext::default());
+    assert!(!read_3d.kind.online_only(), "{read_3d:?}");
+
+    // local_swap leaves a warm StartLight model and picks the capable Standard local model.
+    let mut models: Vec<&'static nyx_core::local_setup::LocalModel> =
+        nyx_core::local_setup::local_models()
+            .iter()
+            .filter(|m| local_ladder::can_chat(m.id))
+            .collect();
+    models.sort_by_key(|m| m.run_mb);
+    let light_model = models[0];
+    let capable_model = models
+        .iter()
+        .copied()
+        .find(|m| m.run_mb > light_model.run_mb)
+        .expect("catalog should have a larger chat model");
+    let light_path = std::path::PathBuf::from("/models").join(light_model.file);
+    let capable_path = std::path::PathBuf::from("/models").join(capable_model.file);
+    let disk = vec![
+        (capable_model, capable_path.clone()),
+        (light_model, light_path.clone()),
+    ];
+    let marks = super::super::local_task::Marks::new();
+    let plan_for = |c: Classified| {
+        local_swap::plan(local_swap::Now {
+            home: &capable_path,
+            loaded: Some((&light_path, Some(local_swap::StandIn::StartLight))),
+            on_disk: &disk,
+            loaded_paired: false,
+            refused: &[],
+            low_battery: false,
+            kept_loaded: false,
+            forced: false,
+            in_flight: 0,
+            background_in_flight: 0,
+            secs_since_swap: u64::MAX,
+            need: local_scale::Need::Normal,
+            scale: local_scale::Scale::default(),
+            task: None,
+            dynamic: true,
+            marks: &marks,
+            chat: None,
+            explicit_pick: false,
+            start: Some(start_for(c, Pressure::Normal, false, false, 120, 1)),
+            secs_since_use: u64::MAX,
+            load_ms_per_gb: None,
+            tier_model: None,
+            engine_build: None,
+            residency_lock: false,
+        })
+    };
+    let p = plan_for(classified);
+    match p {
+        local_swap::Plan::Load { model, stand_in } => {
+            assert_eq!(model, capable_path, "must load the capable local model");
+            assert_ne!(stand_in, Some(local_swap::StandIn::StartLight));
+        }
+        other => panic!("expected swap to capable local model, got {other:?}"),
+    }
+
+    // Casual chat remains Casual, Light everywhere, and light_chat (never forced to cloud).
+    let casual_prompt = "hey, how's it going";
+    let casual = classify(&turn("chat:default", casual_prompt));
+    assert_eq!(casual.class, TaskClass::Casual);
+    for pressure in [
+        Pressure::Idle,
+        Pressure::Normal,
+        Pressure::Busy,
+        Pressure::Starved,
+    ] {
+        assert_eq!(tier_for(casual.class, pressure), Tier::Light);
+    }
+    let read_casual = ask::read(casual_prompt, &ask::AskContext::default());
+    assert!(read_casual.light_chat(), "{read_casual:?}");
+    assert!(!read_casual.kind.online_only(), "{read_casual:?}");
+
+    for hobby in [
+        "I used to design 3d models.",
+        "I love to make 3d models in my spare time.",
+    ] {
+        let c = classify(&turn("chat:default", hobby));
+        assert_eq!(c.class, TaskClass::Casual, "{hobby:?}");
+        assert_eq!(
+            tier_for(c.class, Pressure::Normal),
+            Tier::Light,
+            "{hobby:?}"
+        );
+        let read = ask::read(hobby, &ask::AskContext::default());
+        assert!(read.light_chat(), "{hobby:?}: {read:?}");
+        assert_eq!(plan_for(c), local_swap::Plan::Keep, "{hobby:?}");
+    }
+}

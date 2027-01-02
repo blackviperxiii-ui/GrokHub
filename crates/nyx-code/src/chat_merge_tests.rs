@@ -186,15 +186,6 @@ fn a_merge_in_another_folder_reads_that_folders_branch() {
 }
 
 #[test]
-fn helper_work_lands_on_main_only_with_the_person() {
-    assert_eq!(
-        landing(&repo("land-main", "main"), &cfg()),
-        Some(onto("main"))
-    );
-    assert_eq!(landing(&repo("land-feature", "feature-x"), &cfg()), None);
-}
-
-#[test]
 fn restoring_a_file_on_main_is_not_a_switch() {
     let dir = repo("restore", "main");
     std::fs::write(dir.join("README.md"), "hello\n").unwrap();
@@ -417,5 +408,83 @@ fn git_dash_c_switch_that_cannot_be_resolved_fails_closed() {
         .as_deref(),
         Some(UNREAD)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn updating_main_from_its_own_upstream_runs() {
+    let dir = repo("sync", "main");
+    for args in [
+        vec!["remote", "add", "origin", "https://example.com/my-app.git"],
+        vec!["update-ref", "refs/remotes/origin/main", "HEAD"],
+        vec!["branch", "--set-upstream-to=origin/main", "main"],
+    ] {
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+    for command in [
+        "git pull",
+        "git pull --ff-only",
+        "git pull --rebase",
+        "git pull origin",
+        "git pull origin main",
+        "git pull --ff-only origin refs/heads/main",
+        "git checkout feature-x && git checkout main && git pull",
+        "git fetch origin && git merge --ff-only origin/main",
+        "git merge --ff-only @{u}",
+    ] {
+        assert_eq!(decide(&dir, &cfg(), command), None, "{command}");
+    }
+    for command in [
+        "git pull origin feature-x",
+        "git pull origin main feature-x",
+        "git pull origin feature-x:main",
+        "git pull . feature-x",
+        "git pull --rebase origin tag v1",
+        "git -c branch.main.merge=refs/heads/feature-x pull",
+        "git branch -u origin/feature-x && git pull",
+        "git merge feature-x",
+        "git merge --ff-only feature-x",
+        "git merge --ff-only origin/feature-x",
+    ] {
+        assert_eq!(
+            decide(&dir, &cfg(), command),
+            Some(onto("main")),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        decide(&dir, &cfg(), "gh pr merge 12").as_deref(),
+        Some(PR_MERGE)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_the_gh_pr_subcommand_is_a_merge() {
+    let dir = repo("gh-sub", "feature-x");
+    for command in [
+        "gh pr list --search merge",
+        "gh pr create --title merge",
+        "gh pr -R o/r view merge",
+    ] {
+        assert_eq!(decide(&dir, &cfg(), command), None, "{command}");
+    }
+    for command in [
+        "gh pr -R o/r merge 12",
+        "gh -R o/r pr merge 12",
+        "gh pr --repo=o/r merge 12",
+        "gh pr --squash merge 12",
+    ] {
+        assert_eq!(
+            decide(&dir, &cfg(), command).as_deref(),
+            Some(PR_MERGE),
+            "{command}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
