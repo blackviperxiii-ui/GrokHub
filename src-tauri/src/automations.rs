@@ -10,13 +10,19 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use nyx_agent::{CancelToken, ModelClient};
 
 use crate::unattended::RunGate;
 pub use nyx_agent::web_origin::RunOrigin;
 use nyx_agent::web_origin::{CardPart, JobWords};
+use nyx_core::automation_check::{check_step, CheckGate, CheckStep};
+use nyx_core::automation_preflight::{check_failure, missing_command};
+use nyx_core::desktop_mcp::read_halt_stamp_in;
+use nyx_core::scheduler_lease::{dead_runs, run_held, RunLock};
 use nyx_core::{Automation, LocalClock};
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +60,7 @@ pub struct Row {
     pub enabled: bool,
     /// "weekdays at 09:00 · next Tue 9:00 AM · 3 runs".
     pub summary: String,
-    /// Red line when the last run failed.
+    /// Red line when the last run or check failed.
     pub health: Option<String>,
     /// The words for the Edit box, `None` when words cannot say the schedule.
     pub describe: Option<String>,
@@ -213,7 +219,8 @@ pub fn add_by(
     clock: LocalClock,
     by: RunOrigin,
 ) -> Result<Vec<Automation>, String> {
-    let mut a = nyx_core::parse_nl_automation(text).ok_or_else(|| ADD_HINT.to_string())?;
+    let mut a = nyx_core::automation::parse_nl_automation_strict(text)
+        .ok_or_else(|| ADD_HINT.to_string())?;
     if a.name.trim().is_empty() {
         return Err(ADD_HINT.into());
     }
@@ -309,7 +316,8 @@ pub fn edit_by(
     clock: LocalClock,
     by: RunOrigin,
 ) -> Result<Vec<Automation>, String> {
-    let parsed = nyx_core::parse_nl_automation(text).ok_or_else(|| ADD_HINT.to_string())?;
+    let parsed = nyx_core::automation::parse_nl_automation_strict(text)
+        .ok_or_else(|| ADD_HINT.to_string())?;
     if parsed.name.trim().is_empty() {
         return Err(ADD_HINT.into());
     }
@@ -334,6 +342,12 @@ pub fn edit_by(
             Some(w) => (w.command, w.gate),
             None => (old.check_command.clone(), old.gate.clone()),
         };
+        // A new check command starts without the old one's failure.
+        let health = if check_command == old.check_command {
+            old.health.clone()
+        } else {
+            nyx_core::automation::note_check_failure(old.clone(), None).health
+        };
         let next = Automation {
             id: old.id.clone(),
             enabled: old.enabled,
@@ -343,7 +357,7 @@ pub fn edit_by(
             last_run: old.last_run,
             next_run: None,
             run_count: old.run_count,
-            health: old.health.clone(),
+            health,
             lifecycle: old.lifecycle.clone(),
             last_reply: old.last_reply.clone(),
             ..parsed
@@ -390,18 +404,34 @@ pub struct RunResult {
 /// job is refused.
 static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-pub(crate) struct Running(String);
+const ALREADY_RUNNING: &str = "That automation is already running.";
+
+pub(crate) struct Running {
+    id: String,
+    lock: Option<RunLock>,
+}
 
 impl Running {
+    /// Claim `id` in this process and across processes, so the app and the
+    /// background service never run one job at once.
+    pub(crate) fn claim_in(config_dir: &Path, id: &str) -> Result<Self, String> {
+        let mut held = Self::claim(id)?;
+        held.lock = Some(RunLock::take(config_dir, id).ok_or(ALREADY_RUNNING)?);
+        Ok(held)
+    }
+
     pub(crate) fn claim(id: &str) -> Result<Self, String> {
         let mut running = RUNNING.lock().unwrap_or_else(|err| err.into_inner());
         if !running
             .get_or_insert_with(HashSet::new)
             .insert(id.to_string())
         {
-            return Err("That automation is already running.".into());
+            return Err(ALREADY_RUNNING.into());
         }
-        Ok(Self(id.to_string()))
+        Ok(Self {
+            id: id.to_string(),
+            lock: None,
+        })
     }
 
     fn holds(id: &str) -> bool {
@@ -418,12 +448,96 @@ pub(crate) fn is_running(id: &str) -> bool {
     Running::holds(id)
 }
 
+/// Some process, this one or another, runs automation `id` now.
+pub(crate) fn is_running_in(config_dir: &Path, id: &str) -> bool {
+    Running::holds(id) || run_held(config_dir, id)
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
+        // The lock first, so the next claim here finds it free.
+        self.lock.take();
         let mut running = RUNNING.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(set) = running.as_mut() {
-            set.remove(&self.0);
+            set.remove(&self.id);
         }
+    }
+}
+
+/// The route switches every run reads, from the saved settings. The app
+/// applies them at start and the background service before each run.
+pub fn apply_run_settings(settings: &crate::settings::ShellSettings) {
+    nyx_agent::providers::grok_cli_proxy::set_enabled(settings.grok_cli_proxy);
+    nyx_agent::route::refusal_retry::set_enabled(settings.retry_refused_locally);
+}
+
+/// Home Assistant tools when the user has consented and configured them, and
+/// Matter tools, whose sidecar downloads on first use. A Matter host already
+/// wired keeps its controller.
+pub fn wire_home_tools(config_dir: &Path) {
+    // The token is in the keychain, which is asked only when it is needed.
+    if crate::home_assistant::load_settings(config_dir).ready_for_tools() {
+        crate::home_assistant::register(config_dir.to_path_buf());
+    } else {
+        nyx_agent::clear_home_assistant_host();
+    }
+    if !nyx_agent::home_matter_available() {
+        crate::home_matter::register(config_dir.to_path_buf());
+    }
+}
+
+/// Whether Halt still holds background work. Mobile has no Halt.
+pub(crate) fn halt_holds(config_dir: &Path, now: u64) -> bool {
+    #[cfg(desktop)]
+    {
+        crate::night::halted(config_dir, now)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (config_dir, now);
+        false
+    }
+}
+
+/// The stop reason of a run Halt stopped.
+pub const HALTED: &str = "halted";
+const HALT_POLL: Duration = Duration::from_millis(250);
+
+/// Watches for a Halt pressed after a run started. A Halt from before the
+/// start doesn't stop it, so Run now works during the hold.
+#[derive(Clone)]
+pub(crate) struct HaltWatch {
+    dir: PathBuf,
+    before: Option<u64>,
+}
+
+impl HaltWatch {
+    pub(crate) fn start(config_dir: &Path) -> Self {
+        Self {
+            dir: config_dir.to_path_buf(),
+            before: read_halt_stamp_in(config_dir),
+        }
+    }
+
+    pub(crate) fn halted(&self) -> bool {
+        read_halt_stamp_in(&self.dir).is_some_and(|stamp| Some(stamp) != self.before)
+    }
+
+    /// Cancels `cancel` on a Halt until the returned guard drops. The stamp
+    /// is a file, so a Halt in the app reaches the background service too.
+    pub(crate) fn cancel_on_halt(self, cancel: CancelToken) -> mpsc::Sender<()> {
+        let (guard, done) = mpsc::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("halt-watch".into())
+            .spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) = done.recv_timeout(HALT_POLL) {
+                    if self.halted() {
+                        cancel.cancel();
+                        return;
+                    }
+                }
+            });
+        guard
     }
 }
 
@@ -491,6 +605,8 @@ fn run_on_board(
     let gate = gate_for(config_dir, job, gate);
     let started = nyx_core::now_ms();
     let session_id = format!("shell-auto-{}-{started}", job.id);
+    let cancel = CancelToken::new();
+    let watch = HaltWatch::start(config_dir).cancel_on_halt(cancel.clone());
     let card = board_run_start(config_dir, job, &session_id, model, gate, started, why);
     let done = crate::unattended::run(crate::unattended::Job {
         client,
@@ -500,9 +616,10 @@ fn run_on_board(
         prompt: prompt.to_string(),
         tools_from: Some(job.instructions.clone()),
         gate,
-        cancel: CancelToken::new(),
+        cancel,
         resume: false,
     });
+    drop(watch);
     let mut result = RunResult {
         text: done.text,
         error: done.error,
@@ -518,10 +635,24 @@ fn run_on_board(
     result
 }
 
+/// The stop reason of a run that was the check's output alone ("without AI").
+pub const SCRIPT_ONLY: &str = "script_only";
+
 impl RunResult {
+    pub(crate) fn script_only(output: &str) -> Self {
+        Self {
+            text: output.to_string(),
+            error: String::new(),
+            stop: SCRIPT_ONLY.into(),
+            delivery: nyx_core::Delivery::NoDestination,
+        }
+    }
+
     /// Returns the failure detail when a run failed or exhausted code verification.
     pub fn failure_reason(&self) -> Option<&str> {
-        if !self.error.is_empty() {
+        if self.stopped() {
+            None
+        } else if !self.error.is_empty() {
             Some(self.error.as_str())
         } else if let Some(reason) = nyx_core::work_chat::verification_exhausted_reason(&self.stop)
         {
@@ -540,6 +671,16 @@ impl RunResult {
     pub fn failed(&self) -> bool {
         self.failure_reason().is_some()
     }
+
+    /// Halt or Stop ended the run before it finished.
+    pub fn stopped(&self) -> bool {
+        matches!(self.stop.as_str(), "cancelled" | HALTED)
+    }
+
+    /// The run did its job, so what it was shown counts as handled.
+    pub fn finished(&self) -> bool {
+        !self.failed() && !self.stopped()
+    }
 }
 
 fn settle(a: Automation, result: &RunResult) -> Automation {
@@ -549,7 +690,9 @@ fn settle(a: Automation, result: &RunResult) -> Automation {
         _ => result.text.as_str(),
     };
     let a = nyx_core::keep_automation_reply(a, reply);
-    if let Some(reason) = result.failure_reason() {
+    if result.stopped() {
+        nyx_core::mark_automation_stopped(a)
+    } else if let Some(reason) = result.failure_reason() {
         nyx_core::mark_automation_failed(a, reason)
     } else {
         nyx_core::mark_automation_ok(a, result.delivery)
@@ -579,32 +722,15 @@ pub fn run_now_preflight(
     gate: RunGate,
     route_ready: bool,
 ) -> Result<RunResult, String> {
-    if !nyx_core::mesh_collections::local_device_may_run_automation(config_dir, id) {
-        return Ok(RunResult {
-            text: String::new(),
-            error:
-                "That automation runs on another device. Use Run on this device to take ownership."
-                    .into(),
-            stop: "error".into(),
-            delivery: nyx_core::Delivery::NoDestination,
-        });
+    let (job, _held) = match claim_now(config_dir, id) {
+        Ok(claimed) => claimed,
+        Err(refused) => return refused,
+    };
+    if let Some(cmd) = script_only_command(&job) {
+        return run_script_now(config_dir, &job, cmd);
     }
-    let _running = Running::claim(id)?;
-    let job = load(config_dir)?
-        .into_iter()
-        .find(|a| a.id == id)
-        .ok_or_else(|| "That automation is gone.".to_string())?;
     if let Some(why) = run_now_preflight_line(config_dir, &job, &workspace, route_ready) {
-        // Run now is not a scheduled claim: mark health only, leave next_run.
-        let _ = change(config_dir, id, |list, at| {
-            list[at] = nyx_core::mark_automation_failed(list[at].clone(), &why);
-        });
-        return Ok(RunResult {
-            text: String::new(),
-            error: why,
-            stop: nyx_core::PREFLIGHT_STOP.into(),
-            delivery: nyx_core::Delivery::NoDestination,
-        });
+        return Ok(refuse_now(config_dir, id, why));
     }
     let started = nyx_core::now_ms();
     let asked = &job.instructions;
@@ -616,6 +742,134 @@ pub fn run_now_preflight(
         list[at] = settle(ran, &result);
     })?;
     Ok(result)
+}
+
+/// Claims job `id` for a Run now. `Err` is what the Run now returns.
+fn claim_now(
+    config_dir: &Path,
+    id: &str,
+) -> Result<(Automation, (Running, RunLock)), Result<RunResult, String>> {
+    if !nyx_core::mesh_collections::local_device_may_run_automation(config_dir, id) {
+        return Err(Ok(RunResult {
+            text: String::new(),
+            error:
+                "That automation runs on another device. Use Run on this device to take ownership."
+                    .into(),
+            stop: "error".into(),
+            delivery: nyx_core::Delivery::NoDestination,
+        }));
+    }
+    let running = Running::claim(id).map_err(Err)?;
+    let job = load(config_dir)
+        .map_err(Err)?
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| Err("That automation is gone.".to_string()))?;
+    // After the lookup, so an unknown id leaves no lock file.
+    let lock = RunLock::take(config_dir, id).ok_or_else(|| Err(ALREADY_RUNNING.to_string()))?;
+    Ok((job, (running, lock)))
+}
+
+/// Run now is not a scheduled claim: mark health only, leave next_run.
+fn refuse_now(config_dir: &Path, id: &str, why: String) -> RunResult {
+    let _ = change(config_dir, id, |list, at| {
+        list[at] = nyx_core::mark_automation_failed(list[at].clone(), &why);
+    });
+    RunResult {
+        text: String::new(),
+        error: why,
+        stop: nyx_core::PREFLIGHT_STOP.into(),
+        delivery: nyx_core::Delivery::NoDestination,
+    }
+}
+
+/// The command a "without AI" job runs in place of a model.
+fn script_only_command(job: &Automation) -> Option<&str> {
+    nyx_core::night_check_command(&job.check_command).filter(|_| job.gate.no_agent)
+}
+
+/// Run now for a "without AI" job, which needs no model route. `None` when
+/// the job asks a model.
+pub fn run_now_without_model(config_dir: &Path, id: &str) -> Option<Result<RunResult, String>> {
+    let list = load(config_dir).ok()?;
+    script_only_command(list.iter().find(|a| a.id == id)?)?;
+    let (job, _held) = match claim_now(config_dir, id) {
+        Ok(claimed) => claimed,
+        Err(refused) => return Some(refused),
+    };
+    // Edited in between to ask a model: the caller takes the route.
+    let cmd = script_only_command(&job)?;
+    Some(run_script_now(config_dir, &job, cmd))
+}
+
+/// Runs a "without AI" job's check now, behind the scheduler's own gate.
+/// Asked for by hand, it shows the output even when unchanged.
+fn run_script_now(config_dir: &Path, job: &Automation, cmd: &str) -> Result<RunResult, String> {
+    if let Some(why) = check_command_block(config_dir, job, cmd) {
+        return Ok(refuse_now(config_dir, &job.id, why));
+    }
+    let started = nyx_core::now_ms();
+    let receipt = nyx_core::run_night_check_command(cmd);
+    if let Some(block) = missing_command(&receipt) {
+        return Ok(refuse_now(config_dir, &job.id, block.line()));
+    }
+    let gate = CheckGate {
+        on_change: false,
+        ..job.gate.clone()
+    };
+    let code = nyx_core::night_check_exit_code(&receipt);
+    let result = match check_step(&gate, &receipt) {
+        CheckStep::ScriptOnly { output } => RunResult::script_only(&output),
+        _ if code == 0 => RunResult::script_only(""),
+        _ => RunResult {
+            text: String::new(),
+            error: format!(
+                "Check failed — {}",
+                check_failure(&receipt).unwrap_or_else(|| format!("exit {code}"))
+            ),
+            stop: "error".into(),
+            delivery: nyx_core::Delivery::NoDestination,
+        },
+    };
+    change(config_dir, &job.id, |list, at| {
+        let mut ran = nyx_core::mark_automation_ran(list[at].clone(), started);
+        if !result.text.is_empty() {
+            ran.gate = ran.gate.remember(&result.text);
+        }
+        list[at] = settle(ran, &result);
+    })?;
+    Ok(result)
+}
+
+/// Gate an automation `check_command` before running it unattended: refuse
+/// checks saved from a paired browser and any command classified as hard-class
+/// by `nyx_agent::harness::classify`.
+pub(crate) fn check_command_block(
+    config_dir: &Path,
+    job: &Automation,
+    cmd: &str,
+) -> Option<String> {
+    let origin = nyx_agent::web_origin::job_origin(
+        config_dir,
+        &job.id,
+        &nyx_agent::web_origin::JobWords::of(job),
+    );
+    if origin == nyx_agent::web_origin::RunOrigin::Browser {
+        return Some(
+            "Blocked check command: automations saved from a paired browser cannot run check commands unattended until saved on this computer.".into(),
+        );
+    }
+    let _cfg = nyx_agent::perm::ConfigGuard::set(config_dir);
+    let args = serde_json::json!({ "command": cmd }).to_string();
+    if let nyx_agent::harness::HardHit::Class(class) =
+        nyx_agent::harness::classify("run_terminal_command", &args)
+    {
+        return Some(format!(
+            "Blocked check command ({}): hard-class commands cannot run unattended.",
+            class.label()
+        ));
+    }
+    None
 }
 
 fn run_now_preflight_line(
@@ -636,9 +890,6 @@ fn run_now_preflight_line(
             None => ready.push(row.name.clone()),
         }
     }
-    let home = nyx_core::user_home()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let route_error = if route_ready {
         ""
     } else {
@@ -650,8 +901,6 @@ fn run_now_preflight_line(
         ready_connectors: &ready,
         blocked_connectors: &blocked,
         configured_connectors: &configured,
-        path_env: None,
-        home: &home,
     };
     nyx_core::preflight(job, script_only, &ctx).map(|b| b.line())
 }
@@ -667,7 +916,7 @@ pub fn claim_by_id(
     let mut list = load_unlocked(config_dir)?;
     let before = list.clone();
     let mut claimed = None;
-    if !Running::holds(id) {
+    if !is_running_in(config_dir, id) {
         let is_due = nyx_core::due_automations(&list, clock.now_ms)
             .into_iter()
             .any(|a| a.id == id);
@@ -708,7 +957,7 @@ pub fn claim_due(
         .into_iter()
         .find(|a| {
             !skip.contains(&a.id)
-                && !Running::holds(&a.id)
+                && !is_running_in(config_dir, &a.id)
                 && nyx_core::mesh_collections::local_device_may_run_automation(config_dir, &a.id)
         })
         .map(|a| a.id);
@@ -756,14 +1005,20 @@ pub fn next_due(
     let list = load_unlocked(config_dir)?;
     Ok(nyx_core::due_automations(&list, clock.now_ms)
         .into_iter()
-        .find(|a| !skip.contains(&a.id) && !Running::holds(&a.id)))
+        .find(|a| !skip.contains(&a.id) && !is_running_in(config_dir, &a.id)))
 }
 
 /// A check command said to wait: advance the next run without counting a
-/// successful fire.
-pub fn settle_skip(config_dir: &Path, id: &str, clock: LocalClock) -> Result<(), String> {
+/// successful fire. `failure` is why the check failed, shown on the row.
+pub fn settle_skip(
+    config_dir: &Path,
+    id: &str,
+    clock: LocalClock,
+    failure: Option<&str>,
+) -> Result<(), String> {
     change(config_dir, id, |list, at| {
-        list[at] = nyx_core::mark_automation_skipped(list[at].clone(), clock.now_ms, clock);
+        let skipped = nyx_core::mark_automation_skipped(list[at].clone(), clock.now_ms, clock);
+        list[at] = nyx_core::automation::note_check_failure(skipped, failure);
     })
     .map(drop)
 }
@@ -894,12 +1149,14 @@ pub(crate) fn board_run_end(
     let now = nyx_core::now_ms();
     let failed = done.failed();
     let reason = done.failure_reason().unwrap_or_default().to_string();
-    let end = if failed {
+    let end = if done.stopped() {
+        RunEnd::Stopped
+    } else if failed {
         RunEnd::Failed(reason.clone())
     } else {
         RunEnd::Done
     };
-    let report = !failed && nyx_core::automation_needs_follow_up(ran.asked, &done.text);
+    let report = done.finished() && nyx_core::automation_needs_follow_up(ran.asked, &done.text);
     let title = if job.name.trim().is_empty() {
         &job.instructions
     } else {
@@ -965,16 +1222,44 @@ pub(crate) fn board_run_end(
     delivered
 }
 
-/// KB-03: at shell startup no shell run is live, so every Doing card a shell
-/// run left behind is Interrupted, with a log line. Cabin runs are left alone.
+/// KB-03: at shell startup every Doing card a shell run left behind is
+/// Interrupted, with a log line. A run the background service still has
+/// going, and cabin runs, are left alone.
 pub fn interrupt_board_orphans(config_dir: &Path) -> Vec<String> {
     use nyx_core::{work_resume as res, work_run as wr};
     let now = nyx_core::now_ms();
+    let _dead = dead_runs(config_dir);
     let cut = wr::edit_board_file(&wr::board_path(config_dir), now, |cards| {
-        res::interrupt_orphans(cards, res::HOST_SHELL, &[], now)
+        let held = |id: &str| run_held(config_dir, id);
+        res::interrupt_unlocked_orphans(cards, res::HOST_SHELL, &held, now)
     })
     .unwrap_or_default();
-    for id in &cut {
+    log_cut(config_dir, &cut, now);
+    cut
+}
+
+/// While this process runs: cards whose run died with its process (the
+/// background service, or the app) are Interrupted. Runs going now in any
+/// process are left alone.
+pub fn interrupt_dead_runs(config_dir: &Path) -> Vec<String> {
+    use nyx_core::{work_resume as res, work_run as wr};
+    let dead = dead_runs(config_dir);
+    if dead.is_empty() {
+        return Vec::new();
+    }
+    let now = nyx_core::now_ms();
+    let ids: Vec<String> = dead.iter().map(|(owner, _)| owner.id.clone()).collect();
+    let cut = wr::edit_board_file(&wr::board_path(config_dir), now, |cards| {
+        res::interrupt_dead_runs(cards, res::HOST_SHELL, &ids, now)
+    })
+    .unwrap_or_default();
+    log_cut(config_dir, &cut, now);
+    cut
+}
+
+fn log_cut(config_dir: &Path, cut: &[String], now: u64) {
+    use nyx_core::{work_resume as res, work_run as wr};
+    for id in cut {
         let _ = nyx_core::work_item::append_work_log(
             &wr::work_dir(config_dir),
             id,
@@ -983,7 +1268,6 @@ pub fn interrupt_board_orphans(config_dir: &Path) -> Vec<String> {
             &format!("interrupted: {}", res::InterruptCause::Restart.text()),
         );
     }
-    cut
 }
 
 #[cfg(test)]
@@ -1966,5 +2250,95 @@ mod tests {
             1
         );
         assert!(claim_by_id(&dir, due_clock, &second_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_saved_schedule_is_the_one_typed_or_is_refused() {
+        let dir = temp_dir("strict");
+        let clock = tuesday_8am();
+        let list = add(&dir, "heartbeat every 2 hours check the build", clock).expect("add");
+        assert_eq!(list[0].heartbeat_every_min, 120);
+        let id = list[0].id.clone();
+        let list = edit(&dir, &id, "every day at noon check the build", clock).expect("edit");
+        assert_eq!(list[0].time, "12:00");
+        for bad in [
+            "every day at soon check the build",
+            "every day at 25:00 check the build",
+            "heartbeat every few minutes check the build",
+            "heartbeat every 30 seconds check the build",
+            "heartbeat every 3 days check the build",
+        ] {
+            assert_eq!(add(&dir, bad, clock), Err(ADD_HINT.to_string()), "{bad}");
+            assert_eq!(
+                edit(&dir, &id, bad, clock),
+                Err(ADD_HINT.to_string()),
+                "{bad}"
+            );
+        }
+        assert_eq!(load(&dir).expect("load")[0].time, "12:00");
+    }
+
+    struct NoModel;
+
+    impl ModelClient for NoModel {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            panic!("a script-only run called the model");
+        }
+    }
+
+    #[test]
+    fn run_now_on_a_script_only_job_runs_its_check_and_no_model() {
+        let dir = temp_dir("script-now");
+        let words = "every day at 9am run `echo host-is-up` only when it changes without AI";
+        let id = add(&dir, words, tuesday_8am()).expect("add")[0].id.clone();
+        let run = || {
+            run_now(
+                &dir,
+                &id,
+                Arc::new(NoModel),
+                "m",
+                dir.clone(),
+                RunGate::BACKGROUND,
+            )
+            .expect("ran")
+        };
+        for _ in 0..2 {
+            let result = run();
+            assert_eq!(
+                (result.text.as_str(), result.error.as_str()),
+                ("host-is-up", "")
+            );
+            assert_eq!(result.stop, "script_only");
+        }
+        let row = &load(&dir).expect("load")[0];
+        assert_eq!(row.run_count, 2);
+        assert_eq!(row.last_reply, "host-is-up");
+        assert_eq!(row.gate.last_output, "host-is-up");
+
+        assert_eq!(
+            run_now_without_model(&dir, &id).expect("no route needed"),
+            Ok(RunResult::script_only("host-is-up"))
+        );
+        let asks = add(&dir, "every day at 9am summarize my inbox", tuesday_8am()).expect("add");
+        assert_eq!(run_now_without_model(&dir, &asks[1].id), None);
+
+        edit(
+            &dir,
+            &id,
+            "every day at 9am run `rm -rf /tmp/example-dir` without AI",
+            tuesday_8am(),
+        )
+        .expect("edit");
+        let refused = run();
+        assert!(
+            refused.error.starts_with("Blocked check command"),
+            "{refused:?}"
+        );
+        assert_eq!(load(&dir).expect("load")[0].run_count, 3);
     }
 }

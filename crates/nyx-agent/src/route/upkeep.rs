@@ -5,10 +5,13 @@
 //!
 //! - A refresh lists what each source offers (xAI for your sign-in, Local AI,
 //!   the providers you added) on [`RefreshClock`]'s schedule, and again when
-//!   the sign-in, Local AI or the added providers change. An added provider
-//!   that gave no list is asked again a minute later, then less often. A plan sign-in then
-//!   probes the models it hasn't met and rebuilds the routing table.
+//!   the sign-in, Local AI or the added providers change. xAI or an added
+//!   provider that gave no list is asked again a minute later, then less
+//!   often. A plan sign-in then probes the models it hasn't met and rebuilds
+//!   the routing table.
 //! - Passive health from real calls is folded in every [`FOLD_EVERY_MS`].
+//!   The same beat brings back models whose time out has run and re-reads
+//!   account quota that is due.
 //! - Every [`LEARN_EVERY_MS`] the accuracy guard reverts a class whose
 //!   start trails, and self-tuning moves its shadows, canaries and
 //!   promotions on.
@@ -23,13 +26,14 @@ use std::path::Path;
 use nyx_core::model_registry::profile::read_profiles;
 use nyx_core::model_registry::store::load_registry;
 use nyx_core::model_registry::{
-    CatalogSource, Credential, RefreshClock, RefreshReason, RegistryEvent, SourceKind,
+    CatalogSource, Credential, ModelMeta, RefreshClock, RefreshReason, RegistryEvent, SourceKind,
 };
 
 use super::heal::{heal_messages, joined_messages, HealMsg, HealNotes};
 use super::local::{self, LocalSource};
 use super::providers;
-use super::refresh::{fold_health, probe_next, run_refresh, RefreshDone, RefreshJob};
+use super::quota::QuotaPoll;
+use super::refresh::{fold_health, probe_next, recover, run_refresh, RefreshDone, RefreshJob};
 use super::signals::{LedgerOutcomeSource, SpanVerifySource};
 use super::sources::{probe_model, rebuild_table, XaiApiSource};
 
@@ -58,15 +62,20 @@ pub struct Upkeep {
     clock: RefreshClock,
     last_fold_ms: Option<u64>,
     last_learn_ms: Option<u64>,
-    /// A provider you added gave no list: when to ask again, and how many
-    /// times in a row it hasn't.
+    /// xAI or a provider you added gave no list: when to ask again, and how
+    /// many times in a row it hasn't.
     retry: Option<(u64, u32)>,
+    quota: QuotaPoll,
     /// The last look found no internet.
     offline: bool,
 }
 
-/// The sources that are providers you added.
-const ADDED: [SourceKind; 2] = [SourceKind::OpenAiCompatible, SourceKind::Anthropic];
+/// The sources asked again soon after they gave no list.
+const RETRIED: [SourceKind; 3] = [
+    SourceKind::XaiApi,
+    SourceKind::OpenAiCompatible,
+    SourceKind::Anthropic,
+];
 /// The first wait before asking a silent provider again. Each one after is
 /// twice as long, up to about an hour.
 const RETRY_MS: u64 = 60_000;
@@ -79,12 +88,29 @@ impl Upkeep {
             last_fold_ms: None,
             last_learn_ms: None,
             retry: None,
+            quota: QuotaPoll::default(),
             offline: false,
         }
     }
 
     /// Fold health when a minute has passed, and refresh when one is due.
     pub fn tick(&mut self, config_dir: &Path, now_ms: u64, sign_in: &SignIn) -> Ran {
+        let offline = super::connectivity::state() == super::connectivity::NetState::Offline;
+        self.tick_with(config_dir, now_ms, sign_in, &mut |m| {
+            let (bearer, credential) = sign_in.as_ref()?;
+            let bearer = plan_bearer(config_dir, Some(bearer), *credential)
+                .filter(|_| !offline && super::grok_skip::active(config_dir, now_ms).is_none())?;
+            super::wait::plan_ping(config_dir, Some(bearer), m)
+        })
+    }
+
+    fn tick_with(
+        &mut self,
+        config_dir: &Path,
+        now_ms: u64,
+        sign_in: &SignIn,
+        ping: &mut dyn FnMut(&ModelMeta) -> Option<bool>,
+    ) -> Ran {
         let mut ran = Ran::default();
         let offline = super::connectivity::state() == super::connectivity::NetState::Offline;
         let back = std::mem::replace(&mut self.offline, offline) && !offline;
@@ -96,7 +122,8 @@ impl Upkeep {
             .is_none_or(|t| now_ms.saturating_sub(t) >= FOLD_EVERY_MS)
         {
             self.last_fold_ms = Some(now_ms);
-            let (events, signal) = fold_health(config_dir);
+            let (mut events, signal) = fold_health(config_dir);
+            events.extend(recover(config_dir, now_ms, ping));
             self.clock.signal |= signal;
             ran.folded = true;
             ran.notices
@@ -116,7 +143,7 @@ impl Upkeep {
             self.retry = done
                 .failed
                 .iter()
-                .any(|kind| ADDED.contains(kind))
+                .any(|kind| RETRIED.contains(kind))
                 .then(|| {
                     (
                         now_ms + (RETRY_MS << tries),
@@ -126,6 +153,9 @@ impl Upkeep {
             ran.notices
                 .extend(heal_after(config_dir, &done.events, &joined, now_ms));
             ran.refreshed = Some(done);
+        } else if ran.folded && !offline {
+            let bearer = sign_in.as_ref().map(|s| s.0.as_str());
+            self.quota.run(config_dir, bearer, now_ms);
         }
         if self
             .last_learn_ms
@@ -230,6 +260,16 @@ fn named_models() -> Vec<String> {
     named
 }
 
+/// The bearer probes and evals go out on: only a plan sign-in (included
+/// routes), and not while only free models may answer.
+fn plan_bearer<'a>(
+    config_dir: &Path,
+    bearer: Option<&'a str>,
+    credential: Credential,
+) -> Option<&'a str> {
+    bearer.filter(|_| credential == Credential::Plan && !super::free_roster::on(config_dir))
+}
+
 /// A refresh, and the models the rebuilt table ranked for the first time.
 fn refresh(config_dir: &Path, now_ms: u64, sign_in: &SignIn) -> (RefreshDone, Vec<String>) {
     // No sign-in read: the credential the last refresh proved stands until a
@@ -265,11 +305,8 @@ fn refresh(config_dir: &Path, now_ms: u64, sign_in: &SignIn) -> (RefreshDone, Ve
         now_ms,
         xai_bearer: bearer.clone(),
     });
-    // Probes and evals run only on a plan sign-in (included routes), and not
-    // while only free models may answer; a key rebuilds the table from metadata.
-    let plan = bearer
-        .as_deref()
-        .filter(|_| credential == Credential::Plan && !super::free_roster::on(config_dir));
+    // A key rebuilds the table from metadata.
+    let plan = plan_bearer(config_dir, bearer.as_deref(), credential);
     if let Some(b) = plan {
         while probe_next(config_dir, credential, nyx_core::now_ms(), &mut |m, c| {
             probe_model(config_dir, b, m, c)
@@ -291,7 +328,9 @@ mod tests {
     use crate::route::connectivity::ForceOffline;
     use crate::route::local::{ForceOn, LocalGate, LocalRuntime};
     use crate::route::{RouteInput, Router};
-    use nyx_core::model_registry::FIRST_REFRESH_MS;
+    use nyx_core::model_registry::profile::write_profile;
+    use nyx_core::model_registry::store::{append_observation, save_registry};
+    use nyx_core::model_registry::{CallStatus, ModelState, Observation, FIRST_REFRESH_MS};
 
     struct FakeRt;
 
@@ -522,5 +561,248 @@ mod tests {
             "{after}"
         );
         assert_ne!(before, after);
+    }
+
+    const T0: u64 = 1_794_052_800_000;
+    const MIN: u64 = 60_000;
+
+    fn calls(dir: &Path, model: &str, status: CallStatus, http: u16, n: u64, from: u64) {
+        for i in 0..n {
+            append_observation(
+                dir,
+                &Observation {
+                    model: model.into(),
+                    ts_ms: from + i,
+                    status,
+                    latency_ms: 700,
+                    served_model: None,
+                    endpoint_ok: true,
+                    reasoning_tokens: 0,
+                    cost_ticks: 0,
+                    http,
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    /// The r2a fleet saved under `credential`, and an upkeep that refreshed just now.
+    fn settled(
+        name: &str,
+        credential: Credential,
+        sign_in: &SignIn,
+    ) -> (std::path::PathBuf, Upkeep) {
+        let dir = temp(name);
+        let (mut reg, profiles) = crate::route::r2a_tests::fleet();
+        reg.entitlement.credential = credential;
+        save_registry(&dir, &reg).unwrap();
+        for p in profiles.values() {
+            write_profile(&dir, &mut p.clone()).unwrap();
+        }
+        let mut upkeep = Upkeep::new(T0);
+        upkeep.clock.ran(T0, None, &stamp(&dir, sign_in));
+        upkeep.last_learn_ms = Some(T0);
+        (dir, upkeep)
+    }
+
+    fn chat_pick(dir: &Path, episode: Option<&str>, now: u64) -> String {
+        let (reg, profiles) = (load_registry(dir), read_profiles(dir));
+        let table = crate::route::table::build_table(
+            &crate::route::table::TableInputs {
+                reg: &reg,
+                profiles: &profiles,
+            },
+            &crate::route::table::EvalCache::default(),
+            now,
+        );
+        let input = RouteInput {
+            provider: "xai",
+            class: "chat:default",
+            current_model: "grok-4.7",
+            d: 0.5,
+            needs_tools: true,
+            chat_online_first: true,
+            episode_model: episode,
+            ..RouteInput::default()
+        };
+        Router::choose(&input, &reg, &profiles, &table, now).model
+    }
+
+    fn state_of(dir: &Path, id: &str) -> ModelState {
+        load_registry(dir).get(id).unwrap().state
+    }
+
+    #[test]
+    fn a_degraded_model_is_chosen_again_after_half_an_hour_without_calls() {
+        let (dir, mut upkeep) = settled("degraded", Credential::Plan, &None);
+        let best = chat_pick(&dir, None, T0);
+        assert!(best.starts_with("grok-4."), "{best}");
+        calls(&dir, &best, CallStatus::Pressure, 429, 3, T0);
+        upkeep.tick(&dir, T0 + MIN, &None);
+        assert_eq!(state_of(&dir, &best), ModelState::Degraded);
+        assert_ne!(chat_pick(&dir, Some(&best), T0 + MIN), best);
+
+        upkeep.tick(&dir, T0 + 29 * MIN, &None);
+        assert_eq!(state_of(&dir, &best), ModelState::Degraded);
+        let ran = upkeep.tick(&dir, T0 + 31 * MIN, &None);
+        assert!(ran.refreshed.is_none());
+        assert_eq!(state_of(&dir, &best), ModelState::Live);
+        assert_eq!(chat_pick(&dir, None, T0 + 31 * MIN), best);
+    }
+
+    #[test]
+    fn a_quarantined_api_key_model_is_chosen_again_within_two_minutes() {
+        let (dir, mut upkeep) = settled("quarantined", Credential::ApiKey, &None);
+        let best = chat_pick(&dir, None, T0);
+        assert!(best.starts_with("grok-4."), "{best}");
+        calls(&dir, &best, CallStatus::Error, 502, 3, T0);
+        upkeep.tick(&dir, T0 + 10, &None);
+        assert_eq!(state_of(&dir, &best), ModelState::Quarantined);
+
+        let ran = upkeep.tick(&dir, T0 + 2 * MIN, &None);
+        assert!(ran.refreshed.is_none(), "no catalog refresh");
+        assert_eq!(state_of(&dir, &best), ModelState::Live);
+        assert_eq!(chat_pick(&dir, None, T0 + 2 * MIN), best);
+
+        calls(&dir, &best, CallStatus::Ok, 200, 2, T0 + 2 * MIN);
+        upkeep.tick(&dir, T0 + 3 * MIN, &None);
+        let rec = load_registry(&dir).get(&best).unwrap().clone();
+        assert_eq!((rec.state, rec.breaker.opens), (ModelState::Live, 0));
+    }
+
+    #[test]
+    fn a_failed_xai_listing_is_asked_again_within_minutes() {
+        let dir = temp("xai-retry");
+        // A blank bearer fails the listing before anything is sent.
+        let sign_in = Some((String::new(), Credential::ApiKey));
+        let mut upkeep = Upkeep::new(T0);
+        let t = T0 + FIRST_REFRESH_MS;
+        let mut ran = |at: u64| upkeep.tick(&dir, at, &sign_in).refreshed;
+        assert_eq!(ran(t).unwrap().failed.first(), Some(&SourceKind::XaiApi));
+        assert!(ran(t + MIN - 1).is_none());
+        assert!(ran(t + MIN).is_some(), "asked again a minute later");
+        assert!(ran(t + 3 * MIN - 1).is_none());
+        assert!(ran(t + 3 * MIN).is_some(), "then two minutes later");
+    }
+
+    #[test]
+    fn due_quota_checks_run_between_refreshes() {
+        use crate::route::providers::{
+            use_transport_for, use_vault_for, HttpReply, MemoryVault, ProviderTransport,
+        };
+        use nyx_core::model_registry::quota::OpenRouterState;
+        use nyx_core::model_registry::store::load_quota;
+        use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+        struct Account(AtomicU16, AtomicU32);
+        impl ProviderTransport for Account {
+            fn get(&self, url: &str, _: &[(String, String)]) -> Result<HttpReply, String> {
+                if !url.ends_with("/key") {
+                    return Err("not asked here".into());
+                }
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpReply {
+                    status: self.0.load(Ordering::SeqCst),
+                    body: r#"{"data":{"is_free_tier":true}}"#.into(),
+                    headers: Vec::new(),
+                })
+            }
+            fn post(&self, _: &str, _: &[(String, String)], _: &str) -> Result<HttpReply, String> {
+                Err("not asked here".into())
+            }
+        }
+        let dir = temp("quota");
+        crate::harness::use_key_store_for(&dir, Arc::new(crate::harness::MemoryKeyStore::new()));
+        use_vault_for(&dir, Arc::new(MemoryVault::default()));
+        let wire = Arc::new(Account(AtomicU16::new(200), AtomicU32::new(0)));
+        use_transport_for(&dir, wire.clone());
+        providers::add_provider(
+            &dir,
+            providers::OPENROUTER_BASE,
+            "sk-abcdefghijklmnopqrstuv",
+            1,
+        )
+        .unwrap();
+        crate::harness::grant_destination(
+            &dir,
+            "openrouter.ai",
+            providers::CALL_DATA,
+            crate::harness::UserClick::from_click(),
+        )
+        .unwrap();
+        let mut upkeep = Upkeep::new(T0);
+        upkeep.clock.ran(T0, None, &stamp(&dir, &None));
+        upkeep.last_learn_ms = Some(T0);
+        let mut tick = |at: u64| {
+            assert!(upkeep.tick(&dir, at, &None).refreshed.is_none());
+            wire.1.load(Ordering::SeqCst)
+        };
+        assert_eq!(tick(T0), 1);
+        assert_eq!(
+            load_quota(&dir).openrouter_state(),
+            OpenRouterState::FreeOnly
+        );
+        assert_eq!(tick(T0 + 9 * MIN), 1, "still fresh");
+        assert_eq!(tick(T0 + 10 * MIN), 2);
+        // An error asks for a re-read at the next look.
+        crate::route::quota::update(&dir, |l| {
+            l.note_openrouter_error(false, 402, T0 + 10 * MIN + 1);
+            true
+        });
+        wire.0.store(503, Ordering::SeqCst);
+        assert_eq!(tick(T0 + 11 * MIN), 3);
+        // A failed read waits out the ten minutes.
+        assert_eq!(tick(T0 + 12 * MIN), 3);
+        wire.0.store(200, Ordering::SeqCst);
+        assert_eq!(tick(T0 + 21 * MIN), 4);
+        assert_eq!(load_quota(&dir).openrouter.checked_at_ms, T0 + 21 * MIN);
+    }
+
+    #[test]
+    fn a_quarantined_plan_model_gets_one_check_within_two_minutes() {
+        let (dir, mut upkeep) = settled("plan-check", Credential::Plan, &None);
+        calls(&dir, "grok-4.7", CallStatus::Error, 502, 3, T0);
+        calls(&dir, "grok-4.5", CallStatus::Error, 502, 3, T0);
+        upkeep.tick(&dir, T0 + 10, &None);
+        // A refresh queued a check for one of them that the day's cap held back.
+        let mut reg = load_registry(&dir);
+        reg.mark_half_open("grok-4.7");
+        save_registry(&dir, &reg).unwrap();
+        let before = read_profiles(&dir);
+        let mut pinged = Vec::new();
+        let ran = upkeep.tick_with(&dir, T0 + 2 * MIN, &None, &mut |m| {
+            pinged.push(m.id.clone());
+            Some(m.id == "grok-4.7")
+        });
+        assert!(ran.refreshed.is_none(), "no catalog refresh");
+        assert_eq!(pinged, ["grok-4.5", "grok-4.7"]);
+        assert_eq!(state_of(&dir, "grok-4.7"), ModelState::Live);
+        let down = load_registry(&dir).get("grok-4.5").unwrap().clone();
+        assert_eq!(
+            (down.state, down.breaker.opens),
+            (ModelState::Quarantined, 2)
+        );
+        assert_eq!(read_profiles(&dir), before, "profiles are kept");
+    }
+
+    #[test]
+    fn quarantined_local_models_come_back_on_a_plan_sign_in_without_a_check() {
+        let dir = temp("local-back");
+        let _on = ForceOn::with(Some(Arc::new(FakeRt)));
+        let mut upkeep = Upkeep::new(T0);
+        upkeep.tick(&dir, T0 + FIRST_REFRESH_MS, &None);
+        let mut reg = load_registry(&dir);
+        reg.entitlement.credential = Credential::Plan;
+        save_registry(&dir, &reg).unwrap();
+        let t = T0 + 2 * MIN;
+        for id in ["local:small", "local:tiny"] {
+            calls(&dir, id, CallStatus::Error, 0, 3, t);
+        }
+        let mut ping = |m: &ModelMeta| -> Option<bool> { panic!("{} was checked", m.id) };
+        upkeep.tick_with(&dir, t + 10, &None, &mut ping);
+        assert_eq!(state_of(&dir, "local:small"), ModelState::Quarantined);
+        let ran = upkeep.tick_with(&dir, t + 2 * MIN, &None, &mut ping);
+        assert!(ran.refreshed.is_none());
+        assert_eq!(state_of(&dir, "local:small"), ModelState::Live);
+        assert_eq!(state_of(&dir, "local:tiny"), ModelState::Live);
     }
 }

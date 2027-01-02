@@ -18,6 +18,7 @@
 ;
 ; Silent/passive uninstall skips the confirm page: models and projects
 ; still wipe by default. Pass /KEEPMODELS and/or /KEEPPROJECTS to keep them.
+; A keep-models or keep-projects file in %APPDATA%\NyxAgent does the same.
 
 !define LOADOUT_OLD_NAME "GrokHub Shell"
 !define LOADOUT_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
@@ -50,6 +51,12 @@
 !define NYX_RUN_FLEET "Nyx Agent fleet"
 !define /ifndef WS_EX_LAYOUTRTL 0x00400000
 !define /ifndef BST_CHECKED 1
+
+; Untick one user-content box when its keep marker is in the config folder.
+!macro NYX_KEEP_MARKER marker
+  ${If} ${FileExists} "$APPDATA\${NYX_INTERNAL_ID}\${marker}"
+  ${OrIf} ${FileExists} "$APPDATA\${NYX_LEGACY_INTERNAL_ID}\${marker}"
+!macroend
 
 ; Optional user-content wipe controls (confirm page + silent defaults).
 Var NyxDeleteModelsCheckbox
@@ -266,12 +273,18 @@ Function un.NyxConfirmShow
   System::Call 'user32::CreateWindowEx(i r3, w "${__NSD_CheckBox_CLASS}", w "Also delete downloaded models", i ${__NSD_CheckBox_STYLE}, i r4, i r5, i r6, i r7, p r1, i0, i0, i0) i .s'
   Pop $NyxDeleteModelsCheckbox
   SendMessage $NyxDeleteModelsCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+  !insertmacro NYX_KEEP_MARKER "keep-models"
+    SendMessage $NyxDeleteModelsCheckbox ${BM_SETCHECK} 0 0
+  ${EndIf}
 
   IntOp $5 134 * $2
   IntOp $5 $5 / 96
   System::Call 'user32::CreateWindowEx(i r3, w "${__NSD_CheckBox_CLASS}", w "Also delete projects and exports", i ${__NSD_CheckBox_STYLE}, i r4, i r5, i r6, i r7, p r1, i0, i0, i0) i .s'
   Pop $NyxDeleteProjectsCheckbox
   SendMessage $NyxDeleteProjectsCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+  !insertmacro NYX_KEEP_MARKER "keep-projects"
+    SendMessage $NyxDeleteProjectsCheckbox ${BM_SETCHECK} 0 0
+  ${EndIf}
 
   SendMessage $HWNDPARENT ${WM_GETFONT} 0 0 $1
   SendMessage $DeleteAppDataCheckbox ${WM_SETFONT} $1 1
@@ -297,12 +310,18 @@ FunctionEnd
     ${IfNot} ${Errors}
       StrCpy $NyxDeleteModelsState 0
     ${EndIf}
+    !insertmacro NYX_KEEP_MARKER "keep-models"
+      StrCpy $NyxDeleteModelsState 0
+    ${EndIf}
   ${EndIf}
   ${If} $NyxDeleteProjectsState == ""
     StrCpy $NyxDeleteProjectsState 1
     ClearErrors
     ${GetOptions} $CMDLINE "/KEEPPROJECTS" $R9
     ${IfNot} ${Errors}
+      StrCpy $NyxDeleteProjectsState 0
+    ${EndIf}
+    !insertmacro NYX_KEEP_MARKER "keep-projects"
       StrCpy $NyxDeleteProjectsState 0
     ${EndIf}
   ${EndIf}
@@ -337,6 +356,10 @@ FunctionEnd
     nsExec::ExecToLog 'taskkill /F /IM grokhub.exe /T'
     Pop $R9
     Sleep 500
+
+    ; Every saved credential, whatever its account, while the app still exists.
+    nsExec::ExecToLog /TIMEOUT=60000 '"$INSTDIR\${MAINBINARYNAME}.exe" --wipe-keychain --version'
+    Pop $R9
   ${EndIf}
 !macroend
 
@@ -362,10 +385,15 @@ FunctionEnd
     RMDir /r "$APPDATA\${NYX_BUNDLE_ID}"
     RMDir /r "$APPDATA\${NYX_LEGACY_BUNDLE_ID}"
 
-    ; Optional: downloaded models (~/NyxAgent, ~/GrokHub including models/).
+    ; Optional: downloaded models and old recordings. Anything else in these
+    ; folders, such as a source checkout, stays.
     ${If} $NyxDeleteModelsState = 1
-      RMDir /r "$PROFILE\${NYX_INTERNAL_ID}"
-      RMDir /r "$PROFILE\${NYX_LEGACY_INTERNAL_ID}"
+      RMDir /r "$PROFILE\${NYX_INTERNAL_ID}\models"
+      RMDir /r "$PROFILE\${NYX_INTERNAL_ID}\recordings"
+      RMDir "$PROFILE\${NYX_INTERNAL_ID}"
+      RMDir /r "$PROFILE\${NYX_LEGACY_INTERNAL_ID}\models"
+      RMDir /r "$PROFILE\${NYX_LEGACY_INTERNAL_ID}\recordings"
+      RMDir "$PROFILE\${NYX_LEGACY_INTERNAL_ID}"
     ${EndIf}
 
     ; Optional: projects and exports (work folders + Documents trees).
@@ -430,7 +458,7 @@ FunctionEnd
     !insertmacro NYX_WIPE_KEYCHAIN_SERVICE "NyxAgent provider keys"
     !insertmacro NYX_WIPE_KEYCHAIN_SERVICE "GrokHub provider keys"
     ; Catch any leftover targets whose name ends with our service (chunks, peers).
-    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$list=(cmdkey /list 2>$$null) -join \"`n\"; foreach($$s in @(\"NyxAgent\",\"GrokHub\",\"NyxAgent provider keys\",\"GrokHub provider keys\")){ [regex]::Matches($$list,\"Target:\s*(.+)\") | ForEach-Object { $$t=$$_.Groups[1].Value.Trim(); if($$t -like (\"*.\"+$$s) -or $$t -eq $$s){ cmdkey /delete:\"$$t\" 2>$$null | Out-Null } } }"'
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$list=(cmdkey /list 2>$$null) -join \"`n\"; foreach($$s in @(\"NyxAgent\",\"GrokHub\",\"NyxAgent provider keys\",\"GrokHub provider keys\")){ [regex]::Matches($$list,\"Target:\s*(.+)\") | ForEach-Object { $$t=$$_.Groups[1].Value.Trim() -replace \"^.*?:target=\",\"\"; if($$t -like (\"*.\"+$$s) -or $$t -eq $$s){ cmdkey /delete:\"$$t\" 2>$$null | Out-Null } } }"'
     Pop $R9
   ${EndIf}
 !macroend

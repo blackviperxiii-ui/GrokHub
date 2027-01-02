@@ -24,6 +24,8 @@ export type Approvals = "auto" | "always";
 export interface SignedIn {
   name: string | null;
   email: string | null;
+  /** xAI ended this sign-in; the user has to sign in again. */
+  expired?: boolean;
 }
 
 export interface Settings {
@@ -122,6 +124,8 @@ export interface DockLayout {
 /** What this platform runs (src-tauri/src/capabilities.rs). */
 export interface Capabilities {
   desktopControl: boolean;
+  /** The app runs on a computer, with or without desktop control. */
+  desktopApp?: boolean;
   pulse: boolean;
   localAi: boolean;
   tray: boolean;
@@ -1057,6 +1061,7 @@ export interface WakeWordPage {
   allowInGames: boolean;
   gameMuted: boolean;
   listeningActive: boolean;
+  available: boolean;
   defaultPhrases: string[];
   defaultStop: string[];
   privacy: string;
@@ -1567,6 +1572,8 @@ export interface BlueprintSlot {
   key: string;
   label: string;
   placeholder: string;
+  /** Set on a path field: the shell whose quoting the value needs. */
+  pathShell?: "bash" | "powershell";
 }
 
 /** A slot-filled starter on the Automations Blueprints gallery. */
@@ -3843,8 +3850,9 @@ export function rescanLocalAi(): Promise<LocalAiView> {
   return invoke<LocalAiView>("rescan_local_ai");
 }
 
-export function saveLocalAi(config: LocalAiConfig): Promise<LocalAiView> {
-  return invoke<LocalAiView>("save_local_ai", { config });
+/** `reload` also restarts the local model with the saved settings. */
+export function saveLocalAi(config: LocalAiConfig, reload?: boolean): Promise<LocalAiView> {
+  return invoke<LocalAiView>("save_local_ai", reload ? { config, reload } : { config });
 }
 
 export function resetLocalAi(): Promise<LocalAiView> {
@@ -4070,8 +4078,11 @@ export function compareLocalEngines(): Promise<string> {
   return invoke<string>("compare_local_engines");
 }
 
-export function startLocalEngineDownload(): Promise<LocalEngineInfo> {
-  return invoke<LocalEngineInfo>("start_local_engine_download");
+/** `standard` replaces the installed CUDA or ROCm engine with the standard one. */
+export function startLocalEngineDownload(standard?: boolean): Promise<LocalEngineInfo> {
+  return standard
+    ? invoke<LocalEngineInfo>("start_local_engine_download", { standard })
+    : invoke<LocalEngineInfo>("start_local_engine_download");
 }
 
 export function cancelLocalEngineDownload(): Promise<void> {

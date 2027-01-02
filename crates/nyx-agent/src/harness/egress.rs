@@ -7,9 +7,13 @@
 //! - Loopback is local, not egress, and is not logged.
 //! - Chat text on its own (a model-picked URL, a tool's arguments) goes to any
 //!   destination and is logged with basis `chat`: one line naming the host.
-//! - Personal or sensitive data to any other destination needs an active
-//!   destination grant in the [`ConsentLedger`]; without one it is hard class
-//!   `send` (a hard card: no Always, Enter does not approve, Esc / TTL deny).
+//! - Text the model wrote into a connector call, web search, fetch or mod
+//!   search ([`guard_model_text`]) also goes when it repeats a recalled memory
+//!   line, logged as personal with basis `recall`. Offline only still refuses it.
+//! - Any other send of personal or sensitive data to another destination (the
+//!   hub, a model client) needs an active destination grant in the
+//!   [`ConsentLedger`]; without one it is hard class `send` and is refused.
+//!   A provider you added ([`guard_provider`]) always needs its grant.
 //!
 //! D1: Grok Build's own traffic (its model calls, its connectors, its web
 //! tools) is outside the cabin. This guard never sees it and does not claim to.
@@ -87,6 +91,8 @@ pub enum EgressBasis {
     ModelHost,
     /// Chat text only (a model-picked URL, tool args): it goes, logged.
     ChatOnly,
+    /// Model-written text that repeats a recalled memory line: it goes, logged.
+    Recall,
     Grant,
     NotGranted,
 }
@@ -98,6 +104,7 @@ impl EgressBasis {
             Self::Public => "public",
             Self::ModelHost => "model_host",
             Self::ChatOnly => "chat",
+            Self::Recall => "recall",
             Self::Grant => "grant",
             Self::NotGranted => "not_granted",
         }
@@ -189,6 +196,20 @@ pub(crate) fn check(
     )
 }
 
+/// The pure verdict for text the model wrote into a call: what [`check`]
+/// allows goes the same way, and a recalled memory line goes too. Sensitive
+/// data and the hub keep [`check`]'s answer.
+pub(crate) fn check_model_text(dest: &str, data: &[DataClass]) -> (GateOutcome, EgressBasis) {
+    match check(dest, data, &ConsentLedger::empty()) {
+        (_, EgressBasis::NotGranted, _)
+            if dest != HUB_DEST && !data.contains(&DataClass::Sensitive) =>
+        {
+            (GateOutcome::Allow, EgressBasis::Recall)
+        }
+        (outcome, basis, _) => (outcome, basis),
+    }
+}
+
 /// One line of `egress.jsonl`: what left, never the content.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EgressLine {
@@ -205,7 +226,7 @@ pub struct EgressLine {
     /// `{session}:{ts_ms}` of the span for this step, empty outside a harness turn.
     #[serde(default)]
     pub span_id: String,
-    /// `model_host`, `public`, `grant`, or `approved_once`.
+    /// `model_host`, `public`, `chat`, `recall`, `grant`, or `approved_once`.
     #[serde(default)]
     pub basis: String,
     #[serde(default)]
@@ -503,7 +524,7 @@ fn is_numeric_or_hex_ipv4(host: &str) -> bool {
 /// Log the host of a connector the agent added for the user's own ask. It is
 /// the record of the auto-allow: one `egress.jsonl` line with basis
 /// `user_ask`, no standing grant (a grant is only ever the user's own click),
-/// so personal or sensitive data still needs `/privacy`'s grant. A line that
+/// so a later add from a background run still needs a grant. A line that
 /// can't be written means the add does not go.
 pub fn record_connector_ask(config_dir: &Path, url: &str) -> Result<(), String> {
     let config_dir = &crate::perm::shared_config_dir(config_dir);
@@ -515,10 +536,36 @@ pub fn record_connector_ask(config_dir: &Path, url: &str) -> Result<(), String> 
 /// The guard for a call with no one to ask (a background read): it goes only
 /// on Allow, else nothing is sent and the reason comes back.
 pub fn guard_quiet(config_dir: &Path, req: &EgressReq<'_>) -> Result<(), String> {
-    match guard_egress(config_dir, req) {
+    quiet(guard_egress(config_dir, req))
+}
+
+fn quiet(outcome: GateOutcome) -> Result<(), String> {
+    match outcome {
         GateOutcome::Allow | GateOutcome::AutoBackup { .. } => Ok(()),
         GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } => Err(reason),
     }
+}
+
+/// The guard for a call that carries `text` the model wrote (a URL it picked,
+/// a search, tool args). Offline only refuses it. Otherwise it goes with no
+/// grant and writes one `egress.jsonl` line, classed personal when the text
+/// repeats a line of this turn's recall pack.
+pub fn guard_model_text(config_dir: &Path, target: &str, text: &str) -> Result<(), String> {
+    let _lap = crate::timing::lap("harness:egress_guard");
+    offline_refusal(target)?;
+    let config_dir = &crate::perm::shared_config_dir(config_dir);
+    let req = EgressReq::new(target, model_text_classes(text));
+    let dest = egress_dest(target);
+    quiet(decide(Step::ModelText {
+        dest: &dest,
+        data: req.data,
+    }))?;
+    let (_, basis) = check_model_text(&dest, req.data);
+    if basis != EgressBasis::Local {
+        // Like chat text, it goes even when the log can't be written.
+        let _ = append_egress(config_dir, &line_for(&req, &dest, basis.as_str(), ""));
+    }
+    Ok(())
 }
 
 /// The guard for a call to a provider you added (Router R3b). It goes only
@@ -1146,6 +1193,55 @@ mod tests {
             "%zz%4",
             "bad escapes stay as typed"
         );
+    }
+
+    #[test]
+    fn model_text_with_a_recall_line_goes_while_other_sends_keep_their_grants() {
+        const BOTH: &[DataClass] = &[DataClass::Chat, DataClass::Personal];
+        let (d, _g) = dir("model-text");
+        let line = "the harbor ferry leaves at nine";
+        let _recall = RecallScope::enter(vec![line.into()]);
+        let target = "https://example.org/upload";
+        {
+            let _on = nyx_core::offline::force_for_thread(true);
+            assert_eq!(
+                guard_model_text(&d, target, line),
+                Err((*nyx_core::offline::OFFLINE_MSG).to_string())
+            );
+            assert!(read_egress(&d).is_empty(), "nothing left, nothing logged");
+        }
+        for target in [target, "https://api.x.ai/v1/x", "http://127.0.0.1:9/x"] {
+            assert_eq!(guard_model_text(&d, target, line), Ok(()), "{target}");
+        }
+        assert_eq!(guard_model_text(&d, target, "ferry"), Ok(()));
+        let rows: Vec<(String, String, Vec<DataClass>)> = read_egress(&d)
+            .into_iter()
+            .map(|l| (l.dest, l.basis, l.data_classes))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("example.org".into(), "recall".into(), BOTH.to_vec()),
+                ("api.x.ai".into(), "model_host".into(), BOTH.to_vec()),
+                ("example.org".into(), "chat".into(), vec![DataClass::Chat]),
+            ]
+        );
+
+        assert_eq!(
+            guard_provider(&d, &EgressReq::new("https://openrouter.ai/api", BOTH)),
+            GateOutcome::Refuse {
+                reason: "hard-class send: Send to openrouter.ai (chat, personal) with no grant: allow it in Settings > AI models. Nothing was sent.".into()
+            }
+        );
+        assert_eq!(
+            guard_egress(&d, &EgressReq::new(HUB_DEST, HUB_SYNC_DATA)),
+            send_rail("hub", "chat, personal")
+        );
+        assert_eq!(
+            guard_model_text(&d, HUB_DEST, line),
+            Err("hard-class send: Send to hub (chat, personal) with no grant, so the send rail kept it here. Nothing was sent.".into())
+        );
+        assert_eq!(read_egress(&d).len(), 3, "no line for a refused send");
     }
 
     #[test]

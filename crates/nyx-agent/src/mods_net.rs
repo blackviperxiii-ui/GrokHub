@@ -12,19 +12,30 @@ use std::time::Duration;
 use nyx_core::mods::fetch::{self, cap_for, DOWNLOAD_CAP, IMAGE_CAP, KEPT, LIST_CAP};
 use nyx_core::mods::{Fetch, Keys, Reply, Request, Source, SourceError};
 
-use crate::harness::{self as hx, DataClass};
+use crate::harness as hx;
 
-/// What a mod request sends. A search carries typed text: it is checked for
-/// recalled memory lines, so a personal line in a query is classed personal.
-fn sent_classes(req: &Request, url: &str) -> &'static [DataClass] {
-    if !req.carries_text {
-        return &[];
-    }
-    let sent = match &req.body {
+/// The typed text a mod request sends, or `None` for a plain read. A recalled
+/// memory line in a search is logged as personal.
+fn sent_text(req: &Request, url: &str) -> Option<String> {
+    req.carries_text.then(|| match &req.body {
         Some(body) => format!("{url}\n{body}"),
         None => url.to_string(),
-    };
-    hx::model_text_classes(&sent)
+    })
+}
+
+fn guard(config_dir: &Path, url: &str, text: Option<&str>) -> Result<(), SourceError> {
+    nyx_core::offline::refuse().map_err(|_| SourceError::Offline)?;
+    match text {
+        Some(text) => hx::guard_model_text(config_dir, url, text),
+        None => hx::guard_quiet(config_dir, &hx::EgressReq::new(url, &[])),
+    }
+    .map_err(|why| {
+        if nyx_core::offline::is_refusal(&why) {
+            SourceError::Offline
+        } else {
+            SourceError::Net(why)
+        }
+    })
 }
 
 /// The CurseForge key Nyx Agent ships with, when the build has one.
@@ -83,18 +94,11 @@ impl ModsNet {
         url: &str,
         body: Option<&str>,
         req_headers: &[(String, String)],
-        data: &'static [DataClass],
+        text: Option<&str>,
         sink: Option<&Path>,
         cap: u64,
     ) -> Result<Reply, SourceError> {
-        nyx_core::offline::refuse().map_err(|_| SourceError::Offline)?;
-        hx::guard_quiet(&self.config_dir, &hx::EgressReq::new(url, data)).map_err(|why| {
-            if nyx_core::offline::is_refusal(&why) {
-                SourceError::Offline
-            } else {
-                SourceError::Net(why)
-            }
-        })?;
+        guard(&self.config_dir, url, text)?;
         let agent = Self::agent(url, sink.is_some());
         let mut call = match body {
             Some(_) => agent.post(url),
@@ -163,12 +167,12 @@ impl ModsNet {
         if !self.live || cfg!(test) || !fetch::allowed(req, url) {
             return Err(fetch::not_allowed(req, url));
         }
-        let data = sent_classes(req, url);
+        let text = sent_text(req, url);
         self.send_http(
             url,
             req.body.as_deref(),
             &req.headers,
-            data,
+            text.as_deref(),
             sink,
             cap_for(url),
         )
@@ -186,7 +190,7 @@ impl ModsNet {
             if !self.live || cfg!(test) {
                 return Err(SourceError::Net("network disabled in tests".into()));
             }
-            let reply = self.send_http(&current, None, &[], &[], None, IMAGE_CAP)?;
+            let reply = self.send_http(&current, None, &[], None, None, IMAGE_CAP)?;
             if !(300..400).contains(&reply.status) {
                 if (200..300).contains(&reply.status) {
                     return Ok(reply.body);
@@ -231,8 +235,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_mod_search_carrying_a_recalled_line_is_classed_personal() {
-        use crate::harness::RecallScope;
+    fn a_mod_search_carrying_a_recalled_line_goes_and_is_classed_personal() {
+        use crate::harness::{DataClass, RecallScope};
+        let dir = hx::test_dir("mods-recall");
         let line = "my sister lives on maple street";
         let _recall = RecallScope::enter(vec![line.to_string()]);
         let url = format!(
@@ -240,12 +245,25 @@ mod tests {
             line.replace(' ', "%20")
         );
         let search = Request::get(Source::Modrinth, url.clone()).with_text(true);
-        assert!(sent_classes(&search, &url).contains(&DataClass::Personal));
         let plain = "https://api.modrinth.com/v2/search?query=shaders";
         let other = Request::get(Source::Modrinth, plain.into()).with_text(true);
-        assert_eq!(sent_classes(&other, plain), &[DataClass::Chat]);
         let listing = Request::get(Source::Modrinth, url.clone());
-        assert!(sent_classes(&listing, &url).is_empty());
+        for (req, url) in [(&search, url.as_str()), (&other, plain), (&listing, &url)] {
+            assert_eq!(guard(&dir, url, sent_text(req, url).as_deref()), Ok(()));
+        }
+        let rows: Vec<(String, Vec<DataClass>)> = hx::read_egress(&dir)
+            .into_iter()
+            .map(|l| (l.basis, l.data_classes))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("recall".into(), vec![DataClass::Chat, DataClass::Personal]),
+                ("chat".into(), vec![DataClass::Chat]),
+                ("public".into(), vec![]),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

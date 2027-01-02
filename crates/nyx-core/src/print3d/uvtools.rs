@@ -2,7 +2,7 @@
 //! and format conversion.
 //!
 //! UVtools is AGPL-3.0: it is never linked into or bundled with Nyx Agent.
-//! Users install the pinned v7.2.4 release into `{config}/bin/uvtools` (or provide
+//! The pinned v7.2.4 release is installed into `{config}/bin/uvtools` on first use (or users provide
 //! `UVTOOLS_CMD_BIN` / `UVTOOLS_BIN` / `PATH`), and every operation runs as a
 //! separate cancellable subprocess with safe argument construction.
 
@@ -18,7 +18,7 @@ use crate::model_download::{Control, Progress};
 use crate::proc_util::{capture_cancellable, command, CaptureOutcome};
 use crate::runtime_download::{find_on_path, Fetch, Outcome, PlatformAsset};
 use crate::ssrf::runtime_download_url_ok;
-use crate::tool_engine::{Build, Tool};
+use crate::tool_engine::{self, Build, Tool};
 
 /// Pinned UVtools release version.
 pub const UVTOOLS_VERSION: &str = "v7.2.4";
@@ -95,14 +95,9 @@ pub fn uvtools_cli_path(config_dir: &Path) -> PathBuf {
     UVTOOLS.program_path(config_dir)
 }
 
+/// On a Mac the program sits inside `UVtools.app` in that folder.
 pub fn uvtools_installed(config_dir: &Path) -> bool {
-    if UVTOOLS.installed(config_dir) {
-        return true;
-    }
-    let dir = UVTOOLS.dir(config_dir);
-    let mac_bin = dir.join("UVtools.app/Contents/MacOS/UVtoolsCmd");
-    mac_bin.is_file()
-        && fs::read_to_string(dir.join("version.txt")).is_ok_and(|v| v.trim() == UVTOOLS.version)
+    UVTOOLS.installed(config_dir)
 }
 
 /// Download, verify SHA-256, and install UVtools for `key`; a no-op once installed.
@@ -163,16 +158,7 @@ impl UvtoolsBinary {
 /// managed install, `UVTOOLS_CMD_BIN`, `UVTOOLS_BIN`, `PATH`, then OS default install dirs.
 pub fn find_uvtools(config_dir: &Path) -> Option<UvtoolsBinary> {
     if uvtools_installed(config_dir) {
-        let direct = uvtools_cli_path(config_dir);
-        if direct.is_file() {
-            return Some(UvtoolsBinary::from_path(direct));
-        }
-        let mac_bin = UVTOOLS
-            .dir(config_dir)
-            .join("UVtools.app/Contents/MacOS/UVtoolsCmd");
-        if mac_bin.is_file() {
-            return Some(UvtoolsBinary::from_path(mac_bin));
-        }
+        return Some(UvtoolsBinary::from_path(uvtools_cli_path(config_dir)));
     }
     for var in [UVTOOLS_ENV, UVTOOLS_FALLBACK_ENV] {
         if let Ok(raw) = std::env::var(var) {
@@ -206,6 +192,19 @@ pub fn find_uvtools(config_dir: &Path) -> Option<UvtoolsBinary> {
         }
     }
     None
+}
+
+/// The UVtools on this computer, or the pinned build downloaded now.
+pub fn ensure_uvtools(config_dir: &Path, fetch: &dyn Fetch) -> Result<UvtoolsBinary, String> {
+    if let Some(found) = find_uvtools(config_dir) {
+        return Ok(found);
+    }
+    tool_engine::uvtools()
+        .install_on_first_use(config_dir, "UVtools", fetch, &|| false)
+        .map(UvtoolsBinary::from_path)
+        .map_err(|why| {
+            format!("{why} You can also install UVtools {UVTOOLS_VERSION} yourself or set {UVTOOLS_ENV}.")
+        })
 }
 
 /// Errors returned by `UVtoolsCmd` argument builders and subprocess runners.

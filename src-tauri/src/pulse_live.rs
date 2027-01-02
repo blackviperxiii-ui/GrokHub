@@ -211,7 +211,10 @@ pub fn ask(config_dir: &Path) -> Result<pulse::Seed, String> {
     })?;
     let card = pulse::find(config_dir, &card_id)?;
     Ok(pulse::Seed {
-        conversation_id: pulse::card_chat_id(&card.id),
+        conversation_id: crate::history::live_pulse_chat(
+            config_dir,
+            &pulse::card_chat_id(&card.id),
+        ),
         text,
         carry: card_context(&card),
     })

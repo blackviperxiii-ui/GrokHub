@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Capabilities, ChatEnvelope, HomePage, MemoryNotes, QuickChip, PulsePage, SavedFind, Settings } from "./api";
+import type { Capabilities, ChatEnvelope, ChatRow, Transcript, HomePage, MemoryNotes, QuickChip, PulsePage, SavedFind, Settings } from "./api";
 
 // The real Chat, Settings and Memory pages in the real App: what a page keeps
 // while another one shows.
@@ -18,14 +18,18 @@ const api = vi.hoisted(() => ({
   sentTo: [] as string[],
   sentTexts: [] as string[],
   quickChips: vi.fn<(surface: string) => Promise<QuickChip[]>>(),
-  getHomeLayout: vi.fn<() => Promise<HomePage>>(),
+  getHomeLayout: vi.fn<(id?: string) => Promise<HomePage>>(),
   getCapabilities: vi.fn<() => Promise<Capabilities>>(),
   getSettings: vi.fn<() => Promise<Settings>>(),
   saveDockLayout: vi.fn(() => Promise.resolve({} as Settings)),
   getMemory: vi.fn<() => Promise<MemoryNotes>>(),
   getPulse: vi.fn<() => Promise<PulsePage>>(),
   pulseSaved: vi.fn<() => Promise<SavedFind[]>>(),
-  getStartChat: vi.fn<() => Promise<null>>(),
+  getStartChat: vi.fn<() => Promise<Transcript | null>>(),
+  getQueue: vi.fn(async (_id: string) => ({ todos: [], tasks: [] })),
+  loadChat: vi.fn<(id: string) => Promise<Transcript>>(),
+  listChats: vi.fn(async (): Promise<ChatRow[]> => []),
+  searchChats: vi.fn(async (_q: string): Promise<ChatRow[]> => []),
   // False for a plain browser, true for the desktop app's own window.
   shell: false,
 }));
@@ -44,7 +48,12 @@ vi.mock("./api", async () => {
   quickChips: api.quickChips,
   getHomeLayout: api.getHomeLayout,
   chipOutcome: () => Promise.resolve(true),
-  loadChat: vi.fn(),
+  loadChat: api.loadChat,
+  getQueue: api.getQueue,
+  listChats: api.listChats,
+  searchChats: api.searchChats,
+  slashHits: () => Promise.resolve([]),
+  closeChat: () => Promise.resolve(),
   CORE_ONLY: api.CORE_ONLY,
   WEB: { ...api.CORE_ONLY, pulse: true, remote: true },
   getCapabilities: api.getCapabilities,
@@ -371,5 +380,82 @@ describe("App pages", () => {
     await waitFor(() => expect(screen.getByLabelText("Global notes")).toHaveValue("I like long answers\n"));
     expect(screen.getByLabelText("Project notes")).toHaveValue("the build needs node 22\nhalf typed");
     expect(api.getMemory).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("App and the open chat", () => {
+  const MAIN: Transcript = { id: "shell-main", title: "Main", earlier: 0, lines: [{ role: "user", text: "hello main" }] };
+  const TRIP: Transcript = { id: "shell-trip", title: "Trip budget", earlier: 0, lines: [{ role: "user", text: "plan the trip" }] };
+  const ROW: ChatRow = { id: TRIP.id, title: TRIP.title, created: 1, updated: 2 };
+  const HOME: HomePage = {
+    preset: "performance", xpBar: false, slots: [],
+    xp: { level: 1, title: "Rookie", xp: 0, nextLevelXp: 100, frac: 0, today: 0,
+      week: { days: [false, false, false, false, false, false, false], today: 0, active: 0, target: 3, inARow: 0, played: 0, freezes: 0 } },
+    glance: { memories: 0, proposed: 0, connectors: 0, connected: 0, failing: 0 },
+  };
+
+  async function openRunningNow() {
+    const nav = await screen.findByRole("navigation", { name: "Views" });
+    if (!within(nav).queryByRole("button", { name: "Running now" })) {
+      await userEvent.click(within(nav).getByRole("button", { name: "More" }));
+    }
+    await userEvent.click(await within(nav).findByRole("button", { name: "Running now" }));
+    return screen.findByRole("region", { name: "Running now" });
+  }
+
+  async function openTripFromPalette() {
+    await userEvent.keyboard("{Control>}k{/Control}");
+    const dialog = await screen.findByRole("dialog", { name: "Command palette" });
+    expect(await within(dialog).findByRole("option", { name: "Chat: Trip budget" })).toBeInTheDocument();
+    await userEvent.keyboard("trip");
+    await waitFor(() => expect(api.searchChats).toHaveBeenCalledWith("trip"));
+    await waitFor(() =>
+      expect(within(dialog).getByRole("option", { name: "Chat: Trip budget" })).toHaveAttribute("aria-selected", "true"),
+    );
+    await userEvent.keyboard("{Enter}");
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    api.chatHandlers.length = 0;
+    api.quickChips.mockReset().mockResolvedValue([]);
+    api.getCapabilities.mockReset().mockResolvedValue(api.CORE_ONLY);
+    api.getSettings.mockReset().mockResolvedValue(settings());
+    api.getHomeLayout.mockReset().mockResolvedValue(HOME);
+    api.getStartChat.mockReset().mockResolvedValue(MAIN);
+    api.getQueue.mockClear();
+    api.loadChat.mockReset().mockResolvedValue(TRIP);
+    api.listChats.mockReset().mockResolvedValue([ROW]);
+    api.searchChats.mockReset().mockResolvedValue([ROW]);
+    api.shell = true;
+  });
+
+  it("Running now reads the open chat from launch, whatever chat spoke last", async () => {
+    await import("./Agents");
+    render(<App />);
+    await screen.findByText("hello main");
+    const page = await openRunningNow();
+    expect(within(page).getByRole("button", { name: "Open chat" })).toBeEnabled();
+    await waitFor(() => expect(api.getQueue).toHaveBeenCalledWith("shell-main"));
+    act(() => {
+      for (const handler of api.chatHandlers) {
+        handler({ conversationId: "shell-elsewhere", event: { kind: "text", text: "ping" } });
+      }
+    });
+    await act(() => new Promise<void>((done) => setTimeout(done, 20)));
+    expect(api.getQueue).not.toHaveBeenCalledWith("shell-elsewhere");
+  });
+
+  it("the palette finds a saved chat and opens it, and Home follows that chat", async () => {
+    await import("./Palette");
+    render(<App />);
+    await screen.findByText("hello main");
+    await waitFor(() => expect(api.getHomeLayout).toHaveBeenCalled());
+    expect(api.getHomeLayout.mock.calls.every(([id]) => id === undefined)).toBe(true);
+    await openTripFromPalette();
+    await waitFor(() => expect(api.loadChat.mock.calls[0]?.[0]).toBe("shell-trip"));
+    expect(await screen.findByText("plan the trip")).toBeVisible();
+    await openPage("Home");
+    await waitFor(() => expect(api.getHomeLayout).toHaveBeenLastCalledWith("shell-trip"));
   });
 });

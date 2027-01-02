@@ -34,6 +34,11 @@ interface ViewSpec {
 const always = () => true;
 const desktopOnly = (caps: Capabilities) => !caps.remote;
 
+/** The app on a computer, which keeps Halt and the browser setting even
+ * where it has no desktop control (macOS without the Cua driver). */
+export const isDesktopApp = (caps: Capabilities) =>
+  Boolean((caps.desktopApp || caps.desktopControl) && !caps.remote);
+
 // Ordered in `pageViews(caps)` order: primary tabs plus `objectives` after
 // `home`, and `updates` right before `settings`.
 const VIEW_SPECS = {
@@ -94,9 +99,10 @@ export function pageViews(caps: Capabilities): View[] {
   return VIEW_ORDER.filter((view) => VIEW_SPECS[view].visible(caps));
 }
 
-/** Whether this app has `view` to open. */
+/** Whether this app has `view` to open. An id from outside the registry,
+ * such as a chip's for a removed page, has none. */
 export function hasPage(caps: Capabilities, view: View): boolean {
-  return VIEW_SPECS[view].visible(caps);
+  return Object.prototype.hasOwnProperty.call(VIEW_SPECS, view) && VIEW_SPECS[view].visible(caps);
 }
 
 /** Dockable pages available for the given platform capabilities. */

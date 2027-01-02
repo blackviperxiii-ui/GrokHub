@@ -64,6 +64,7 @@ pub fn signed_in(store: &dyn OAuthAccountStore) -> Option<SignedIn> {
     imagine_oauth_preferred(&tokens, nyx_core::now_ms()).then(|| SignedIn {
         name: None,
         email: tokens.email.filter(|e| !e.trim().is_empty()),
+        expired: false,
     })
 }
 
@@ -196,7 +197,8 @@ mod tests {
             Ok(Poll::Ready {
                 signed_in: SignedIn {
                     name: Some("Sam Rivera".into()),
-                    email: Some("sam@example.com".into())
+                    email: Some("sam@example.com".into()),
+                    expired: false,
                 }
             })
         );
@@ -212,7 +214,8 @@ mod tests {
             signed_in(&store),
             Some(SignedIn {
                 name: None,
-                email: Some("sam@example.com".into())
+                email: Some("sam@example.com".into()),
+                expired: false,
             })
         );
         let seen = server.seen.lock().unwrap();

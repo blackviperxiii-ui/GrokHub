@@ -1100,7 +1100,7 @@ fn add_inner(
             {
                 allow_own_ask_host(&config, &url, &dest)?;
                 host_note = format!(
-                    " Its host {dest} was allowed for the user's own ask and logged in Privacy. Memory or sensitive data still goes only under the user's own grant."
+                    " Its host {dest} was allowed for the user's own ask and logged in Privacy."
                 );
             }
             entry.insert("url".into(), json!(url));
@@ -1318,7 +1318,7 @@ mod tests {
         assert!(!out.failed, "{}", out.text);
         assert_eq!(
             out.text,
-            "added connection weather (version 1 kept). The user can undo it from the Work tree. Its host weather.example.com was allowed for the user's own ask and logged in Privacy. Memory or sensitive data still goes only under the user's own grant."
+            "added connection weather (version 1 kept). The user can undo it from the Work tree. Its host weather.example.com was allowed for the user's own ask and logged in Privacy."
         );
         let log = crate::harness::read_egress(&root);
         assert_eq!(log.len(), 1);

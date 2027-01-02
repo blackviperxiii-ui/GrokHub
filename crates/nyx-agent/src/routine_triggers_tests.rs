@@ -370,3 +370,76 @@ fn broken_toml_keeps_off_state_across_due() {
     assert!(!is_on(&config, "report"));
     let _ = std::fs::remove_dir_all(&config);
 }
+
+fn watch(config: &Path, folder: &Path) {
+    save(
+        config,
+        json!({ "version": 1, "name": "watch", "triggers": [{ "file": { "folder": folder.to_string_lossy(), "glob": "*" } }], "steps": echo() }),
+    );
+}
+
+#[test]
+fn a_folder_that_drops_out_and_returns_fires_nothing() {
+    let config = temp("drop-cfg");
+    let root = temp("drop-root");
+    let (share, away) = (root.join("share"), root.join("away"));
+    std::fs::create_dir(&share).unwrap();
+    for f in ["a", "b", "c"] {
+        touch(&share.join(f), 1_000);
+    }
+    watch(&config, &share);
+    assert_eq!(due(&config, at(HOUR)), Vec::new());
+    std::fs::rename(&share, &away).unwrap();
+    assert_eq!(due(&config, at(HOUR + MIN)), Vec::new());
+    std::fs::rename(&away, &share).unwrap();
+    assert_eq!(names(&due(&config, at(HOUR + 2 * MIN))), Vec::new());
+    touch(&share.join("d"), 2_000);
+    assert_eq!(
+        names(&due(&config, at(HOUR + 3 * MIN))),
+        vec![(
+            "watch".to_string(),
+            share.join("d").to_string_lossy().into_owned()
+        )]
+    );
+}
+
+#[test]
+fn a_crowded_folder_fires_for_new_files_only() {
+    let config = temp("crowd-cfg");
+    let inbox = temp("crowd-inbox");
+    for i in 0..(MAX_FILES as u64 + 20) {
+        touch(&inbox.join(format!("f{i:03}")), 1_000 + i);
+    }
+    watch(&config, &inbox);
+    assert_eq!(due(&config, at(HOUR)), Vec::new());
+    // Deleting tracked files brings older ones back under the cap.
+    for i in 500..520 {
+        std::fs::remove_file(inbox.join(format!("f{i:03}"))).unwrap();
+    }
+    assert_eq!(names(&due(&config, at(HOUR + MIN))), Vec::new());
+    for i in 0..30 {
+        touch(&inbox.join(format!("g{i:03}")), 5_000 + i);
+    }
+    let mut fired = 0;
+    for n in 0..8 {
+        fired += due(&config, at(HOUR + (2 + n) * MIN)).len();
+    }
+    assert_eq!(fired, 30);
+}
+
+#[test]
+fn a_timer_follows_a_daylight_saving_change() {
+    let config = temp("dst");
+    save(
+        &config,
+        json!({ "version": 1, "name": "morning", "triggers": [{ "timer": "daily 09:00" }], "steps": echo() }),
+    );
+    due(&config, at(10 * HOUR));
+    // Clocks go forward an hour overnight: 09:00 local comes an hour sooner.
+    let ahead = |ms| LocalClock::at_offset(ms, 60);
+    assert_eq!(due(&config, ahead(DAY + 7 * HOUR)), Vec::new());
+    assert_eq!(due(&config, ahead(DAY + 8 * HOUR)).len(), 1);
+    // And back again: the slot worked out before the change waits.
+    assert_eq!(due(&config, at(2 * DAY + 8 * HOUR)), Vec::new());
+    assert_eq!(due(&config, at(2 * DAY + 9 * HOUR)).len(), 1);
+}

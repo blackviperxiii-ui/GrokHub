@@ -46,4 +46,22 @@ describe("ModelArtifactPreview", () => {
     render(<ModelArtifactPreview path="/a.stl" />);
     expect(await screen.findByRole("alert")).toHaveTextContent("Open the original file instead.");
   });
+
+  it("shows the compact thumbnail fallback and text-only fallback for oversized 3MFs", async () => {
+    const { PreviewTooLargeError } = await import("./loadMesh");
+    const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    vi.mocked(loadMesh).mockRejectedValueOnce(new PreviewTooLargeError({ thumbnail: png }));
+    const { rerender } = render(<ModelArtifactPreview path="/big.3mf" />);
+    const img = await screen.findByRole("img", { name: /big\.3mf/i });
+    expect(img).toHaveAttribute("src", png);
+    expect(screen.getByRole("status")).toHaveTextContent("Preview skipped — slicing still works");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    vi.mocked(loadMesh).mockRejectedValueOnce(new PreviewTooLargeError({ thumbnail: null }));
+    rerender(<ModelArtifactPreview path="/big-no-thumb.3mf" />);
+    expect(await screen.findByText("Preview skipped — slicing still works")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Preview skipped — slicing still works");
+    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 });

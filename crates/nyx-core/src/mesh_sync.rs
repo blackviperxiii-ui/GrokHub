@@ -39,7 +39,7 @@ use crate::hub_sync::{
 };
 use crate::mesh_chat::{self, ChatApplyOutcome, ParsedChat};
 use crate::mesh_docs;
-use crate::mesh_collections;
+use crate::mesh_collections::{self, SyncCategory as CollectionCategory};
 use crate::sync_recovery::{self, RecoveryPhase};
 
 /// Legacy item-log file (migrated to SQLite on first open).
@@ -51,6 +51,8 @@ pub const ITEMS_SQLITE_FILE: &str = "mesh-sync-items.sqlite";
 const EXPIRED_EXPORT_FILE: &str = "mesh-sync-expired-export.json";
 /// Accumulated skill/chat ids seen while receiving an expired snapshot.
 const EXPIRED_IMPORT_FILE: &str = "mesh-sync-expired-import.json";
+/// Per-peer delivery and category backfill progress.
+const PEER_STATE_FILE: &str = "mesh-sync-peer-state.json";
 
 /// Plaintext JSON budget for one page. Matches the order of Syncthing's index
 /// batches (250 KiB) and keeps a sealed, base64 page well under 1 MiB.
@@ -616,17 +618,48 @@ fn mark_from_peer(log: &mut ItemLog, key: &str, peer: &str) {
     }
 }
 
-fn mark_held_by(log: &mut ItemLog, key: &str, peer: &str) {
-    if peer.is_empty() {
-        return;
-    }
-    if let Some(meta) = log.items.get_mut(key) {
-        meta.held_by.insert(peer.to_string());
-    }
+fn page_item_keys(delta: &AmrDelta) -> Vec<String> {
+    let mut keys = Vec::new();
+    keys.extend(delta.skills.iter().map(|r| ItemKind::Skill.key(&r.name)));
+    keys.extend(delta.prefs.iter().map(|r| ItemKind::Pref.key(&r.key)));
+    keys.extend(delta.chats.iter().map(|r| ItemKind::Chat.key(&r.id)));
+    keys.extend(
+        delta
+            .chat_states
+            .iter()
+            .map(|r| ItemKind::ChatState.key(&r.id)),
+    );
+    keys.extend(
+        delta
+            .attachments
+            .iter()
+            .map(|r| attach_key(&r.session_id, &r.name)),
+    );
+    keys.extend(
+        delta
+            .editable_items
+            .iter()
+            .map(|r| editable_doc_key(&r.kind, &r.item_id)),
+    );
+    keys.extend(
+        delta
+            .conflict_copies
+            .iter()
+            .map(|r| ItemKind::ConflictCopy.key(&r.conflict_id)),
+    );
+    keys.extend(
+        delta
+            .collections
+            .iter()
+            .map(|r| format!("{}:{}", r.kind, r.id)),
+    );
+    keys
 }
 
-fn mark_page_held_by(config_dir: &Path, page: &SyncPage, peer: &str) {
-    if peer.is_empty() {
+/// Mark delivered items as held by `peer`. An item changed after the page
+/// was built (rev past `through`) stays unmarked so the change still goes out.
+fn mark_delivered(config_dir: &Path, keys: &[String], through: u64, peer: &str) {
+    if peer.is_empty() || keys.is_empty() {
         return;
     }
     let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -634,45 +667,130 @@ fn mark_page_held_by(config_dir: &Path, page: &SyncPage, peer: &str) {
         return;
     };
     let mut dirty = false;
-    for rec in &page.delta.skills {
-        mark_held_by(&mut log, &ItemKind::Skill.key(&rec.name), peer);
-        dirty = true;
-    }
-    for rec in &page.delta.prefs {
-        mark_held_by(&mut log, &ItemKind::Pref.key(&rec.key), peer);
-        dirty = true;
-    }
-    for rec in &page.delta.chats {
-        mark_held_by(&mut log, &ItemKind::Chat.key(&rec.id), peer);
-        dirty = true;
-    }
-    for rec in &page.delta.chat_states {
-        mark_held_by(&mut log, &ItemKind::ChatState.key(&rec.id), peer);
-        dirty = true;
-    }
-    for rec in &page.delta.attachments {
-        mark_held_by(&mut log, &attach_key(&rec.session_id, &rec.name), peer);
-        dirty = true;
-    }
-    for rec in &page.delta.editable_items {
-        mark_held_by(&mut log, &editable_doc_key(&rec.kind, &rec.item_id), peer);
-        dirty = true;
-    }
-    for rec in &page.delta.conflict_copies {
-        mark_held_by(
-            &mut log,
-            &ItemKind::ConflictCopy.key(&rec.conflict_id),
-            peer,
-        );
-        dirty = true;
-    }
-    for rec in &page.delta.collections {
-        mark_held_by(&mut log, &format!("{}:{}", rec.kind, rec.id), peer);
-        dirty = true;
+    for key in keys {
+        if let Some(meta) = log.items.get_mut(key)
+            && meta.rev <= through
+        {
+            dirty |= meta.held_by.insert(peer.to_string());
+        }
     }
     if dirty {
         let _ = write_item_log(config_dir, &log);
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PeerState {
+    /// While a full resend from cursor 0 is under way, earlier delivery marks
+    /// up to this rev are ignored.
+    resend_through: u64,
+    /// The last page served to this peer, not yet known to have arrived.
+    served: Option<ServedPage>,
+    /// This device's resume generation already replayed with the peer.
+    local_resume: u64,
+    /// The peer's resume generation already replayed.
+    peer_resume: u64,
+    /// Where the last finished pull from this peer stopped.
+    pulled_items: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ServedPage {
+    from: u64,
+    through: u64,
+    keys: Vec<String>,
+}
+
+static PEER_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+fn read_peer_states(config_dir: &Path) -> BTreeMap<String, PeerState> {
+    fs::read_to_string(config_dir.join(PEER_STATE_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn peer_state(config_dir: &Path, peer: &str) -> PeerState {
+    read_peer_states(config_dir)
+        .remove(peer)
+        .unwrap_or_default()
+}
+
+fn update_peer_state(config_dir: &Path, peer: &str, change: impl FnOnce(&mut PeerState)) {
+    let _guard = PEER_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = read_peer_states(config_dir);
+    let before = states.get(peer).cloned().unwrap_or_default();
+    let mut after = before.clone();
+    change(&mut after);
+    if after == before {
+        return;
+    }
+    if after == PeerState::default() {
+        states.remove(peer);
+    } else {
+        states.insert(peer.to_string(), after);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&states) {
+        let _ = crate::work_file::write_private_atomic(&config_dir.join(PEER_STATE_FILE), &bytes);
+    }
+}
+
+/// Record that `page` was served to `peer` in answer to a pull from `since`.
+/// The page served before it counts as delivered only when `since` has
+/// reached its end; asking again from the same cursor serves it again.
+pub fn note_served_page(config_dir: &Path, peer: &str, since: SyncCursor, page: &SyncPage) {
+    if peer.is_empty() {
+        return;
+    }
+    let keys = page_item_keys(&page.delta);
+    let mut confirmed = None;
+    update_peer_state(config_dir, peer, |state| {
+        if let Some(prev) = state.served.take()
+            && since.items > prev.from
+            && since.items >= prev.through
+        {
+            confirmed = Some(prev);
+        }
+        if !keys.is_empty() {
+            state.served = Some(ServedPage {
+                from: since.items,
+                through: page.next.items,
+                keys,
+            });
+        }
+    });
+    if let Some(prev) = confirmed {
+        mark_delivered(config_dir, &prev.keys, prev.through, peer);
+    }
+}
+
+/// The rev through which earlier delivery marks for `peer` are ignored.
+fn resend_through(config_dir: &Path, log: &ItemLog, peer: &str, since_items: u64) -> u64 {
+    let through = if since_items == 0 {
+        let stale = log.items.values().any(|m| resent(m, peer, log.cursor));
+        if stale {
+            log.cursor
+        } else {
+            0
+        }
+    } else {
+        let stored = peer_state(config_dir, peer).resend_through;
+        if since_items < stored {
+            stored
+        } else {
+            0
+        }
+    };
+    update_peer_state(config_dir, peer, |state| state.resend_through = through);
+    through
+}
+
+/// Whether a full resend ignores this delivery mark. Items that came from
+/// `peer` itself stay suppressed.
+fn resent(meta: &ItemMeta, peer: &str, through: u64) -> bool {
+    meta.rev <= through && meta.held_by.contains(peer) && meta.origin_node.as_deref() != Some(peer)
 }
 
 fn skip_echo(meta: &ItemMeta, for_peer: Option<&str>) -> bool {
@@ -1123,7 +1241,12 @@ fn refresh_items(
         );
     }
     // One-time re-export after a chat or category is re-enabled.
-    dirty |= apply_resume_bumps(&mut log, &live, &policy, &settings);
+    dirty |= apply_resume_bumps(
+        &mut log,
+        &live,
+        &policy,
+        &category_resume_generations(config_dir, &settings),
+    );
     // Disabled categories never emit tombstones.
     if settings.categories.skills {
         let present = present_skill_keys(&skills_dir);
@@ -1229,12 +1352,48 @@ fn refresh_items(
     Ok((log, live))
 }
 
+fn collection_settings_key(cat: CollectionCategory) -> &'static str {
+    match cat {
+        CollectionCategory::Workboard => "workboard",
+        CollectionCategory::ChatOrg => "chats",
+        CollectionCategory::Notices => "notifications",
+        CollectionCategory::PrintLab => "printLab",
+        CollectionCategory::Learning => "learning",
+        CollectionCategory::Routines => "routines",
+    }
+}
+
+/// Resume generation per `sync_settings` key, counting both category stores.
+fn category_resume_generations(
+    config_dir: &Path,
+    settings: &crate::sync_settings::SyncSettings,
+) -> BTreeMap<String, u64> {
+    let mut gens = settings.category_resume_generations.clone();
+    for cat in CollectionCategory::ALL {
+        let mesh_gen = mesh_collections::category_resume_generation(config_dir, cat);
+        if mesh_gen > 0 {
+            let slot = gens
+                .entry(collection_settings_key(cat).to_string())
+                .or_insert(0);
+            *slot = slot.saturating_add(mesh_gen);
+        }
+    }
+    gens
+}
+
+fn total_resume_generation(config_dir: &Path) -> u64 {
+    let settings = crate::sync_settings::load_sync_settings(config_dir);
+    category_resume_generations(config_dir, &settings)
+        .values()
+        .fold(0u64, |sum, g| sum.saturating_add(*g))
+}
+
 /// Force a one-time revision bump for chats or categories that were just re-enabled.
 fn apply_resume_bumps(
     log: &mut ItemLog,
     live: &LiveItems,
     policy: &crate::chat_sync_policy::ChatSyncPolicy,
-    settings: &crate::sync_settings::SyncSettings,
+    category_gens: &BTreeMap<String, u64>,
 ) -> bool {
     let mut dirty = false;
     let mut chats_to_bump: Vec<String> = Vec::new();
@@ -1315,7 +1474,7 @@ fn apply_resume_bumps(
         log.applied_sync_resume_generation = policy.sync_resume_generation;
         dirty = true;
     }
-    for (cat_key, &cat_gen) in &settings.category_resume_generations {
+    for (cat_key, &cat_gen) in category_gens {
         let applied = log
             .applied_category_resume_generations
             .get(cat_key)
@@ -1341,7 +1500,16 @@ fn apply_resume_bumps(
                         Some((ItemKind::Chat | ItemKind::ChatMsg | ItemKind::ChatState, _)) => {
                             cat_key == "chats"
                         }
-                        Some((ItemKind::Attachment, _)) => cat_key == "attachments",
+                        Some((ItemKind::Attachment, _)) => {
+                            cat_key == "attachments" || cat_key == "chats"
+                        }
+                        Some((ItemKind::MemoryDoc, _)) => cat_key == "memory",
+                        Some((kind, _)) if kind.is_collection() => {
+                            mesh_collections::category_for_kind_token(
+                                kind.prefix().trim_end_matches(':'),
+                            )
+                            .is_some_and(|c| collection_settings_key(c) == cat_key)
+                        }
                         Some((ItemKind::EditableDoc, rest)) => {
                             let kind = rest.split_once('/').map(|(d, _)| d).unwrap_or("memory_doc");
                             editable_doc_category(kind).key() == cat_key
@@ -1488,7 +1656,7 @@ pub fn export_page_for_peer(
 /// this device, returns [`MeshError::ResetRequired`].
 ///
 /// `for_peer` and `caps` must be the same values [`export_page_for`] would get:
-/// echo suppression, held-by marks, expired-snapshot peer state, and
+/// echo suppression, expired-snapshot peer state, and
 /// personal-locations gating all key off them.
 pub fn export_page_with_expected(
     store: &AmrStore,
@@ -1574,27 +1742,24 @@ pub fn export_legacy_page(
     )
 }
 
-/// True when `since_items` matches a live item-log rev (a cursor we issued on
-/// an earlier snapshot page), so pagination must continue instead of resetting.
-fn snapshot_cursor_continues(config_dir: &Path, since_items: u64) -> bool {
-    if since_items == 0 {
-        return true;
-    }
-    read_item_log(config_dir)
-        .ok()
-        .is_some_and(|log| log.items.values().any(|m| m.rev == since_items))
-}
-
 fn peer_state_key(peer: Option<&str>) -> String {
     peer.filter(|s| !s.is_empty()).unwrap_or("").to_string()
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpiredExport {
+    /// Cursor the next snapshot page continues from.
+    next: SyncCursor,
+    covers_skills: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExpiredExportState {
-    /// Peer id → snapshot export still has pages left.
+    /// Peer id → snapshot export still in progress.
     #[serde(default)]
-    peers: BTreeMap<String, bool>,
+    progress: BTreeMap<String, ExpiredExport>,
 }
 
 fn read_expired_export(config_dir: &Path) -> ExpiredExportState {
@@ -1606,7 +1771,7 @@ fn read_expired_export(config_dir: &Path) -> ExpiredExportState {
 
 fn write_expired_export(config_dir: &Path, state: &ExpiredExportState) {
     let path = config_dir.join(EXPIRED_EXPORT_FILE);
-    if state.peers.is_empty() {
+    if state.progress.is_empty() {
         let _ = fs::remove_file(&path);
         return;
     }
@@ -1615,24 +1780,50 @@ fn write_expired_export(config_dir: &Path, state: &ExpiredExportState) {
     }
 }
 
-fn snapshot_export_active(config_dir: &Path, peer: Option<&str>) -> bool {
-    let key = peer_state_key(peer);
+/// The in-progress snapshot for `peer` when `since_items` is the cursor its
+/// last page handed out. Any other cursor starts over.
+fn snapshot_export_at(
+    config_dir: &Path,
+    peer: Option<&str>,
+    since_items: u64,
+) -> Option<ExpiredExport> {
     read_expired_export(config_dir)
-        .peers
-        .get(&key)
+        .progress
+        .get(&peer_state_key(peer))
         .copied()
-        .unwrap_or(false)
+        .filter(|e| e.next.items == since_items)
 }
 
-fn set_snapshot_export_active(config_dir: &Path, peer: Option<&str>, active: bool) {
+fn set_snapshot_export(config_dir: &Path, peer: Option<&str>, export: Option<ExpiredExport>) {
     let key = peer_state_key(peer);
     let mut state = read_expired_export(config_dir);
-    if active {
-        state.peers.insert(key, true);
-    } else {
-        state.peers.remove(&key);
+    match export {
+        Some(e) => {
+            state.progress.insert(key, e);
+        }
+        None => {
+            state.progress.remove(&key);
+        }
     }
     write_expired_export(config_dir, &state);
+}
+
+/// Whether a snapshot lists every live skill on this device.
+fn snapshot_covers_skills(
+    config_dir: &Path,
+    settings: &crate::sync_settings::SyncSettings,
+    device_id: &str,
+    now_ms: u64,
+) -> Result<bool, MeshError> {
+    if !settings.categories.skills {
+        return Ok(false);
+    }
+    let (log, live) = refresh_items(config_dir, device_id, now_ms).map_err(MeshError::Failed)?;
+    Ok(log.items.iter().all(|(key, meta)| {
+        meta.gone_at_ms.is_some()
+            || !matches!(ItemKind::parse(key), Some((ItemKind::Skill, _)))
+            || live.skills.contains_key(key)
+    }))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1642,6 +1833,8 @@ struct ExpiredImportPeer {
     skills: BTreeSet<String>,
     #[serde(default)]
     chats: BTreeSet<String>,
+    #[serde(default)]
+    covers_skills: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1696,6 +1889,17 @@ pub fn finish_expired_snapshot_page(
     }
     let mut state = read_expired_import(config_dir);
     let entry = state.peers.entry(key.clone()).or_default();
+    if delta.snapshot_start {
+        *entry = ExpiredImportPeer {
+            covers_skills: true,
+            ..ExpiredImportPeer::default()
+        };
+    }
+    entry.covers_skills &= delta.snapshot_covers_skills
+        && !report.paused
+        && crate::sync_settings::load_sync_settings(config_dir)
+            .categories
+            .skills;
     for rec in &delta.skills {
         entry.skills.insert(rec.name.clone());
     }
@@ -1708,8 +1912,12 @@ pub fn finish_expired_snapshot_page(
     }
     let skills = entry.skills.clone();
     let chats = entry.chats.clone();
+    let covers_skills = entry.covers_skills;
     state.peers.remove(&key);
     write_expired_import(config_dir, &state);
+    if !covers_skills {
+        return Ok(());
+    }
     reconcile_expired_snapshot(config_dir, &skills, &chats, peer_id, now_ms, report)
 }
 
@@ -1840,27 +2048,22 @@ fn export_page_in_gated(
             more: false,
         });
     }
-    let mid_snapshot = snapshot_export_active(config_dir, for_peer);
-    if check_expired && (crate::sync_gc::cursor_expired(config_dir, since.items) || mid_snapshot) {
+    let resumed = if check_expired && !newest_first {
+        snapshot_export_at(config_dir, for_peer, since.items)
+    } else {
+        None
+    };
+    if check_expired
+        && (resumed.is_some() || crate::sync_gc::cursor_expired(config_dir, since.items))
+    {
         // Stale cursor or an in-progress expired export for this peer: stay in
         // full-snapshot mode (no skip_echo, cursor_expired on every page) until
         // `!more`, even after `since.items` crosses the GC watermark.
-        let start = if mid_snapshot
-            || since.items == 0
-            || snapshot_cursor_continues(config_dir, since.items)
-        {
-            SyncCursor {
-                amr: 0,
-                items: if mid_snapshot || snapshot_cursor_continues(config_dir, since.items) {
-                    since.items
-                } else {
-                    0
-                },
-            }
-        } else {
-            SyncCursor::default()
-        };
-        let page = export_page_snapshot(
+        let start = resumed.map_or_else(SyncCursor::default, |e| e.next);
+        let covers_skills = !newest_first
+            && resumed.is_none_or(|e| e.covers_skills)
+            && snapshot_covers_skills(config_dir, &settings, device_id, now_ms)?;
+        let mut page = export_page_snapshot(
             store,
             config_dir,
             start,
@@ -1870,18 +2073,22 @@ fn export_page_in_gated(
             newest_first,
             caps,
         )?;
-        let mut delta = page.delta;
-        delta.cursor_expired = true;
-        set_snapshot_export_active(config_dir, for_peer, page.more);
-        let out = SyncPage {
-            delta,
-            next: page.next,
-            more: page.more,
-        };
-        if let Some(peer) = for_peer {
-            mark_page_held_by(config_dir, &out, peer);
+        page.delta.cursor_expired = true;
+        page.delta.snapshot_start = resumed.is_none();
+        page.delta.snapshot_covers_skills = covers_skills;
+        page.delta.resume_generation = total_resume_generation(config_dir);
+        if !newest_first {
+            let next = page.next;
+            set_snapshot_export(
+                config_dir,
+                for_peer,
+                page.more.then_some(ExpiredExport {
+                    next,
+                    covers_skills,
+                }),
+            );
         }
-        return Ok(out);
+        return Ok(page);
     }
     let (mut delta, amr_more) = if !settings.categories.memory {
         (
@@ -1916,6 +2123,9 @@ fn export_page_in_gated(
         delta.snapshot = true;
     }
     delta.caps = Some(crate::app_json::local_sync_caps(config_dir));
+    if check_expired {
+        delta.resume_generation = total_resume_generation(config_dir);
+    }
     let mut next = SyncCursor {
         amr: delta.next_cursor,
         items: since.items,
@@ -1952,6 +2162,13 @@ fn export_page_in_gated(
     if newest_first {
         changed.reverse();
     }
+    let resend = match for_peer {
+        Some(peer) if !peer.is_empty() => resend_through(config_dir, &log, peer, since.items),
+        _ => 0,
+    };
+    let skip = |meta: &ItemMeta| {
+        skip_echo(meta, for_peer) && !for_peer.is_some_and(|p| resent(meta, p, resend))
+    };
     let mut used = serde_json::to_vec(&delta).map_or(0, |v| v.len());
     let mut more = false;
     let mut last_rev = since.items;
@@ -1964,7 +2181,7 @@ fn export_page_in_gated(
                 continue;
             }
         }
-        if skip_echo(meta, for_peer) {
+        if skip(meta) {
             last_rev = meta.rev;
             continue;
         }
@@ -2385,7 +2602,7 @@ fn export_page_in_gated(
                 .is_some_and(|(kind, name)| kind == ItemKind::Pref && name == "personalLocations")
         })
         && meta.gone_at_ms.is_none()
-        && !skip_echo(meta, for_peer)
+        && !skip(meta)
         && !delta.prefs.iter().any(|p| p.key == "personalLocations")
         && let Some(entry) = live.prefs.get(key)
     {
@@ -2405,29 +2622,21 @@ fn export_page_in_gated(
     }
     if newest_first {
         // An older peer keeps no items cursor; it gets the newest that fit.
-        let page = SyncPage {
+        return Ok(SyncPage {
             delta,
             next: SyncCursor {
                 amr: next.amr,
                 items: log.cursor,
             },
             more: false,
-        };
-        if let Some(peer) = for_peer {
-            mark_page_held_by(config_dir, &page, peer);
-        }
-        return Ok(page);
+        });
     }
     next.items = if more {
         last_rev
     } else {
         log.cursor.max(since.items)
     };
-    let page = SyncPage { delta, next, more };
-    if let Some(peer) = for_peer {
-        mark_page_held_by(config_dir, &page, peer);
-    }
-    Ok(page)
+    Ok(SyncPage { delta, next, more })
 }
 
 /// What one applied page changed here.
@@ -3637,6 +3846,95 @@ pub fn sync_with_peer_opts(
     save: &mut dyn FnMut(&PeerCursors, &ApplyReport),
     include_lazy: bool,
 ) -> Result<SyncRun, MeshError> {
+    let peer = link.peer_id().to_string();
+    let seen = peer_state(me.config_dir, &peer);
+    let local_resume = total_resume_generation(me.config_dir);
+    let mut peer_resume = seen.peer_resume;
+    let fresh = cursors.pulled == SyncCursor::default() && cursors.pushed == SyncCursor::default();
+    // A caller that rewound only the pull cursor (a re-enabled chat) gets the
+    // same order as a category backfill: settle pending changes, then replay.
+    let rewound = cursors.pulled.items == 0 && cursors.pushed.items > 0 && seen.pulled_items > 0;
+    if rewound {
+        cursors.pulled.items = seen.pulled_items;
+    }
+    let mut run = sync_pass(
+        me,
+        link,
+        cursors,
+        now_ms,
+        page_bytes,
+        &mut |c, report| {
+            if rewound {
+                let mut kept = c.clone();
+                kept.pulled.items = 0;
+                save(&kept, report);
+            } else {
+                save(c, report);
+            }
+        },
+        include_lazy,
+        &mut peer_resume,
+    )?;
+    let grew = local_resume > seen.local_resume || peer_resume > seen.peer_resume;
+    let backfill = grew && !fresh;
+    let unsettled = run.more_pending || sync_recovery::is_outbound_paused(me.config_dir);
+    if run.paused || (grew && unsettled && !fresh) || (rewound && run.more_pending) {
+        if rewound {
+            cursors.pulled.items = 0;
+        }
+        return Ok(run);
+    }
+    // Pending changes went out in the pass above, so replaying the logs
+    // cannot bring back something deleted just before.
+    if backfill {
+        cursors.pulled = SyncCursor::default();
+        cursors.pushed = SyncCursor::default();
+    } else if rewound {
+        cursors.pulled.items = 0;
+    }
+    if backfill || rewound {
+        save(cursors, &ApplyReport::default());
+    }
+    update_peer_state(me.config_dir, &peer, |state| {
+        state.local_resume = local_resume;
+        state.peer_resume = peer_resume;
+        state.pulled_items = cursors.pulled.items;
+    });
+    if backfill || rewound {
+        let mut ignored = 0;
+        let again = sync_pass(
+            me,
+            link,
+            cursors,
+            now_ms,
+            page_bytes,
+            save,
+            include_lazy,
+            &mut ignored,
+        )?;
+        run.pages_pulled += again.pages_pulled;
+        run.pages_pushed += again.pages_pushed;
+        run.more_pending |= again.more_pending;
+        run.snapshot_reset |= again.snapshot_reset;
+        run.paused |= again.paused;
+        merge_report(&mut run.applied, again.applied);
+        let pulled = cursors.pulled.items;
+        update_peer_state(me.config_dir, &peer, |state| state.pulled_items = pulled);
+    }
+    Ok(run)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_pass(
+    me: &Replica<'_>,
+    link: &mut dyn PeerLink,
+    cursors: &mut PeerCursors,
+    now_ms: u64,
+    page_bytes: usize,
+    save: &mut dyn FnMut(&PeerCursors, &ApplyReport),
+    include_lazy: bool,
+    peer_resume: &mut u64,
+) -> Result<SyncRun, MeshError> {
     let catchup = cursors.pulled.amr == 0
         && cursors.pulled.items == 0
         && cursors.pushed.amr == 0
@@ -3746,6 +4044,7 @@ pub fn sync_with_peer_opts(
             }
             cursors.legacy_peer = false;
         }
+        *peer_resume = page.delta.resume_generation;
         let mut report = {
             // Peer data must not wake a local-write sync loop.
             let _remote = crate::sync_signal::remote_apply();
@@ -3877,7 +4176,6 @@ pub fn sync_with_peer_opts(
             break;
         }
         let receipt = link.push(&page)?;
-        mark_page_held_by(me.config_dir, &page, link.peer_id());
         if settings.categories.attachments {
             for missing in receipt.missing_blobs {
                 let mut offset = missing.offset;
@@ -3946,6 +4244,12 @@ pub fn sync_with_peer_opts(
                 }
             }
         }
+        mark_delivered(
+            me.config_dir,
+            &page_item_keys(&page.delta),
+            page.next.items,
+            link.peer_id(),
+        );
         pushed += 1;
         cursors.pushed = page.next;
         if peer_caps.memory_docs && !page.more {

@@ -17,6 +17,7 @@ const basePage = (overrides: Partial<WakeWordPage> = {}): WakeWordPage => ({
   allowInGames: false,
   gameMuted: false,
   listeningActive: false,
+  available: true,
   defaultPhrases: ["hey loadout", "hey grok"],
   defaultStop: ["stop listening", "that's enough", "cancel"],
   privacy:
@@ -27,6 +28,14 @@ const basePage = (overrides: Partial<WakeWordPage> = {}): WakeWordPage => ({
 describe("MicPrivacyIndicator", () => {
   it("stays hidden when wake listening is off", async () => {
     const poll = vi.fn().mockResolvedValue(basePage({ phase: "off" }));
+    const { container } = render(<MicPrivacyIndicator poll={poll} />);
+    await act(async () => {});
+    expect(poll).toHaveBeenCalled();
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("stays hidden when no wake detector is installed", async () => {
+    const poll = vi.fn().mockResolvedValue(basePage({ phase: "armed", available: false }));
     const { container } = render(<MicPrivacyIndicator poll={poll} />);
     await act(async () => {});
     expect(poll).toHaveBeenCalled();

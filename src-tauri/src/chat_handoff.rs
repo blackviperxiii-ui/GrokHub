@@ -143,6 +143,8 @@ fn names_next(next: &str, text: &str, typed: &str) -> bool {
     typed == next || text == next || text.ends_with(&format!("\n{next}"))
 }
 
+/// `without_handoff` in nyx-agent's session.rs reads this shape back to hide
+/// it from the transcript.
 fn context_block(handoff: &Handoff) -> String {
     let mut lines = vec![
         "Finished task".to_string(),
@@ -401,6 +403,24 @@ mod tests {
         assert!(!handoff.used);
         let turn = with_context(&dir, id, "then deploy", "then deploy");
         assert!(turn.contains("first job done"), "{turn}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reopened_queued_message_shows_only_what_was_typed() {
+        let dir = scratch();
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
+        let id = "shell-handoff-shown";
+        crate::agent::save_bench_exchange(id, "/home/user", "ship the package", "built").unwrap();
+        note_handoff(&dir, id, "then deploy").unwrap();
+        let turn = with_context(&dir, id, "then deploy", "then deploy");
+        assert!(turn.starts_with("Finished task\n"), "{turn}");
+        crate::agent::save_bench_exchange(id, "/home/user", &turn, "deployed").unwrap();
+
+        let shown = crate::history::load(&dir, id, 10).unwrap();
+        assert_eq!(shown.lines[2].text, "then deploy");
+        note_handoff(&dir, id, "tell the team").unwrap();
+        assert_eq!(load_handoff(&dir, id).unwrap().goal, "then deploy");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

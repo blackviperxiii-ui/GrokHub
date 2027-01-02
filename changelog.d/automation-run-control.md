@@ -1,0 +1,5 @@
+- Automations: jobs that run with the app closed can use Home Assistant and Matter and follow your Grok CLI and local retry settings.
+- Automations: opening the app during a background run no longer starts the same job a second time.
+- Halt now holds routines, the Workboard queue, workflows and auto-resume, and a stopped automation is marked stopped and keeps the change it was handling.
+- Automations: scheduled jobs follow daylight saving and time zone changes while the app sits in the tray.
+- Linux: background services installed from the AppImage keep working after the app closes.

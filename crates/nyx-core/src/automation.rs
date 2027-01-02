@@ -180,10 +180,24 @@ pub fn mark_automation_stopped(mut a: Automation) -> Automation {
     a
 }
 
+/// Notes why the job's last check failed, or clears that note with `None`.
+/// The run outcome stays: a check may fail on purpose, so this raises no
+/// alert. A failed run's own error is kept.
+pub fn note_check_failure(mut a: Automation, why: Option<&str>) -> Automation {
+    if !a.health.failing() {
+        if a.health.outcome == AutoOutcome::Started {
+            a.health.outcome = AutoOutcome::None;
+        }
+        a.health.error = why.map(clip_error).unwrap_or_default();
+    }
+    a
+}
+
 /// Red line under a job on Automations. `None` while healthy.
 pub fn automation_health_line(a: &Automation) -> Option<String> {
     if !a.health.failing() {
-        return None;
+        return (!a.health.error.is_empty())
+            .then(|| format!("Last check failed — {}", a.health.error));
     }
     let why = if a.health.error.is_empty() {
         "Run failed"
@@ -471,6 +485,7 @@ pub fn mark_automation_ran(mut a: Automation, now_ms: u64) -> Automation {
     a.last_run = Some(now_ms);
     a.run_count = a.run_count.saturating_add(1);
     a.health.outcome = AutoOutcome::Started;
+    a.health.error.clear();
     a.lifecycle = crate::automation_wait::AutoLifecycle::started();
     if a.schedule == "once" {
         a.enabled = false;
@@ -508,25 +523,30 @@ pub fn chat_may_save_automation(user: &str, assistant: &str) -> bool {
     user_asked_to_schedule(user) && parse_nl_automation(assistant).is_some()
 }
 
+/// Reads a schedule from words. A time or interval that can't be read falls
+/// back to 9:00 or 15 minutes, so jobs saved that way still read.
 pub fn parse_nl_automation(text: &str) -> Option<Automation> {
-    let text = bound_scan(text);
+    parse_schedule(&bound_scan(text), false)
+}
+
+/// [`parse_nl_automation`] for words about to be saved: `None` when the time
+/// or interval can't be read, or the interval is one a heartbeat can't keep.
+pub fn parse_nl_automation_strict(text: &str) -> Option<Automation> {
+    parse_schedule(&bound_scan(text), true)
+}
+
+fn parse_schedule(text: &str, strict: bool) -> Option<Automation> {
     let t = text.trim();
     if t.is_empty() {
         return None;
     }
     if let Some(rest) = t.to_ascii_lowercase().find("heartbeat every ") {
         let after = &t[rest + "heartbeat every ".len()..];
-        let mins: u32 = after
-            .split_whitespace()
-            .next()
-            .and_then(|s| {
-                s.trim_end_matches("mins")
-                    .trim_end_matches("min")
-                    .parse()
-                    .ok()
-            })
-            .unwrap_or(15)
-            .max(1);
+        let mins = match read_interval(after) {
+            Some((mins, _)) if !strict || (1..=HEARTBEAT_MAX_MIN).contains(&mins) => mins.max(1),
+            _ if strict => return None,
+            _ => 15,
+        };
         let name = t
             .replace("heartbeat every ", "")
             .replace("Heartbeat every ", "");
@@ -563,17 +583,11 @@ pub fn parse_nl_automation(text: &str) -> Option<Automation> {
     };
     let idx = lower.find(needle)?;
     let clock_src = &t[idx + needle.len()..];
-    let mut toks = clock_src.split_whitespace();
-    let first = toks.next().unwrap_or("9:00");
-    // "9 pm" splits into two words; "9pm" does not.
-    let (hh, mm) = match toks.next().filter(|s| {
-        let half = s.trim_end_matches(',');
-        half.eq_ignore_ascii_case("am") || half.eq_ignore_ascii_case("pm")
-    }) {
-        Some(half) => parse_clock_token(&format!("{first}{half}")),
-        None => parse_clock_token(first),
-    }
-    .unwrap_or((9, 0));
+    let (hh, mm) = match read_clock(clock_src) {
+        Some((at, _)) => at,
+        None if strict => return None,
+        None => (9, 0),
+    };
     let clock = format!("{hh:02}:{mm:02}");
     Some(Automation {
         last_reply: String::new(),
@@ -596,11 +610,196 @@ pub fn parse_nl_automation(text: &str) -> Option<Automation> {
     })
 }
 
+/// A schedule word without the punctuation around it.
+fn bare(word: &str) -> String {
+    word.trim_end_matches([',', ';', ':', '.', '!', '?', ')'])
+        .trim_start_matches('(')
+        .to_lowercase()
+}
+
+/// Minutes in one of `unit`.
+fn unit_minutes(unit: &str) -> Option<u32> {
+    match unit {
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(1),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(60),
+        "d" | "day" | "days" => Some(24 * 60),
+        _ => None,
+    }
+}
+
+/// A unit a heartbeat can't keep, so "30 seconds" is never read as minutes.
+fn other_unit(unit: &str) -> bool {
+    matches!(
+        unit,
+        "s" | "sec"
+            | "secs"
+            | "second"
+            | "seconds"
+            | "w"
+            | "wk"
+            | "wks"
+            | "week"
+            | "weeks"
+            | "month"
+            | "months"
+    )
+}
+
+fn count_word(word: &str) -> Option<f64> {
+    const WORDS: [&str; 12] = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+        "twelve",
+    ];
+    if let Some(at) = WORDS.iter().position(|w| *w == word) {
+        return Some((at + 1) as f64);
+    }
+    match word {
+        "a" | "an" => Some(1.0),
+        "fifteen" => Some(15.0),
+        "twenty" => Some(20.0),
+        "thirty" => Some(30.0),
+        _ if word.starts_with(|c: char| c.is_ascii_digit()) => word.parse().ok(),
+        _ => None,
+    }
+}
+
+/// "90", "2h", "1h30m": minutes, and whether a unit was named.
+fn joined_interval(word: &str) -> Option<(f64, bool)> {
+    let mut rest = word;
+    let mut total = 0.0;
+    loop {
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let count: f64 = rest[..end].parse().ok()?;
+        rest = &rest[end..];
+        if rest.is_empty() {
+            return (total == 0.0).then_some((count, false));
+        }
+        let end = rest
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        total += count * f64::from(unit_minutes(rest[..end].trim_start_matches('-'))?);
+        rest = &rest[end..];
+        if rest.is_empty() {
+            return Some((total, true));
+        }
+    }
+}
+
+/// One count and unit at the start of `words`: its minutes and words used.
+fn interval_part(words: &[String]) -> Option<(f64, usize)> {
+    let first = words.first()?.as_str();
+    let second = words.get(1).map_or("", String::as_str);
+    match (first, second) {
+        ("half", "hour") => return Some((30.0, 2)),
+        ("half", "an") if words.get(2).is_some_and(|w| w == "hour") => return Some((30.0, 3)),
+        ("half-hour", _) => return Some((30.0, 1)),
+        ("quarter", "hour") => return Some((15.0, 2)),
+        ("minute" | "hour" | "day", _) => return Some((f64::from(unit_minutes(first)?), 1)),
+        _ => {}
+    }
+    if other_unit(second) {
+        return None;
+    }
+    if let Some((count, unit)) = count_word(first).zip(unit_minutes(second)) {
+        return Some((count * f64::from(unit), 2));
+    }
+    joined_interval(first).map(|(mins, _)| (mins, 1))
+}
+
+/// The interval after "heartbeat every": its minutes and how many words say
+/// it. A bare number is minutes.
+fn read_interval(after: &str) -> Option<(u32, usize)> {
+    let raw: Vec<&str> = after.split_whitespace().take(8).collect();
+    let words: Vec<String> = raw.iter().map(|w| bare(w)).collect();
+    let (mut total, mut used) = interval_part(&words)?;
+    let closed = |n: usize| raw[n - 1].ends_with([',', ';', ':', '.']);
+    // "1 hour 30 minutes", "1 hour and 30 min".
+    while !closed(used) && total >= 60.0 {
+        let skip = usize::from(words.get(used).is_some_and(|w| w == "and"));
+        let rest = &words[used + skip..];
+        let named = match rest.first() {
+            Some(w) if w.starts_with(|c: char| c.is_ascii_digit()) => {
+                joined_interval(w).is_some_and(|(_, unit)| unit)
+                    || rest.get(1).is_some_and(|u| unit_minutes(u).is_some())
+            }
+            _ => false,
+        };
+        match interval_part(rest).filter(|_| named) {
+            Some((more, n)) => {
+                total += more;
+                used += skip + n;
+            }
+            None => break,
+        }
+    }
+    Some((total.round() as u32, used))
+}
+
+/// "am" or "pm", however it is dotted.
+fn half_word(word: &str) -> Option<&'static str> {
+    match word {
+        "am" | "a.m" => Some("am"),
+        "pm" | "p.m" => Some("pm"),
+        _ => None,
+    }
+}
+
+/// The clock time after "every day at", and how many words say it.
+fn read_clock(after: &str) -> Option<((u32, u32), usize)> {
+    let raw: Vec<&str> = after.split_whitespace().take(6).collect();
+    let words: Vec<String> = raw.iter().map(|w| bare(w)).collect();
+    let first = words.first()?.as_str();
+    let (mut hour, minute) = parse_clock_token(first)?;
+    if !first.starts_with(|c: char| c.is_ascii_digit()) {
+        return Some(((hour, minute), 1));
+    }
+    let mut used = 1;
+    let mut has_half = first.ends_with(|c: char| c.is_alphabetic());
+    let open = |n: usize| !raw[n - 1].ends_with([',', ';', ':']);
+    let next = |n: usize| {
+        if open(n) {
+            words.get(n).map_or("", String::as_str)
+        } else {
+            ""
+        }
+    };
+    if !has_half {
+        if matches!(next(used), "o'clock" | "o’clock" | "oclock") {
+            used += 1;
+        }
+        if let Some(half) = half_word(next(used)) {
+            hour = parse_clock_token(&format!("{hour}{half}"))?.0;
+            has_half = true;
+            used += 1;
+        }
+    }
+    if !has_half && (1..=12).contains(&hour) {
+        let part = match (next(used), next(used + 1), next(used + 2)) {
+            ("in", "the", part @ ("morning" | "afternoon" | "evening")) => Some((part, 3)),
+            ("at", "night", _) => Some(("night", 2)),
+            _ => None,
+        };
+        if let Some((part, n)) = part {
+            hour = match part {
+                "morning" => hour % 12,
+                "night" if hour == 12 => 0,
+                "night" if hour < 5 => hour,
+                _ => hour % 12 + 12,
+            };
+            used += n;
+        }
+    }
+    Some(((hour, minute), used))
+}
+
 /// The page label for a clock job: the ask with the schedule words taken out, so a row
 /// reads "summarize the workboard", not "9, summarize the workboard".
 fn schedule_name(before: &str, after_needle: &str) -> String {
     let tail = after_needle
         .split_whitespace()
+        .skip(read_clock(after_needle).map_or(0, |(_, used)| used))
         .skip_while(|w| {
             let w = w.trim_end_matches(',').to_ascii_lowercase();
             w == "am" || w == "pm" || parse_clock_token(&w).is_some()
@@ -635,7 +834,9 @@ pub fn describe_automation(a: &Automation) -> Option<String> {
         let ask = if ask.is_empty() { a.name.trim() } else { ask };
         return Some(format!("{when} {ask}").trim().to_string());
     };
-    if describe_when(&parsed).as_deref() == Some(when.as_str()) {
+    if describe_when(&parsed).as_deref() == Some(when.as_str())
+        && parse_nl_automation_strict(ask).is_some()
+    {
         return Some(ask.to_string());
     }
     // The words say another schedule than the job keeps (it was changed in the
@@ -652,7 +853,7 @@ fn describe_when(a: &Automation) -> Option<String> {
     if a.schedule == "heartbeat" {
         return Some(format!(
             "heartbeat every {} min",
-            a.heartbeat_every_min.max(1)
+            a.heartbeat_every_min.clamp(1, HEARTBEAT_MAX_MIN)
         ));
     }
     let word = match a.schedule.as_str() {
@@ -684,23 +885,11 @@ fn short_clock(tod_min: u32) -> String {
 
 /// A heartbeat's name keeps its interval ("30 min check the build"); the ask is the rest.
 fn drop_interval(name: &str) -> String {
-    let mut words = name.split_whitespace().peekable();
-    let interval = |w: &&str| {
-        w.trim_end_matches("mins")
-            .trim_end_matches("min")
-            .parse::<u32>()
-            .is_ok()
-    };
-    if words.peek().is_some_and(interval) {
-        words.next();
-        if words
-            .peek()
-            .is_some_and(|w| matches!(*w, "min" | "mins" | "minutes"))
-        {
-            words.next();
-        }
-    }
-    words.collect::<Vec<_>>().join(" ")
+    let used = read_interval(name).map_or(0, |(_, used)| used);
+    name.split_whitespace()
+        .skip(used)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Which scheduler owns a scheduling ask.
@@ -893,15 +1082,19 @@ pub fn format_ampm(tod_min: u32) -> String {
     format!("{h12}:{m:02} {half}")
 }
 
-/// `9`, `9:30`, `9pm`, `9:30 pm`, `21:00` — the hour a night job is asked for.
+/// `9`, `9:30`, `9pm`, `9:30 pm`, `21:00`, `6p.m.`, `noon` — the hour a night
+/// job is asked for.
 pub fn parse_clock_token(tok: &str) -> Option<(u32, u32)> {
-    let t = tok.trim().trim_end_matches(',').to_ascii_lowercase();
-    if t.is_empty() {
-        return None;
+    let t = bare(tok.trim());
+    match t.as_str() {
+        "" => return None,
+        "noon" | "midday" => return Some((12, 0)),
+        "midnight" => return Some((0, 0)),
+        _ => {}
     }
-    let (body, half) = if let Some(rest) = t.strip_suffix("pm") {
+    let (body, half) = if let Some(rest) = t.strip_suffix("pm").or_else(|| t.strip_suffix("p.m")) {
         (rest.trim(), Some(true))
-    } else if let Some(rest) = t.strip_suffix("am") {
+    } else if let Some(rest) = t.strip_suffix("am").or_else(|| t.strip_suffix("a.m")) {
         (rest.trim(), Some(false))
     } else {
         (t.as_str(), None)
@@ -1901,5 +2094,37 @@ mod tests {
         let mut twice = job("t");
         twice.times = vec!["07:00".into(), "19:00".into()];
         assert_eq!(describe_automation(&twice), None);
+    }
+
+    #[test]
+    fn typed_schedules_keep_their_units_and_named_times() {
+        let every = |when: &str| {
+            parse_nl_automation(&format!("heartbeat every {when} check the build"))
+                .expect(when)
+                .heartbeat_every_min
+        };
+        assert_eq!(every("2 hours"), 120);
+        assert_eq!(every("2h"), 120);
+        assert_eq!(every("3hrs,"), 180);
+        assert_eq!(every("60,"), 60);
+        assert_eq!(every("45 minutes:"), 45);
+        assert_eq!(every("hour"), 60);
+        assert_eq!(every("1.5 hours"), 90);
+        assert_eq!(every("1h30m"), 90);
+        assert_eq!(every("1 hour 30 minutes"), 90);
+        assert_eq!(every("1 day"), 1440);
+        let at = |when: &str| {
+            let a =
+                parse_nl_automation(&format!("every day at {when} check the build")).expect(when);
+            (a.time, a.name)
+        };
+        let want = |t: &str| (t.to_string(), "check the build".to_string());
+        assert_eq!(at("noon"), want("12:00"));
+        assert_eq!(at("midnight,"), want("00:00"));
+        assert_eq!(at("6:30p.m."), want("18:30"));
+        assert_eq!(at("7 a.m.,"), want("07:00"));
+        assert_eq!(at("9:15:"), want("09:15"));
+        assert_eq!(at("8 o'clock"), want("08:00"));
+        assert_eq!(at("6 in the evening"), want("18:00"));
     }
 }

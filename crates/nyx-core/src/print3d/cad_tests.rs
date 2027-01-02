@@ -809,3 +809,203 @@ fn live_build123d_bracket_loop_exports_step_and_watertight_3mf() {
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+#[cfg(unix)]
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_older_openscad_runs_without_the_backend_option() {
+    let dir = temp_dir("old-scad");
+    let scad = dir.join("part.scad");
+    fs::write(&scad, "cube(10);\n").unwrap();
+    let seen = dir.join("seen");
+    let bin = dir.join("openscad");
+    script(
+        &bin,
+        &format!(
+            "case \"$1\" in\n--version) echo 'OpenSCAD version 2021.01' >&2; exit 0;;\n\
+             --help) echo \"Usage: openscad [options] file.scad\"; echo \"  --export-format arg  asciistl or binstl\"; exit 0;;\nesac\n\
+             echo \"$@\" > '{}'\n\
+             case \"$1\" in --backend*) echo \"unrecognised option '$1'\" >&2; exit 1;; esac\n\
+             echo solid > \"$3\"\n",
+            seen.display()
+        ),
+    );
+    let out = dir.join("part.stl");
+    let req = OpenScadRequest {
+        input_scad: scad.clone(),
+        output_path: out.clone(),
+        ..OpenScadRequest::default()
+    };
+    super::cad::compile_openscad(&bin, &req, || false).unwrap();
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap().trim(),
+        format!(
+            "--export-format=binstl -o {} {}",
+            out.display(),
+            scad.display()
+        )
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn openscad_has_a_build_for_macs() {
+    for key in ["macos-aarch64", "macos-x86_64"] {
+        let asset = OPENSCAD.asset_for(key).expect(key);
+        assert_eq!(asset.format, "dmg");
+        assert!(asset.url.ends_with("/OpenSCAD-2026.11-RC1.dmg"));
+    }
+}
+
+fn host(os: super::engines::Os, dir: &Path) -> super::engines::detect::Host {
+    super::engines::detect::Host {
+        os,
+        arm: false,
+        home: Some(dir.join("home")),
+        path: Vec::new(),
+        roots: vec![dir.join("apps")],
+        flatpak: Vec::new(),
+        tools: Some(dir.join("tools")),
+    }
+}
+
+#[test]
+fn openscad_is_found_where_each_system_installs_it() {
+    use super::cad::openscad_in_usual_folders as find;
+    use super::engines::Os;
+    for (os, files, want) in [
+        (
+            Os::Macos,
+            &["apps/OpenSCAD.app/Contents/MacOS/OpenSCAD"][..],
+            "apps/OpenSCAD.app/Contents/MacOS/OpenSCAD",
+        ),
+        (
+            Os::Windows,
+            &["apps/OpenSCAD/openscad.exe", "apps/OpenSCAD/openscad.com"],
+            "apps/OpenSCAD/openscad.com",
+        ),
+        (
+            Os::Windows,
+            &["apps/OpenSCAD (Nightly)/openscad.exe"],
+            "apps/OpenSCAD (Nightly)/openscad.exe",
+        ),
+        (
+            Os::Linux,
+            &["home/.local/bin/OpenSCAD-2026.11-x86_64.AppImage"],
+            "home/.local/bin/OpenSCAD-2026.11-x86_64.AppImage",
+        ),
+        (
+            Os::Linux,
+            &["apps/openscad/bin/openscad"],
+            "apps/openscad/bin/openscad",
+        ),
+    ] {
+        let dir = temp_dir("usual");
+        let other = dir.join("apps/Other/openscad.exe");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, b"").unwrap();
+        assert_eq!(find(&host(os, &dir)), None);
+        for file in files {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"").unwrap();
+        }
+        assert_eq!(find(&host(os, &dir)), Some(dir.join(want)));
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn the_host_drivers_never_swap_in_a_bracket() {
+    let dir = temp_dir("no-swap");
+    let mut worker = spawn_fake_worker(&fake_worker(true, 8000.0, [20.0; 3]));
+    let mut drivers = super::cad::HostCadDrivers {
+        config_dir: dir.join("cfg"),
+        build_volume_mm: TEST_BED_MM,
+        openscad: Some(dir.join("missing-openscad")),
+        worker: &mut worker,
+        blender: None,
+        preview_size: 256,
+        critique: None,
+    };
+    let cfg = CadLoopConfig {
+        prompt: "L-bracket".into(),
+        initial_source: Some("cube(10);".into()),
+        work_dir: dir.join("work"),
+        output_3mf: dir.join("out.3mf"),
+        render_preview: false,
+        ..CadLoopConfig::new(TEST_BED_MM)
+    };
+    let Err(CadLoopError::RepairGateFailed { iterations, .. }) =
+        run_cad_loop(&cfg, &mut drivers, || false)
+    else {
+        panic!("a missing OpenSCAD must fail");
+    };
+    assert_eq!(iterations.len(), 1);
+    assert_eq!(
+        drivers.generate_source(CadBackend::OpenScad, "round phone stand", 1, &[]),
+        Err(super::cad::SOURCE_NEEDED.to_string())
+    );
+    let made = drivers
+        .generate_source(CadBackend::OpenScad, "80x50x40 L-Bracket", 1, &[])
+        .unwrap();
+    assert!(made.contains("width = 80.000;"), "{made}");
+    drop(drivers);
+    worker.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Answers every request with `body` as JSON.
+fn serve_json(body: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let req = read_request(&mut stream);
+            let body = if req.starts_with("GET /object_info ") {
+                body
+            } else {
+                "{}"
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    base
+}
+
+#[test]
+fn only_gen3d_models_with_all_their_nodes_are_supported() {
+    let ids = |body| -> Vec<&str> {
+        super::gen3d::supported_models(&serve_json(body), Duration::from_secs(5))
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect()
+    };
+    assert_eq!(ids(r#"{"KSampler":{"input":{}}}"#), Vec::<&str>::new());
+    assert_eq!(
+        ids(r#"{"TripoSGModelLoader":{},"TripoSGGenerateMesh":{}}"#),
+        Vec::<&str>::new()
+    );
+    assert_eq!(
+        ids(
+            r#"{"SaveMeshSTL":{},"TripoSGModelLoader":{},"TripoSGGenerateMesh":{"input":{}},"Trellis2ModelLoader":{}}"#
+        ),
+        vec!["triposg"]
+    );
+    assert!(matches!(
+        super::gen3d::supported_models("http://10.0.0.5:8188", Duration::from_secs(1)),
+        Err(Gen3dError::InvalidUrl(_))
+    ));
+}

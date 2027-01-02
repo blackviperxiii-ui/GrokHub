@@ -5665,7 +5665,7 @@ mod tests {
         let added = window.send_box(&after, &[&seed.text]);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&config);
-        assert_eq!(seed.conversation_id, "pulse-crash-1");
+        assert_eq!(seed.conversation_id, "shell-pulse-crash-1");
         assert_eq!(
             seed.text,
             format!("Check @file:{} for the crash token", outside.display())

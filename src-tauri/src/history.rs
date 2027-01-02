@@ -254,6 +254,135 @@ pub fn list(config_dir: &Path) -> Vec<ChatRow> {
     marked(found).into_iter().map(|(row, _)| row).collect()
 }
 
+/// Pulse card chats saved before they carried [`PREFIX`].
+const OLD_PULSE_PREFIX: &str = "pulse-";
+const PULSE_PREFIX: &str = "shell-pulse-";
+/// The longest id a browser's chat may have.
+const PULSE_ID_CAP: usize = 64;
+
+/// Pulse card chats deleted in this run: the engine never writes those ids again.
+static GONE_PULSE_CHATS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PULSE_MIGRATION: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The chat a Pulse card opens now: `base`, or the one that took its place
+/// after `base` was deleted.
+pub fn live_pulse_chat(config_dir: &Path, base: &str) -> String {
+    migrate_pulse_chats(config_dir);
+    let _config = ConfigGuard::set(config_dir);
+    let nth = |n: usize| {
+        if n == 1 {
+            return base.to_string();
+        }
+        let tail = format!("__{n}");
+        let mut id = base.to_string();
+        id.truncate(PULSE_ID_CAP - tail.len());
+        id + &tail
+    };
+    let trashed = trashed_ids(config_dir);
+    let gone = GONE_PULSE_CHATS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let live = nyx_agent::list_session_heads()
+        .into_iter()
+        .filter(|head| head.id.starts_with(PULSE_PREFIX) && !trashed.contains(&head.id))
+        .filter_map(|head| {
+            if head.id == base {
+                return Some((1, head.id));
+            }
+            let n: usize = head.id.rsplit_once("__")?.1.parse().ok()?;
+            (n > 1 && nth(n) == head.id).then_some((n, head.id))
+        })
+        .max();
+    if let Some((_, id)) = live {
+        return id;
+    }
+    (1..)
+        .map(nth)
+        .find(|id| !trashed.contains(id) && !gone.contains(id))
+        .unwrap_or_else(|| base.to_string())
+}
+
+/// Gives chats started from Pulse cards before they carried [`PREFIX`] the
+/// id [`crate::pulse::card_chat_id`] mints now, once per run. A chat that
+/// can't move stays where it was and is tried again next launch.
+pub fn migrate_pulse_chats(config_dir: &Path) {
+    let mut done = PULSE_MIGRATION.lock().unwrap_or_else(|e| e.into_inner());
+    if done.iter().any(|dir| dir == config_dir) {
+        return;
+    }
+    done.push(config_dir.to_path_buf());
+    let _config = ConfigGuard::set(config_dir);
+    let mut moved = false;
+    for head in nyx_agent::list_session_heads() {
+        let Some(card) = head.id.strip_prefix(OLD_PULSE_PREFIX) else {
+            continue;
+        };
+        let new = crate::pulse::card_chat_id(card);
+        moved |= nyx_core::mesh_chat::with_session_lock(config_dir, &head.id, || {
+            move_chat(config_dir, &head.id, &new)
+        })
+        .is_ok();
+    }
+    if moved {
+        nyx_agent::notify_history_changed();
+        nyx_core::sync_signal::local_write();
+    }
+}
+
+/// Moves one saved chat, its folder and its side files to the id `new`.
+/// The transcript moves last, so a move cut short finishes on the next try.
+fn move_chat(config_dir: &Path, old: &str, new: &str) -> Result<(), String> {
+    let from = nyx_agent::session_file(old)?;
+    let to = nyx_agent::session_file(new)?;
+    if to.exists() {
+        return Err(format!("{new} is already saved"));
+    }
+    let root = from.parent().ok_or("no sessions folder")?;
+    let err = |e: std::io::Error| e.to_string();
+    let modified = std::fs::metadata(&from)
+        .and_then(|m| m.modified())
+        .map_err(err)?;
+    let raw = std::fs::read(&from).map_err(err)?;
+    let raw = String::from_utf8_lossy(&raw);
+    let (head, rest) = raw
+        .trim_start_matches('\n')
+        .split_once('\n')
+        .ok_or("no session header")?;
+    let mut head: serde_json::Value = serde_json::from_str(head).map_err(|e| e.to_string())?;
+    head["id"] = new.into();
+    if head["title"] == old {
+        head["title"] = new.into();
+    }
+    // Saved messages name files in the chat's folder by their full path.
+    let rest = rest
+        .replace(&format!("sessions/{old}/"), &format!("sessions/{new}/"))
+        .replace(
+            &format!("sessions\\\\{old}\\\\"),
+            &format!("sessions\\\\{new}\\\\"),
+        );
+    let mut moves = vec![(root.join(old), root.join(new))];
+    for side in ["todos.json", "mcp-tasks.json"] {
+        moves.push((
+            root.join(format!("{old}.{side}")),
+            root.join(format!("{new}.{side}")),
+        ));
+    }
+    for (a, b) in moves {
+        if a.exists() && !b.exists() {
+            std::fs::rename(a, b).map_err(err)?;
+        }
+    }
+    crate::turns::move_marks(config_dir, old, new)?;
+    nyx_core::work_file::write_private_atomic(&to, format!("{head}\n{rest}").as_bytes())?;
+    // History sorts by this time.
+    let _ = std::fs::File::options()
+        .write(true)
+        .open(&to)
+        .and_then(|file| file.set_modified(modified));
+    std::fs::remove_file(&from).map_err(err)
+}
+
 /// The project of the chat used last among `rows`, by name. Pins don't count.
 pub fn last_project(rows: Vec<ChatRow>) -> Option<String> {
     rows.into_iter()
@@ -262,10 +391,21 @@ pub fn last_project(rows: Vec<ChatRow>) -> Option<String> {
         .and_then(|row| row.project)
 }
 
-/// Every chat as saved, newest activity first, pins left out of the order.
+/// Chats in Recently deleted: still on disk, but not to be read from.
+pub(crate) fn trashed_ids(config_dir: &Path) -> std::collections::HashSet<String> {
+    crate::chat_tabs::list_deleted(config_dir)
+        .into_iter()
+        .map(|tab| tab.id)
+        .collect()
+}
+
+/// Every chat as saved, newest activity first, pins left out of the order
+/// and chats in Recently deleted left out.
 pub fn all_saved(config_dir: &Path) -> Vec<SessionInfo> {
     let _config = ConfigGuard::set(config_dir);
+    let trashed = trashed_ids(config_dir);
     let mut found = shell_sessions();
+    found.retain(|(row, _)| !trashed.contains(&row.id));
     found.sort_by(|(a, _), (b, _)| b.updated.cmp(&a.updated).then(a.id.cmp(&b.id)));
     found.into_iter().map(|(_, info)| info).collect()
 }
@@ -727,6 +867,14 @@ fn delete_chats(config_dir: &Path, ids: &[String]) -> Deleted {
         }
     }
     nyx_agent::delete_forks_of(&gone);
+    GONE_PULSE_CHATS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(
+            gone.iter()
+                .filter(|id| id.starts_with(PULSE_PREFIX))
+                .cloned(),
+        );
     for id in &gone {
         crate::chat_zoom::forget(config_dir, id);
     }
@@ -3071,5 +3219,107 @@ mod tests {
         for cid in &chat_ids {
             assert!(saved.contains(cid), "missing pin {cid} in {saved:?}");
         }
+    }
+
+    #[test]
+    fn a_pulse_cards_chat_lists_loads_reacts_and_deletes() {
+        let (config, workspace) = (temp_dir("pulse-cfg"), temp_dir("pulse-ws"));
+        let id = crate::pulse::card_chat_id("crash-history");
+        turn(
+            &id,
+            &config,
+            &workspace,
+            Model::new("More.", false),
+            "Tell me more.",
+        );
+        let listed: Vec<String> = list(&config).into_iter().map(|row| row.id).collect();
+        assert_eq!(listed, ["shell-pulse-crash-history"]);
+        let shown = load(&config, &id, LOAD_CAP).expect("load");
+        assert_eq!(shown.lines[0].text, "Tell me more.");
+        let pills = toggle_reaction(&config, &id, "m-1", "👍").expect("react");
+        assert_eq!(pills[0].emoji, "👍");
+        assert_eq!(live_pulse_chat(&config, &id), id);
+
+        // Discussing the card again after a delete opens a chat that saves.
+        crate::chat_tabs::soft_delete_tab(&config, &id, nyx_core::now_ms()).expect("trash");
+        let second = live_pulse_chat(&config, &id);
+        assert_eq!(second, "shell-pulse-crash-history__2");
+        delete(&config, &id).expect("delete");
+        assert!(load(&config, &id, LOAD_CAP).is_err());
+        assert_eq!(live_pulse_chat(&config, &id), second);
+        turn(
+            &second,
+            &config,
+            &workspace,
+            Model::new("Again.", false),
+            "Once more.",
+        );
+        assert_eq!(
+            load(&config, &second, LOAD_CAP).expect("saved").lines[0].text,
+            "Once more."
+        );
+        let _ = std::fs::remove_dir_all(&config);
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn old_pulse_chats_move_under_the_shell_prefix_once() {
+        let config = temp_dir("pulse-migrate");
+        let sessions = config.join("sessions");
+        let attach = sessions.join("pulse-x").join("attach");
+        std::fs::create_dir_all(&attach).expect("attach");
+        std::fs::write(attach.join("a.md"), "notes").expect("file");
+        let line = format!(
+            "read this\nFile a.md is on this computer at {}. Read it yourself. Do not ask for the contents to be pasted.",
+            attach.join("a.md").display()
+        );
+        {
+            let _config = ConfigGuard::set(&config);
+            crate::agent::save_bench_exchange("pulse-x", "/home/user", &line, "Read it.")
+                .expect("save");
+            crate::agent::save_bench_exchange("cabin-1", "/home/user", "hi", "Hello.")
+                .expect("save");
+        }
+        std::fs::write(sessions.join("pulse-x.todos.json"), "[]").expect("todos");
+        crate::turns::note_sent(&config, "pulse-x", "read this", &nyx_core::Typed::nothing())
+            .expect("mark");
+        let file = std::fs::File::options()
+            .write(true)
+            .open(sessions.join("pulse-x.jsonl"))
+            .expect("open");
+        let then = std::time::SystemTime::now() + Duration::from_secs(3600);
+        file.set_modified(then).expect("mtime");
+        drop(file);
+
+        migrate_pulse_chats(&config);
+        migrate_pulse_chats(&config);
+
+        let rows = list(&config);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "shell-pulse-x");
+        assert!(
+            rows[0].updated > nyx_core::now_ms() + 3_000_000,
+            "keeps its time"
+        );
+        let moved = sessions.join("shell-pulse-x").join("attach").join("a.md");
+        assert_eq!(std::fs::read_to_string(&moved).expect("moved"), "notes");
+        let shown = load(&config, "shell-pulse-x", LOAD_CAP).expect("load");
+        assert_eq!(shown.id, "shell-pulse-x");
+        assert!(
+            shown.lines[0].text.contains(&moved.display().to_string()),
+            "{:?}",
+            shown.lines[0]
+        );
+        assert!(sessions.join("shell-pulse-x.todos.json").is_file());
+        assert!(!sessions.join("pulse-x.jsonl").exists());
+        assert!(!sessions.join("pulse-x").exists());
+        assert!(sessions.join("cabin-1.jsonl").is_file());
+        let again: nyx_core::Typed =
+            serde_json::from_value(serde_json::json!("read this")).expect("typed");
+        assert_eq!(
+            crate::turns::typed_in(&config, "shell-pulse-x", &again).as_str(),
+            ""
+        );
+        let _ = std::fs::remove_dir_all(&config);
     }
 }

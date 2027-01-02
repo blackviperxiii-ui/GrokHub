@@ -319,11 +319,17 @@ fn open_store() -> Result<nyx_core::amr::AmrStore, String> {
     Ok(store)
 }
 
-/// Replace a learned line with the user's words.
+/// Replace a learned line, and its copy in chat memory, with the user's words.
 pub fn edit_row(workspace: &Path, id: &str, text: &str) -> Result<Notes, String> {
     let store = open_store()?;
-    nyx_core::amr::edit_node(&store, id, text, nyx_core::now_ms())
-        .map_err(|err| err.to_string())?;
+    let now = nyx_core::now_ms();
+    let old = store.live_node(id);
+    nyx_core::amr::edit_node(&store, id, text, now).map_err(|err| err.to_string())?;
+    if let Some(old) = old {
+        let dir = nyx_agent::perm::config_dir();
+        // The card holds the edit and its old copy stays hidden either way.
+        let _ = nyx_agent::temporal_memory::edit_card(&dir, &old, text.trim(), now);
+    }
     load(workspace)
 }
 
@@ -435,7 +441,25 @@ fn export_name(now_ms: u64) -> String {
 pub fn export_to(dir: &Path) -> Result<String, String> {
     let store = nyx_agent::amr_store();
     let now = nyx_core::now_ms();
-    let text = nyx_core::amr::personal_export(&store, now);
+    let mut text = nyx_core::amr::personal_export(&store, now);
+    let (rows, _) = nyx_core::amr::memory_rows(&store);
+    let listed: Vec<String> = rows
+        .iter()
+        .map(|r| nyx_core::temporal_memory::normalize(&r.text))
+        .collect();
+    let saved: String =
+        nyx_agent::temporal_memory::saved_facts(&nyx_agent::perm::config_dir(), "", now)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(fact, _)| !listed.contains(&nyx_core::temporal_memory::normalize(fact)))
+            .map(|(fact, at)| format!("- {fact} · {at}\n"))
+            .collect();
+    if !saved.is_empty() {
+        if rows.is_empty() {
+            text = text.replacen("\nNothing learned yet.\n", "", 1);
+        }
+        text.push_str(&format!("\n## Saved from chat\n\n{saved}"));
+    }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(export_name(now));
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
@@ -634,13 +658,34 @@ pub fn search(workspace: &Path, query: &str) -> Result<Vec<Hit>, String> {
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    Ok(nyx_agent::search_memory(workspace, query)?
+    let mut hits: Vec<Hit> = nyx_agent::search_memory(workspace, query)?
         .into_iter()
         .map(|hit| Hit {
             scope: hit.scope,
             body: hit.body,
         })
-        .collect())
+        .collect();
+    let dir = nyx_agent::perm::config_dir();
+    let saved = nyx_agent::temporal_memory::saved_facts(&dir, query, nyx_core::now_ms())
+        .unwrap_or_default();
+    for (fact, _) in saved {
+        let body = nyx_core::redact_recall(&fact).0;
+        if !hits.iter().any(|hit| hit.body.trim() == body) {
+            hits.push(Hit {
+                scope: CHAT_MEMORY.into(),
+                body,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// What `/recall` and `/forget` call the facts chat saved with `remember`.
+const CHAT_MEMORY: &str = "chat memory";
+
+/// The learned cards behind `ids`, read before they are forgotten.
+fn cards(store: &nyx_core::amr::AmrStore, ids: &[String]) -> Vec<nyx_core::amr::Node> {
+    ids.iter().filter_map(|id| store.live_node(id)).collect()
 }
 
 /// How many lines a recall or a preview shows before it says "and N more".
@@ -838,6 +883,8 @@ fn dropped_lines(before: &str, after: &str) -> Vec<String> {
 struct ForgetHits {
     /// Learned lines it would tombstone.
     learned: Vec<String>,
+    /// Facts in chat memory it would delete.
+    chat: Vec<String>,
     /// Lines it would drop from the global MEMORY.md.
     global: Vec<String>,
     /// Lines it would drop from the project's MEMORY.md.
@@ -850,19 +897,27 @@ struct ForgetHits {
 /// learned lines come from running the forget on a throwaway copy.
 fn forget_hits(workspace: &Path, topic: &str) -> Result<ForgetHits, String> {
     let mut learned = Vec::new();
+    let mut going = Vec::new();
     if nyx_agent::amr_enabled() {
         let trial = trial()?;
         let gone = trial
             .store
             .forget_matching(topic)
             .map_err(|e| e.to_string())?;
-        let (rows, _) = nyx_core::amr::memory_rows(&nyx_agent::amr_store());
+        let store = nyx_agent::amr_store();
+        going = cards(&store, &gone.forgotten);
+        let (rows, _) = nyx_core::amr::memory_rows(&store);
         for id in &gone.forgotten {
             if let Some(row) = rows.iter().find(|r| &r.id == id) {
                 learned.push(clip(&row.text));
             }
         }
     }
+    let chat =
+        nyx_agent::temporal_memory::facts_about(&nyx_agent::perm::config_dir(), topic, &going)?
+            .iter()
+            .map(|fact| clip(&nyx_core::redact_recall(fact).0))
+            .collect();
     let before = global_notes()?;
     let after = nyx_core::forget_topic(&before, topic);
     let global = before
@@ -877,6 +932,7 @@ fn forget_hits(workspace: &Path, topic: &str) -> Result<ForgetHits, String> {
         .collect();
     Ok(ForgetHits {
         learned,
+        chat,
         global,
         project,
         session,
@@ -912,6 +968,7 @@ pub fn forget_plan(workspace: &Path, topic: Option<&str>) -> Result<Plan, String
     };
     let hits = forget_hits(workspace, topic)?;
     if hits.learned.is_empty()
+        && hits.chat.is_empty()
         && hits.global.is_empty()
         && hits.project.is_empty()
         && hits.session.is_empty()
@@ -925,6 +982,7 @@ pub fn forget_plan(workspace: &Path, topic: Option<&str>) -> Result<Plan, String
         .iter()
         .map(|l| format!("learned: {l}"))
         .collect();
+    all.extend(hits.chat.iter().map(|l| format!("{CHAT_MEMORY}: {l}")));
     all.extend(hits.global.iter().map(|l| format!("MEMORY.md: {l}")));
     all.extend(
         hits.project
@@ -941,7 +999,8 @@ pub fn forget_plan(workspace: &Path, topic: Option<&str>) -> Result<Plan, String
 /// `/forget [topic] --yes`. Learned lines get a tombstone and the topic's
 /// lines leave the global MEMORY.md, the cabin's own pair of steps, and they
 /// leave the project's MEMORY.md too, where `/remember` files a line, and
-/// session memory, where a chat's own words go before it compacts. With no
+/// session memory, where a chat's own words go before it compacts. Facts in
+/// chat memory on the topic, or copied from those lines, are deleted. With no
 /// topic the global file is emptied.
 pub fn forget(workspace: &Path, topic: Option<&str>) -> Result<String, String> {
     let path = nyx_agent::global_memory_path();
@@ -964,13 +1023,19 @@ pub fn forget(workspace: &Path, topic: Option<&str>) -> Result<String, String> {
     let local = nyx_agent::workspace_memory_path(workspace);
     let local_before = read(&local)?;
     let (local_after, local_gone) = without_topic(&local_before, topic);
+    let dir = nyx_agent::perm::config_dir();
+    nyx_agent::temporal_memory::facts_about(&dir, topic, &[])?;
     // Session memory reads all its files before it writes any, so one it
     // can't read also stops the command here with nothing changed.
     let session_gone = nyx_agent::forget_session_topic(&held, topic)?;
     let mut parts = Vec::new();
+    let mut going = Vec::new();
     if nyx_agent::amr_enabled() {
         let store = open_store()?;
+        let mut live = store.live_from_source("").0;
         let done = store.forget_matching(topic).map_err(|e| e.to_string())?;
+        live.retain(|node| done.forgotten.contains(&node.id));
+        going = live;
         let n = done.forgotten.len();
         parts.push(format!(
             "{n} {} in the memory repo",
@@ -979,6 +1044,11 @@ pub fn forget(workspace: &Path, topic: Option<&str>) -> Result<String, String> {
         if done.locked > 0 {
             parts.push(format!("{} private not checked", done.locked));
         }
+    }
+    let chat_gone = nyx_agent::temporal_memory::forget_topic(&dir, topic, &going)?;
+    if chat_gone > 0 {
+        let noun = if chat_gone == 1 { "fact" } else { "facts" };
+        parts.push(format!("{chat_gone} {noun} in {CHAT_MEMORY}"));
     }
     let after = nyx_core::forget_topic(&before, topic);
     // Kept in the same record session memory keeps, before the lines leave:
@@ -2008,6 +2078,91 @@ mod tests {
         );
     }
 
+    fn temporal_fact(text: &str, topic: Option<&str>, explicit: bool) {
+        let mut draft = nyx_core::temporal_memory::Draft::new(text, vec!["chat:shell-t#1".into()]);
+        draft.topic = topic.map(str::to_string);
+        draft.explicit = explicit;
+        nyx_core::temporal_memory::Store::at(&nyx_agent::perm::config_dir())
+            .remember(draft, nyx_core::now_ms() as i64 - 60_000)
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn personal_changes_carry_over_to_the_chat_copy_of_a_card() {
+        let d = dirs("temporal-card");
+        let store = open_store().unwrap();
+        nyx_core::amr::upsert_personal_slot(
+            &store,
+            PersonalGroup::Likes,
+            "answer_style",
+            "Prefers direct answers first.",
+            0.85,
+            "reflect:dialogue:shell-t",
+            nyx_core::now_ms(),
+        )
+        .unwrap();
+        temporal_fact(
+            "Prefers direct answers first.",
+            Some("user:answer_style"),
+            false,
+        );
+        let id = nyx_core::amr::personal_slot_id("answer_style");
+        let injected =
+            |q: &str| nyx_agent::first_turn_injection(&d.workspace, q).unwrap_or_default();
+        let old = "Prefers direct answers first.";
+        assert!(injected("direct answers").contains(old));
+
+        forget_row(&d.workspace, &id).unwrap();
+        assert!(!injected("direct answers").contains(old));
+        undo_forget_row(&d.workspace, &id).unwrap();
+        assert!(injected("direct answers").contains(old));
+        pause_row(&d.workspace, &id, true).unwrap();
+        assert!(!injected("direct answers").contains(old));
+        pause_row(&d.workspace, &id, false).unwrap();
+        assert!(injected("direct answers").contains(old));
+
+        let new = "Likes detailed answers with examples";
+        edit_row(&d.workspace, &id, new).unwrap();
+        let after = injected("answers");
+        assert!(after.contains(&format!("]: {new}")), "{after}");
+        assert!(!after.contains(old), "{after}");
+    }
+
+    #[test]
+    fn remembered_chat_facts_are_recalled_exported_and_forgotten() {
+        let d = dirs("temporal-slash");
+        temporal_fact("The user grows orchids", None, true);
+        temporal_fact("The user plays chess", None, true);
+
+        assert_eq!(
+            recall(&d.workspace, "orchids").unwrap(),
+            "Recalled for orchids\n- chat memory: The user grows orchids"
+        );
+        let path = export_to(&d.workspace.join("downloads")).unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("\n## Saved from chat\n\n"), "{text}");
+        assert!(text.contains("- The user grows orchids · "), "{text}");
+        assert!(!text.contains("Nothing learned yet."), "{text}");
+
+        assert_eq!(
+            forget_plan(&d.workspace, Some("orchids")).unwrap(),
+            Plan::Ask("Forget orchids? These go:\n- chat memory: The user grows orchids".into())
+        );
+        assert_eq!(
+            forget(&d.workspace, Some("orchids")).unwrap(),
+            "Forgot orchids: 0 notes in the memory repo, 1 fact in chat memory"
+        );
+        assert_eq!(
+            recall(&d.workspace, "orchids").unwrap(),
+            "Nothing in memory matches orchids."
+        );
+        assert_eq!(
+            recall(&d.workspace, "chess").unwrap(),
+            "Recalled for chess\n- chat memory: The user plays chess"
+        );
+    }
+
     #[test]
     fn personal_wipe_removes_temporal_memories_and_their_summaries() {
         use nyx_core::temporal_memory::{Draft, Query, Store};
@@ -2872,10 +3027,10 @@ mod tests {
         let done = reflect_with(&dir, Some("shell-scratch-a-b"), || None).unwrap();
         assert_eq!(done.status, "Scratch — no reflect");
         assert!(done.diff.is_empty());
-        // The notes backend (an app.json with no memory_backend) and a
+        // The notes backend (memory_backend "legacy") and a
         // scratch last chat: Reflect still reads every other chat, and the
         // fact shows on Personal.
-        std::fs::write(dir.join("app.json"), "{}").unwrap();
+        std::fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         said("shell-scratch-c-d", "I live on Mars");
         said("shell-b", "I play after the kids are in bed");
         let mut saved = crate::settings::load(&dir);
