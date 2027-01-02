@@ -587,7 +587,7 @@ pub(super) fn build_step_request(
         && !notion_connected
         && crate::tools::board_cards::names_board_card(user_text)
     {
-        history.push(cabin_note(crate::tools::board_cards::NO_BOARD));
+        history.push(cabin_note(crate::tools::board_cards::NO_BOARD_PREPARE_NOTE));
     }
     if state.turns == 1 {
         if let Some(ask) = board_ask.as_ref() {

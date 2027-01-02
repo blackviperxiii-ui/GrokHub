@@ -13930,12 +13930,43 @@ fn no_board_does_not_narrow_the_first_request() {
     assert_ne!(lists[0], vec!["board_cards".to_string()]);
     let noted = history.iter().any(|item| match item {
         InputItem::Message { content, .. } => content.iter().any(|part| match part {
-            ContentPart::InputText(text) => text.contains(crate::tools::board_cards::NO_BOARD),
+            ContentPart::InputText(text) => {
+                text.contains(crate::tools::board_cards::NO_BOARD_PREPARE_NOTE)
+            }
             _ => false,
         }),
         _ => false,
     });
     assert!(noted, "expected a cabin note that no board is configured");
+}
+
+#[test]
+fn no_board_prepare_note_tells_model_to_call_board_cards_for_local_cards() {
+    let _board = crate::tools::board_cards::BoardForTests::set(None);
+    let (_lists, _, history) = code_goal_script(
+        "you have a card in the notion command center",
+        vec![ScriptTurn::text("Checking local cards.")],
+    );
+    let note = history
+        .iter()
+        .find_map(|item| match item {
+            InputItem::Message { content, .. } => content.iter().find_map(|part| match part {
+                ContentPart::InputText(text)
+                    if text.contains(crate::tools::board_cards::NO_BOARD_PREPARE_NOTE) =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("expected first-turn no-board cabin note");
+    assert!(note.contains("board_cards"), "{note}");
+    assert!(note.to_ascii_lowercase().contains("local cards"), "{note}");
+    assert!(
+        note.to_ascii_lowercase().contains("without notion"),
+        "{note}"
+    );
 }
 
 #[test]
