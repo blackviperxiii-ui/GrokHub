@@ -48,6 +48,20 @@ pub(crate) fn set_lan_listeners_in(
             let _ = share.stop_listener();
         }
     }
+    #[cfg(desktop)]
+    if allow {
+        let rebind_share = || share.map_or(Ok(()), hub_share::HubShare::rebind);
+        // Sharing goes first: its listener can move back at once.
+        let moved =
+            rebind_share().and_then(|()| companions.map_or(Ok(()), companions::Companions::rebind));
+        if let Err(e) = moved {
+            nyx_core::fleet_lan::set_lan_bind_allowed(config_dir, false)?;
+            if let Err(back) = rebind_share() {
+                eprintln!("hub: {back}");
+            }
+            return Err(e);
+        }
+    }
     Ok(allow)
 }
 
@@ -633,4 +647,160 @@ pub(crate) async fn confirm_share_pair(
 ) -> Result<Option<hub_share::PendingPairView>, String> {
     let share = Arc::clone(&share);
     off_main(move || share.confirm_pending_pair(&session_id, accept)).await?
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fleet-lan-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn free_port() -> u16 {
+        TcpListener::bind((LOCAL, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn answers(ip: IpAddr, port: u16) -> bool {
+        TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_secs(5)).is_ok()
+    }
+
+    fn pair_companion(ip: IpAddr, port: u16, code: &str) -> String {
+        let body = format!(r#"{{"code":"{code}","id":"desk","name":"Desk","platform":"linux"}}"#);
+        let mut s = TcpStream::connect((ip, port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "POST /node/v1/pair HTTP/1.0\r\nHost: {ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn turning_lan_on_opens_running_listeners_and_keeps_their_codes() {
+        // A computer with no network has no other address to try.
+        let Some(lan) = crate::remote::lan_ip() else {
+            return;
+        };
+        let dir = temp("on");
+        let share = hub_share::HubShare::following_lan_setting(&dir, free_port());
+        let companions = companions::Companions::following_lan_setting(&dir, free_port());
+        let shared = share.start().unwrap();
+        let hosted = companions.start().unwrap();
+        assert!(!shared.code.is_empty() && !hosted.code.is_empty());
+        assert!(answers(LOCAL, shared.port) && answers(LOCAL, hosted.port));
+        assert!(!answers(lan, shared.port) && !answers(lan, hosted.port));
+
+        assert!(set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)).unwrap());
+
+        assert!(answers(lan, shared.port), "sharing stayed on loopback");
+        assert!(answers(lan, hosted.port), "companions stayed on loopback");
+        let now = share.view();
+        assert_eq!(
+            (now.on, now.port, &now.code),
+            (true, shared.port, &shared.code)
+        );
+        assert_eq!(
+            share.mesh_endpoint().map(|(port, _)| port),
+            Some(shared.port)
+        );
+        let now = companions.view();
+        assert_eq!(
+            (now.on, now.port, &now.code),
+            (true, hosted.port, &hosted.code)
+        );
+
+        // Asking again changes nothing.
+        assert!(set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)).unwrap());
+        let out = pair_companion(lan, hosted.port, &hosted.code);
+        assert!(out.contains(" 200 "), "{out}");
+        let (status, out) = hub_share::HubShare::pair_for_test(shared.port, &shared.code, "Peer");
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(share.view().peers[0].name, "Peer");
+
+        set_lan_listeners_in(&dir, false, None, Some(&share), Some(&companions)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turning_lan_on_leaves_stopped_listeners_off() {
+        let dir = temp("off");
+        let (share_port, host_port) = (free_port(), free_port());
+        let share = hub_share::HubShare::following_lan_setting(&dir, share_port);
+        let companions = companions::Companions::following_lan_setting(&dir, host_port);
+        let lan = crate::remote::lan_ip().unwrap_or(LOCAL);
+
+        set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)).unwrap();
+        assert!(!share.view().on && !companions.view().on);
+        assert!(!answers(lan, share_port) && !answers(lan, host_port));
+
+        set_lan_listeners_in(&dir, false, None, Some(&share), Some(&companions)).unwrap();
+        share.start().unwrap();
+        companions.start().unwrap();
+        share.stop();
+        companions.stop().unwrap();
+
+        set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)).unwrap();
+        assert!(!share.view().on && !companions.view().on);
+        assert!(!answers(lan, share_port) && !answers(lan, host_port));
+
+        assert_eq!(share.start().unwrap().port, share_port);
+        assert!(
+            answers(lan, share_port),
+            "the next start listens on the network"
+        );
+        share.stop_listener();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Linux refuses `0.0.0.0` while another socket holds the port on one address.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_taken_port_leaves_lan_off_and_both_listeners_running() {
+        let Some(lan) = crate::remote::lan_ip() else {
+            return;
+        };
+        let dir = temp("taken");
+        let share = hub_share::HubShare::following_lan_setting(&dir, free_port());
+        let companions = companions::Companions::following_lan_setting(&dir, free_port());
+        let shared = share.start().unwrap();
+        let hosted = companions.start().unwrap();
+        let taken = TcpListener::bind((lan, hosted.port)).unwrap();
+
+        assert_eq!(
+            set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)),
+            Err(format!(
+                "Companions could not open port {} on this computer's network.",
+                hosted.port
+            ))
+        );
+        assert!(!nyx_core::fleet_lan::lan_bind_allowed(&dir));
+        assert!(answers(LOCAL, shared.port) && answers(LOCAL, hosted.port));
+        assert!(!answers(lan, shared.port));
+        assert_eq!(share.view().code, shared.code);
+        assert_eq!(companions.view().code, hosted.code);
+
+        drop(taken);
+        assert!(set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)).unwrap());
+        assert!(answers(lan, shared.port) && answers(lan, hosted.port));
+        set_lan_listeners_in(&dir, false, None, Some(&share), Some(&companions)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

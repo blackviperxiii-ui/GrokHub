@@ -7,7 +7,7 @@ post_install() {
   Nyx Agent (desktop app)
 
   Run:    nyx-agent
-  Hub:    nyx-hub (systemctl --user enable --now nyx-hub)
+  Fleet:  nyx-agent --install-fleet-service (keeps paired computers connected with the app closed)
   Menu:   Applications → Nyx Agent
   Sign-in: first launch Get Started (SuperGrok OAuth)
 

@@ -177,7 +177,7 @@ pub struct HubShare {
     /// This computer's LAN address.
     lan: fn() -> Option<IpAddr>,
     /// Where paired computers message shared agents. It must be in place
-    /// before the listener starts, which is once per launch.
+    /// before the listener starts.
     door: Option<Arc<A2aDoor>>,
     /// Keychain backend used to delete a revoked peer's E2EE sync root key.
     sync_keys: Option<nyx_hub::SyncKeyBackend>,
@@ -265,6 +265,22 @@ impl HubShare {
             None
         }
         Self::with(config_dir, bind, none)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pair_for_test(port: u16, code: &str, name: &str) -> (u16, String) {
+        tests::pair(port, code, name)
+    }
+
+    /// The real listener, following the LAN setting, on `port` and without mDNS.
+    #[cfg(test)]
+    pub(crate) fn following_lan_setting(config_dir: &Path, port: u16) -> Self {
+        let share = Self {
+            persist_tls_in_dir: true,
+            ..Self::with(config_dir, nyx_hub::serve_lan_with, || None)
+        };
+        lock(&share.hub).port = port;
+        share
     }
 
     fn with(config_dir: &Path, bind: Bind, lan: fn() -> Option<IpAddr>) -> Self {
@@ -395,17 +411,7 @@ impl HubShare {
         let want = lock(&self.hub).port;
         let want = if want == 0 { DEFAULT_PORT } else { want };
         let res = if self.persist_tls_in_dir {
-            nyx_hub::serve_lan_stoppable_with_dir(
-                self.hub.clone(),
-                want,
-                self.door.clone(),
-                self.config_dir(),
-            )
-            .map(|handle| {
-                let port = handle.port();
-                *lock(&self.server_handle) = Some(handle);
-                port
-            })
+            self.listen(want)
         } else {
             (self.bind)(self.hub.clone(), want, self.door.clone())
         };
@@ -420,6 +426,57 @@ impl HubShare {
         })?;
         *bound = Some(port);
         Ok(port)
+    }
+
+    fn listen(&self, port: u16) -> Result<u16, String> {
+        let handle = nyx_hub::serve_lan_stoppable_with_dir(
+            self.hub.clone(),
+            port,
+            self.door.clone(),
+            self.config_dir(),
+        )?;
+        let port = handle.port();
+        *lock(&self.server_handle) = Some(handle);
+        Ok(port)
+    }
+
+    /// Move the listener to the address the LAN setting now asks for, on the
+    /// same port. Sharing, the pairing code and the paired computers stay. A
+    /// listener left over from stopped sharing is closed, so the next start
+    /// opens it on the right address.
+    pub fn rebind(&self) -> Result<(), String> {
+        let want = nyx_core::fleet_lan::bind_ip_for(self.config_dir());
+        {
+            let mut bound = lock(&self.bound);
+            let (sharing, port) = {
+                let st = lock(&self.hub);
+                (st.sharing, st.port)
+            };
+            let mut handle = lock(&self.server_handle);
+            match handle.take() {
+                Some(current) if current.bind_ip() == want => {
+                    *handle = Some(current);
+                    return Ok(());
+                }
+                Some(old) => {
+                    old.stop();
+                    *bound = None;
+                }
+                // Sharing with no listener means an earlier rebind failed.
+                None if self.persist_tls_in_dir && bound.is_none() => {}
+                None => return Ok(()),
+            }
+            drop(handle);
+            if !sharing {
+                return Ok(());
+            }
+            *bound = Some(self.listen(port).map_err(|e| {
+                eprintln!("hub: {e}");
+                format!("Sharing could not open port {port} on this computer's network.")
+            })?);
+        }
+        self.refresh_mdns_on_network_change();
+        Ok(())
     }
 
     /// Re-advertise mDNS when sharing is active and the host's IP/network changed.
@@ -1091,7 +1148,7 @@ mod tests {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    fn pair(port: u16, code: &str, name: &str) -> (u16, String) {
+    pub(crate) fn pair(port: u16, code: &str, name: &str) -> (u16, String) {
         let body = format!(r#"{{"code":"{code}","deviceId":"laptop-1","deviceName":"{name}"}}"#);
         let out = tls_raw(
             port,
