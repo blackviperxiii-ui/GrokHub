@@ -1,0 +1,1 @@
+- Router: the upcoming local-first policy tries heavy tasks on the strongest local model before going online and always moves up to a capable one.
