@@ -47,6 +47,8 @@ export interface OtbrView {
   rcpCandidates: RcpCandidateView[];
   dongleSuggestions: DongleSuggestion[];
   defaultsPreview: string | null;
+  /** Upstream setup guide when the border router service is missing. */
+  guideUrl?: string | null;
   unitInstalled: boolean;
   unitActive: boolean;
 }
@@ -60,6 +62,8 @@ export interface BridgeDeviceChoice {
 }
 
 export interface MatterBridgeView {
+  /** False when no Matter controller can run on this PC. */
+  available?: boolean;
   enabled: boolean;
   running: boolean;
   certificationNotice: string;

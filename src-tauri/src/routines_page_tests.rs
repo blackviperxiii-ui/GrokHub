@@ -96,6 +96,8 @@ fn rows_show_triggers_changes_and_broken_routines() {
             owner_device_name: None,
             runs_here: true,
             ownership_pending: false,
+            remote_kind: None,
+            remote_id: None,
         }
     );
     let inbox = row(&rows, "inbox");
@@ -264,4 +266,68 @@ fn a_repeated_repair_shows_as_a_fix_to_apply() {
         "Fixed step read in notes."
     );
     assert_eq!(row(&rows(&config), "notes").fix, None);
+}
+
+#[test]
+fn jobs_on_other_computers_are_listed_read_only_with_their_owner() {
+    use nyx_core::mesh_collections as mesh;
+    let (host, config) = (temp("remote-host"), temp("remote-here"));
+    for dir in [&host, &config] {
+        mesh::set_category(dir, mesh::SyncCategory::Routines, true).unwrap();
+    }
+    let peer = serde_json::from_value(json!({
+        "hubId": "d-host", "hubName": "Studio", "lastAddress": "192.168.1.30:18766", "joinedAt": 1
+    }))
+    .unwrap();
+    nyx_core::fleet_reconnect::upsert_peer(&config, peer).unwrap();
+    greeter(&host);
+    std::fs::write(
+        host.join("automations.json"),
+        json!([{ "id": "auto-1", "name": "board", "schedule": "daily", "time": "09:00",
+                 "instructions": "summarize the workboard" }])
+        .to_string(),
+    )
+    .unwrap();
+    let recs: Vec<_> = mesh::scan_live_collections(&host, "d-host", 1_000)
+        .into_values()
+        .collect();
+    mesh::apply_collections(&config, "d-here", &recs, 1_000).unwrap();
+    save(
+        &config,
+        json!({ "version": 1, "name": "mine", "triggers": ["chat"],
+                "steps": [{ "id": "say", "tool": "run_terminal_command", "args": { "command": "echo hi" } }] }),
+    );
+
+    let all = rows(&config);
+    let seen: Vec<_> = all
+        .iter()
+        .map(|r| {
+            (
+                r.name.as_str(),
+                r.remote_kind,
+                r.runs_here,
+                r.owner_device_name.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("mine", None, true, None),
+            ("greet", Some("routine"), false, Some("Studio")),
+            ("board", Some("automation"), false, Some("Studio")),
+        ]
+    );
+    let greet = row(&all, "greet");
+    assert_eq!(greet.triggers, vec!["weekdays 07:30", "webhook", "chat"]);
+    assert_eq!((greet.steps, greet.about.as_str()), (1, "Says hi"));
+    let board = row(&all, "board");
+    assert_eq!(board.triggers, vec!["daily 09:00"]);
+    assert_eq!(board.about, "summarize the workboard");
+    assert_eq!(board.remote_id.as_deref(), Some("automation:auto-1"));
+    assert_eq!(local_rows(&config).len(), 1);
+    assert_eq!(
+        run_now(&config, "greet", &no_route).unwrap_err(),
+        "No routine named greet"
+    );
 }

@@ -115,9 +115,9 @@ fn wow_recent_lines(saved: &WowSaved, max: usize) -> Vec<String> {
         .collect()
 }
 
-fn wow_flavor_row(install: &Path, flavor: WowFlavor) -> (WowFlavorRow, bool) {
+fn wow_flavor_row(install: &Path, flavor: WowFlavor, sync: bool) -> (WowFlavorRow, bool) {
     let dir = flavor.dir(install);
-    let changed = wow_addon::sync(install, &dir).unwrap_or(false);
+    let changed = sync && wow_addon::sync(install, &dir).unwrap_or(false);
     let addon = wow_addon::state(&dir);
     let saved = wow_saved::read_flavor(&dir);
     let characters: Vec<String> = saved
@@ -164,6 +164,17 @@ pub fn wow_view_from(
     running_dir: Option<&Path>,
     now: SystemTime,
 ) -> WowView {
+    build_wow_view(games, game_watch, running_dir, now, true)
+}
+
+/// The WoW view. `sync` installs or updates the addon in every flavor first.
+fn build_wow_view(
+    games: &[BnetGame],
+    game_watch: bool,
+    running_dir: Option<&Path>,
+    now: SystemTime,
+    sync: bool,
+) -> WowView {
     let installs = wow_installs(games);
     let mut flavors = Vec::new();
     let mut labels = Vec::new();
@@ -171,7 +182,7 @@ pub fn wow_view_from(
     for g in &installs {
         for f in bnet::wow_flavors(&g.install) {
             labels.push(f.label().to_string());
-            let (row, did) = wow_flavor_row(&g.install, f);
+            let (row, did) = wow_flavor_row(&g.install, f, sync);
             if did {
                 changed += 1;
             }
@@ -309,11 +320,24 @@ pub fn wow_addon_action(
     flavor_folder: &str,
     action: &str,
 ) -> Result<WowView, String> {
+    wow_addon_action_in(&bnet::detect(), install, flavor_folder, action)
+}
+
+fn wow_addon_action_in(
+    games: &[BnetGame],
+    install: &Path,
+    flavor_folder: &str,
+    action: &str,
+) -> Result<WowView, String> {
+    let view = |sync: bool| {
+        let running = wow_running_dir(&wow_installs(games));
+        build_wow_view(games, true, running.as_deref(), SystemTime::now(), sync)
+    };
     match action {
         "install_all" => {
             let results = wow_addon::install_all(install);
             let ok = results.iter().filter(|(_, r)| r.is_ok()).count();
-            let mut view = wow_view(true);
+            let mut view = view(true);
             view.note = if ok == 0 {
                 results
                     .into_iter()
@@ -334,7 +358,7 @@ pub fn wow_addon_action(
                 .ok_or_else(|| "That isn't a WoW version.".to_string())?;
             let dir = flavor.dir(install);
             wow_addon::install(install, &dir)?;
-            let mut view = wow_view(true);
+            let mut view = view(true);
             view.note = format!(
                 "Updated the {} addon for WoW {}. Type /reload in game (restart WoW the first time so it loads).",
                 brand::product_name(),
@@ -347,7 +371,9 @@ pub fn wow_addon_action(
                 .ok_or_else(|| "That isn't a WoW version.".to_string())?;
             let dir = flavor.dir(install);
             wow_addon::remove(&dir)?;
-            let mut view = wow_view(true);
+            // No sync here, so this and any earlier removal last until the
+            // page is opened again.
+            let mut view = view(false);
             view.note = format!(
                 "Removed the {} addon from WoW {}. What it saved stays in WoW's WTF folder. Opening this page again puts the addon back.",
                 brand::product_name(),

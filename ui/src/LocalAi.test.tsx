@@ -724,6 +724,19 @@ describe("LocalAi", () => {
     expect(api.saveLocalAi).toHaveBeenCalledWith(config());
   });
 
+  it("lists an added Ollama model by its name", async () => {
+    const path = `/models/blobs/sha256-${"a".repeat(64)}`;
+    const base = PROFILES["8 GB GPU"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      config: { ...base.config, ownFiles: [path] },
+      modelChoices: [{ id: path, name: "llama3:8b" }],
+    });
+    render(<LocalAi />);
+    await openAdvanced();
+    expect(added()).toEqual(["llama3:8b"]);
+  });
+
   it("Advanced values save idle unload and app lists by line without repeating Never unload", async () => {
     const v = PROFILES["16 GB GPU"];
     api.getLocalAi.mockResolvedValue(v);

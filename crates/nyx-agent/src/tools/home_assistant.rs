@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::sync::{Arc, RwLock};
 
+use nyx_core::home_assistant::TemperatureUnit;
 use nyx_core::home_devices::{exposes, kind_from_entity, Action, ArmMode, CoverKind, DeviceKind};
 use serde_json::{json, Map, Value};
 
@@ -75,6 +76,10 @@ pub trait HomeAssistantOps: Send + Sync {
         entity_id: Option<&str>,
         data: Option<&Map<String, Value>>,
     ) -> Result<String, String>;
+    /// Unit the server reads `temperature` in.
+    fn temperature_unit(&self) -> Result<TemperatureUnit, String> {
+        Ok(TemperatureUnit::Celsius)
+    }
 }
 
 static HOST: RwLock<Option<Arc<dyn HomeAssistantOps>>> = RwLock::new(None);
@@ -389,9 +394,10 @@ fn host() -> Option<Arc<dyn HomeAssistantOps>> {
     }
 }
 
-/// Tools are offered when Home Assistant is hosted, or when a Matter host is set.
+/// Tools are offered when Home Assistant is hosted, or when at least one
+/// Matter device is paired. The app always registers a Matter host.
 pub fn available() -> bool {
-    host().is_some() || super::home_matter::available()
+    host().is_some() || super::home_matter::has_devices()
 }
 
 /// True when a Home Assistant host is registered (Matter-only does not count).
@@ -404,7 +410,7 @@ pub const OFF_MSG: &str =
 
 fn need_host() -> Result<Arc<dyn HomeAssistantOps>, ToolOutput> {
     host().ok_or_else(|| {
-        if super::home_matter::available() {
+        if super::home_matter::has_devices() {
             ToolOutput::err(
                 "That tool needs a Home Assistant device (ha:…). Matter devices use matter:<fabric>:<node>:<endpoint>.",
             )
@@ -445,11 +451,15 @@ pub(crate) fn exposure_class(name: &str, arguments: &str) -> Option<HardClass> {
 
 const MAX_SCRIPT_DEPTH: usize = 16;
 
+/// The scene entity a `home_run_scene` call names, without its `ha:` prefix.
+fn scene_entity(args: &Value) -> String {
+    device_entity(args)
+        .or_else(|| opt_str(args, "scene").and_then(|s| normalize_id(&s)))
+        .unwrap_or_default()
+}
+
 fn scene_exposure(args: &Value) -> Option<HardClass> {
-    let scene = device_entity(args)
-        .or_else(|| opt_str(args, "scene"))
-        .unwrap_or_default();
-    scene_exposure_id(&scene)
+    scene_exposure_id(&scene_entity(args))
 }
 
 fn scene_exposure_id(entity_id: &str) -> Option<HardClass> {
@@ -1213,7 +1223,7 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
     }
     if matches!(name, LIST_DEVICES | LIST_ENTITIES)
         && !ha_available()
-        && super::home_matter::available()
+        && super::home_matter::has_devices()
     {
         return super::home_matter::run(LIST_DEVICES, args, "matter:");
     }
@@ -1236,11 +1246,23 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
                 "thermostat" => Some("climate"),
                 _ => None,
             });
+            let matter = super::home_matter::device_lines(args);
             match host.list_entities(domain, room.as_deref()) {
                 Ok(text) => {
                     refresh_kinds_from_list(&text);
-                    ToolOutput::ok(text)
+                    if matter.is_empty() {
+                        ToolOutput::ok(text)
+                    } else {
+                        ToolOutput::ok(format!(
+                            "{text}\n\n{}",
+                            super::home_matter::format_devices(&matter)
+                        ))
+                    }
                 }
+                Err(err) if !matter.is_empty() => ToolOutput::ok(format!(
+                    "Couldn't list Home Assistant devices: {err}\n\n{}",
+                    super::home_matter::format_devices(&matter)
+                )),
                 Err(err) => ToolOutput::err(err),
             }
         }
@@ -1301,10 +1323,14 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
                 Ok(e) => e,
                 Err(e) => return e,
             };
-            let rgb = args.get("rgb").cloned();
-            let color_temp_k = args.get("color_temp_k").cloned();
+            let given = |key: &str| args.get(key).filter(|v| !v.is_null()).cloned();
+            let rgb = given("rgb");
+            let color_temp_k = given("color_temp_k");
             if rgb.is_none() && color_temp_k.is_none() {
                 return ToolOutput::err("rgb or color_temp_k is required.");
+            }
+            if rgb.is_some() && color_temp_k.is_some() {
+                return ToolOutput::err("Give rgb or color_temp_k, not both.");
             }
             with_undo(&entity, "home_set_color", || {
                 let mut data = Map::new();
@@ -1322,20 +1348,24 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
                 Ok(e) => e,
                 Err(e) => return e,
             };
-            let target_c = args.get("target_c").cloned();
-            let target_f = args.get("target_f").and_then(Value::as_f64);
+            let target = [
+                ("target_c", TemperatureUnit::Celsius),
+                ("target_f", TemperatureUnit::Fahrenheit),
+            ]
+            .into_iter()
+            .find_map(|(key, unit)| Some((args.get(key)?.as_f64()?, unit)));
             let mode = opt_str(args, "mode");
-            if target_c.is_none() && target_f.is_none() {
+            let Some((value, given)) = target else {
                 return ToolOutput::err("target_c or target_f is required.");
-            }
+            };
+            // Home Assistant reads `temperature` in its own unit.
+            let unit = match host.temperature_unit() {
+                Ok(unit) => unit,
+                Err(err) => return ToolOutput::err(err),
+            };
             with_undo(&entity, "home_set_temperature", || {
                 let mut data = Map::new();
-                if let Some(c) = target_c {
-                    data.insert("temperature".into(), c);
-                } else if let Some(f) = target_f {
-                    let c = (f - 32.0) * 5.0 / 9.0;
-                    data.insert("temperature".into(), json!((c * 10.0).round() / 10.0));
-                }
+                data.insert("temperature".into(), json!(unit.convert(value, given)));
                 if let Some(mode) = mode {
                     data.insert("hvac_mode".into(), json!(mode));
                 }
@@ -1447,11 +1477,12 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
             ))
         }
         RUN_SCENE => {
-            let scene = device_entity(args)
-                .or_else(|| opt_str(args, "scene"))
-                .unwrap_or_default();
+            let mut scene = scene_entity(args);
             if scene.is_empty() {
                 return ToolOutput::err("scene is required.");
+            }
+            if !scene.contains('.') && !scene.contains(':') {
+                scene = format!("scene.{scene}");
             }
             let args_json = json!({"scene": scene, "device": format!("ha:{scene}")}).to_string();
             // Scene undo: snapshot members before activate when free.
@@ -2526,5 +2557,328 @@ mod tests {
             None
         );
         clear_maps();
+    }
+
+    /// A Home Assistant that validates service calls the way the real one does.
+    struct Strict {
+        unit: TemperatureUnit,
+        states: Mutex<HashMap<String, Value>>,
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    const HVAC_MODES: [&str; 7] = [
+        "off",
+        "heat",
+        "cool",
+        "heat_cool",
+        "auto",
+        "dry",
+        "fan_only",
+    ];
+
+    impl Strict {
+        fn new(unit: TemperatureUnit, states: &[Value]) -> Arc<Self> {
+            Arc::new(Self {
+                unit,
+                states: Mutex::new(
+                    states
+                        .iter()
+                        .map(|s| (s["entity_id"].as_str().unwrap().to_string(), s.clone()))
+                        .collect(),
+                ),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn last(&self) -> (String, Value) {
+            self.calls.lock().unwrap().last().cloned().unwrap()
+        }
+    }
+
+    impl HomeAssistantOps for Strict {
+        fn list_entities(&self, _: Option<&str>, _: Option<&str>) -> Result<String, String> {
+            Ok("1 entities:\n- light.a [on] A".into())
+        }
+        fn get_state(&self, entity_id: &str) -> Result<String, String> {
+            let states = self.states.lock().unwrap();
+            let state = states.get(entity_id).ok_or("404 not found")?;
+            nyx_core::home_assistant::format_state(&state.to_string())
+        }
+        fn list_services(&self, _: Option<&str>) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn temperature_unit(&self) -> Result<TemperatureUnit, String> {
+            Ok(self.unit)
+        }
+        fn call_service(
+            &self,
+            domain: &str,
+            service: &str,
+            entity_id: Option<&str>,
+            data: Option<&Map<String, Value>>,
+        ) -> Result<String, String> {
+            nyx_core::home_assistant::gate_call(domain, service, entity_id)?;
+            let id = entity_id.unwrap_or("");
+            let data = data.cloned().unwrap_or_default();
+            let mut states = self.states.lock().unwrap();
+            let s = states.get_mut(id).ok_or("unknown entity")?;
+            let mode = data.get("hvac_mode").and_then(Value::as_str);
+            if data.contains_key("hvac_mode") && !mode.is_some_and(|m| HVAC_MODES.contains(&m)) {
+                return Err("400 invalid hvac_mode".into());
+            }
+            match (domain, service) {
+                ("light", "turn_on") => {
+                    let colors: Vec<&str> = ["rgb_color", "color_temp_kelvin", "hs_color"]
+                        .into_iter()
+                        .filter(|k| data.contains_key(*k))
+                        .collect();
+                    if colors.len() > 1 {
+                        return Err("400 two or more values in the same group of exclusion".into());
+                    }
+                    if data.values().any(Value::is_null) {
+                        return Err("400 null value".into());
+                    }
+                    s["state"] = json!("on");
+                    if let Some(rgb) = data.get("rgb_color") {
+                        s["attributes"]["color_mode"] = json!("rgb");
+                        s["attributes"]["rgb_color"] = rgb.clone();
+                        s["attributes"]["color_temp_kelvin"] = Value::Null;
+                    }
+                    if let Some(k) = data.get("color_temp_kelvin") {
+                        s["attributes"]["color_mode"] = json!("color_temp");
+                        s["attributes"]["color_temp_kelvin"] = k.clone();
+                        s["attributes"]["rgb_color"] = json!([255, 200, 150]);
+                    }
+                }
+                ("light", "turn_off") => s["state"] = json!("off"),
+                ("climate", "set_temperature") => {
+                    let t = data.get("temperature").and_then(Value::as_f64);
+                    let range = data.contains_key("target_temp_low")
+                        && data.contains_key("target_temp_high");
+                    if t.is_none() && !range {
+                        return Err("400 some but not all values in the same group".into());
+                    }
+                    if let Some(t) = t {
+                        s["attributes"]["temperature"] = json!(t);
+                    }
+                    if let Some(m) = mode {
+                        s["state"] = json!(m);
+                    }
+                }
+                ("climate", "set_hvac_mode") => s["state"] = json!(mode.ok_or("400")?),
+                ("scene", "turn_on") => {}
+                _ => return Err(format!("400 unknown service {domain}.{service}")),
+            }
+            self.calls
+                .lock()
+                .unwrap()
+                .push((format!("{domain}.{service}:{id}"), Value::Object(data)));
+            Ok("ok".into())
+        }
+    }
+
+    fn undo_dir(label: &str) -> (std::path::PathBuf, crate::perm::ConfigGuard) {
+        let dir = std::env::temp_dir().join(format!("grokhub-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = crate::perm::ConfigGuard::set(&dir);
+        (dir, guard)
+    }
+
+    /// Undo the newest device change by its ledger id, as the app does.
+    fn undo_last(dir: &std::path::Path) {
+        use crate::harness::{ChangeKind, ChangeLedger, UndoAsk, undo_change};
+        let ledger = ChangeLedger::load_kind(dir, ChangeKind::Device);
+        let id = ledger.all().last().unwrap().id.clone();
+        let target = super::super::home_device_change::DeviceTarget {
+            config_dir: dir,
+            entity_id: &id,
+        };
+        undo_change(dir, &target, UndoAsk::from_typing()).unwrap();
+    }
+
+    fn ok(name: &str, args: Value) -> String {
+        let out = run(name, &args);
+        assert!(!out.failed, "{}", out.text);
+        out.text
+    }
+
+    fn thermostat(state: &str, attrs: Value) -> Value {
+        json!({"entity_id": "climate.house", "state": state, "attributes": attrs})
+    }
+
+    #[test]
+    fn strict_scene_accepts_the_documented_id() {
+        let (dir, _cfg) = undo_dir("strict-scene");
+        let ha = Strict::new(
+            TemperatureUnit::Celsius,
+            &[json!({"entity_id": "scene.movie", "state": "unknown", "attributes": {}})],
+        );
+        let _g = TestHost::set(ha.clone());
+        for scene in ["ha:scene.movie", "scene.movie", "movie"] {
+            ok(RUN_SCENE, json!({"scene": scene}));
+            assert_eq!(ha.last().0, "scene.turn_on:scene.movie");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_temperature_is_sent_in_the_servers_unit() {
+        let (dir, _cfg) = undo_dir("strict-temp");
+        for (unit, args, want) in [
+            (TemperatureUnit::Fahrenheit, json!({"target_f": 70}), 70.0),
+            (TemperatureUnit::Celsius, json!({"target_f": 70}), 21.1),
+            (TemperatureUnit::Fahrenheit, json!({"target_c": 20}), 68.0),
+            (TemperatureUnit::Celsius, json!({"target_c": 21.5}), 21.5),
+        ] {
+            let ha = Strict::new(unit, &[thermostat("heat", json!({"temperature": 19}))]);
+            let _g = TestHost::set(ha.clone());
+            let mut args = args;
+            args["device"] = json!("ha:climate.house");
+            ok(SET_TEMPERATURE, args);
+            assert_eq!(ha.last().1["temperature"].as_f64(), Some(want));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_undo_restores_one_color() {
+        let (dir, _cfg) = undo_dir("strict-color");
+        for (attrs, change, want) in [
+            (
+                json!({"color_mode": "hs", "rgb_color": [10, 20, 30], "color_temp_kelvin": null}),
+                json!({"color_temp_k": 3000}),
+                json!({"rgb_color": [10, 20, 30]}),
+            ),
+            (
+                json!({"color_mode": "color_temp", "rgb_color": [255, 190, 140], "color_temp_kelvin": 2700}),
+                json!({"rgb": [1, 2, 3]}),
+                json!({"color_temp_kelvin": 2700}),
+            ),
+            (
+                json!({"rgb_color": [10, 20, 30], "color_temp_kelvin": null}),
+                json!({"color_temp_k": 3000, "rgb": null}),
+                json!({"rgb_color": [10, 20, 30]}),
+            ),
+        ] {
+            let ha = Strict::new(
+                TemperatureUnit::Celsius,
+                &[json!({"entity_id": "light.a", "state": "on", "attributes": attrs})],
+            );
+            let _g = TestHost::set(ha.clone());
+            let mut change = change;
+            change["device"] = json!("ha:light.a");
+            ok(SET_COLOR, change);
+            undo_last(&dir);
+            assert_eq!(ha.last(), ("light.turn_on:light.a".to_string(), want));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_undo_restores_the_hvac_mode() {
+        let (dir, _cfg) = undo_dir("strict-mode");
+        for (before, service, want) in [
+            (
+                thermostat("cool", json!({"temperature": 24})),
+                "set_temperature",
+                json!({"temperature": 24, "hvac_mode": "cool"}),
+            ),
+            (
+                thermostat("off", json!({"temperature": null})),
+                "set_hvac_mode",
+                json!({"hvac_mode": "off"}),
+            ),
+            (
+                thermostat(
+                    "heat_cool",
+                    json!({"temperature": null, "target_temp_low": 18, "target_temp_high": 24}),
+                ),
+                "set_temperature",
+                json!({"target_temp_low": 18, "target_temp_high": 24, "hvac_mode": "heat_cool"}),
+            ),
+        ] {
+            let ha = Strict::new(TemperatureUnit::Celsius, &[before]);
+            let _g = TestHost::set(ha.clone());
+            ok(
+                SET_TEMPERATURE,
+                json!({"device": "ha:climate.house", "target_c": 21, "mode": "heat"}),
+            );
+            undo_last(&dir);
+            assert_eq!(
+                ha.last(),
+                (format!("climate.{service}:climate.house"), want)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_long_entity_ids_work_and_undo() {
+        let (dir, _cfg) = undo_dir("strict-long");
+        let id = format!("light.{}", "a".repeat(64));
+        assert_eq!(id.len(), 70);
+        let ha = Strict::new(
+            TemperatureUnit::Celsius,
+            &[json!({"entity_id": id, "state": "on", "attributes": {}})],
+        );
+        let _g = TestHost::set(ha.clone());
+        ok(SET_POWER, json!({"device": id, "on": false}));
+        assert_eq!(ha.last().0, format!("light.turn_off:{id}"));
+        undo_last(&dir);
+        assert_eq!(ha.last().0, format!("light.turn_on:{id}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct NoMatter;
+
+    impl super::super::home_matter::MatterOps for NoMatter {
+        fn invoke(&self, _: &str, _: u32, _: &str, _: &str, _: &Value) -> Result<String, String> {
+            Err("unused".into())
+        }
+        fn read(&self, _: &str, _: u32, _: &str, _: &str) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn commission(
+            &self,
+            _: &str,
+        ) -> Result<String, super::super::home_matter::MatterCommissionError> {
+            Ok("1".into())
+        }
+    }
+
+    #[test]
+    fn home_tools_wait_for_a_matter_device() {
+        use super::super::home_matter;
+        let _m = home_matter::TestHost::set(Arc::new(NoMatter));
+        assert!(!available());
+        assert_eq!(run(LIST_DEVICES, &json!({})).text, OFF_MSG);
+        home_matter::register_device("matter:fab:1:1", DeviceKind::Light, "Kitchen lamp");
+        assert!(available());
+    }
+
+    #[test]
+    fn device_list_includes_matter_devices() {
+        use super::super::home_matter;
+        let _m = home_matter::TestHost::set(Arc::new(NoMatter));
+        home_matter::register_device("matter:fab:1:1", DeviceKind::Light, "Kitchen lamp");
+        home_matter::register_device("matter:fab:2:1", DeviceKind::Thermostat, "Hall");
+        assert_eq!(
+            ok(LIST_DEVICES, json!({})),
+            "2 devices:\n- matter:fab:1:1 [Kitchen lamp]\n- matter:fab:2:1 [Hall]"
+        );
+        assert_eq!(
+            ok(LIST_ENTITIES, json!({"domain": "climate"})),
+            "1 devices:\n- matter:fab:2:1 [Hall]"
+        );
+        let _g = TestHost::set(Strict::new(TemperatureUnit::Celsius, &[]));
+        assert_eq!(
+            ok(LIST_DEVICES, json!({"room": "kitchen"})),
+            "1 entities:\n- light.a [on] A\n\n1 devices:\n- matter:fab:1:1 [Kitchen lamp]"
+        );
+        assert_eq!(
+            ok(LIST_DEVICES, json!({"kind": "lock"})),
+            "1 entities:\n- light.a [on] A"
+        );
     }
 }

@@ -3525,6 +3525,8 @@ mod local_first_tests;
 #[cfg(test)]
 mod swap_log_replay_tests;
 #[cfg(test)]
+mod replay;
+#[cfg(test)]
 mod specialist_override_tests;
 #[cfg(test)]
 mod matrix_tests;

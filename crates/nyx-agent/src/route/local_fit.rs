@@ -8,6 +8,8 @@
 //! 1. Tools: keep the core workspace and web tools, `tool_search` (its
 //!    index cut to the names) and `load_tool_schema`, so a deferred tool can
 //!    still be found and loaded, and any the caller must keep (required fields only).
+//!    A chat also keeps the few tools this turn loaded or asks for, with
+//!    their arguments and shorter descriptions.
 //!    A coding turn also keeps its code navigation, checklist and multi-hunk
 //!    edit tools ([`CODING_CORE_TOOLS`]). With the network down the web
 //!    tools are not core: they go with the rest ([`WEB_TOOLS`]).
@@ -18,7 +20,8 @@
 //! 4. AGENTS.md: at most a quarter of the window, cut at a line, saying so.
 //! 5. History: keep the newest whole turns that fit, and say earlier turns
 //!    were left out.
-//! 6. Still too big: the spare core tools go ([`SPARE_TOOLS`], including
+//! 6. Still too big: this turn's own tools go, least needed first, then the
+//!    spare core tools go ([`SPARE_TOOLS`], including
 //!    `web_fetch` last), then remaining tool schemas shrink to required
 //!    fields, then AGENTS.md gives way.
 //!
@@ -279,19 +282,38 @@ fn fit_from(
     let mut out = req.clone();
     let mut done = Fitted::default();
     let fits = |out: &ResponsesRequest| request_tokens(out) <= budget;
+    let mut kept: Vec<String> = Vec::new();
     if s.tools || !fits(&out) {
         let before = out.tools.len();
         // Offline, a web tool this chat disclosed is no extra worth room either.
         let extras = crate::local_harness::disclosure::kept_extras(&req.conversation_id, &|n| {
             turn.core(n) || (turn.offline && WEB_TOOLS.contains(&n))
         });
-        let extra = |t: &serde_json::Value| {
+        // The most needed one always stays for now; the others only while
+        // together they leave the history its room.
+        let mut spent = 0;
+        for e in extras {
+            if keep.contains(&e.as_str()) {
+                continue;
+            }
+            let Some(t) = out
+                .tools
+                .iter_mut()
+                .find(|t| t["name"].as_str() == Some(&e))
+            else {
+                continue;
+            };
+            brief(t, budget / 16);
+            let size = t.to_string().len() as u64 / 4;
+            if kept.is_empty() || spent + size <= budget / 8 {
+                spent += size;
+                kept.push(e);
+            }
+        }
+        out.tools.retain(|t| {
             t["name"]
                 .as_str()
-                .is_some_and(|n| !keep.contains(&n) && extras.iter().any(|e| e == n))
-        };
-        out.tools.retain(|t| {
-            extra(t)
+                .is_some_and(|n| kept.iter().any(|e| e == n))
                 || t["name"]
                     .as_str()
                     .is_some_and(|name| turn.core(name) || keep.contains(&name))
@@ -299,13 +321,9 @@ fn fit_from(
         done.tools_cut = out.tools.len() < before;
         for t in out.tools.iter_mut() {
             names_only_index(t, &[]);
-            if extra(t) || t["name"].as_str().is_some_and(|name| keep.contains(&name)) {
+            if t["name"].as_str().is_some_and(|name| keep.contains(&name)) {
                 required_only(t);
             }
-        }
-        if !extras.is_empty() && !fits(&out) {
-            out.tools.retain(|t| !extra(t));
-            done.tools_cut = true;
         }
         s.tools = true;
     }
@@ -330,12 +348,27 @@ fn fit_from(
         done.turns_dropped = keep_recent_turns(&mut out, budget, s.dropped);
         s.dropped = done.turns_dropped;
     }
+    // Only the newest turn is left and it still doesn't fit.
+    while !fits(&out)
+        && let Some(name) = kept.pop()
+    {
+        out.tools.retain(|t| t["name"].as_str() != Some(&name));
+        done.tools_cut = true;
+    }
+    // A spare tool the model just loaded by name stays for this turn.
+    let loaded = if s.spare > 0 || !fits(&out) {
+        crate::local_harness::disclosure::loaded_now(&req.conversation_id)
+    } else {
+        Vec::new()
+    };
     for (i, name) in SPARE_TOOLS.iter().enumerate() {
         if i >= s.spare && fits(&out) {
             break;
         }
         let before = out.tools.len();
-        out.tools.retain(|t| t["name"].as_str() != Some(name));
+        if i >= s.spare || !loaded.iter().any(|n| n == name) {
+            out.tools.retain(|t| t["name"].as_str() != Some(name));
+        }
         done.tools_cut |= out.tools.len() < before;
         s.spare = s.spare.max(i + 1);
     }
@@ -429,6 +462,69 @@ fn required_only(tool: &mut serde_json::Value) {
             }
         }
     }
+}
+
+/// A tool this turn needs: every argument stays, since many tools mark the
+/// ones they work with optional. Descriptions shrink to a sentence, and past
+/// `max_tokens` the arguments lose theirs.
+fn brief(tool: &mut serde_json::Value, max_tokens: u64) {
+    if let Some(desc) = tool["description"].as_str() {
+        tool["description"] = lead(desc, 240).into();
+    }
+    if let Some(params) = tool.get_mut("parameters") {
+        brief_schema(params, Some(100));
+    }
+    if tool.to_string().len() as u64 / 4 > max_tokens
+        && let Some(params) = tool.get_mut("parameters")
+    {
+        brief_schema(params, None);
+    }
+}
+
+fn brief_schema(schema: &mut serde_json::Value, max: Option<usize>) {
+    match schema {
+        serde_json::Value::Object(fields) => {
+            if let Some(desc) = fields.get("description").and_then(|d| d.as_str()) {
+                match max {
+                    Some(max) => {
+                        let short = lead(desc, max);
+                        fields.insert("description".into(), short.into());
+                    }
+                    None => {
+                        fields.remove("description");
+                    }
+                }
+            }
+            // An argument may itself be called `description`.
+            fields.values_mut().for_each(|v| brief_schema(v, max));
+        }
+        serde_json::Value::Array(all) => all.iter_mut().for_each(|v| brief_schema(v, max)),
+        _ => {}
+    }
+}
+
+/// `desc` whole when it fits in `max` bytes, else its first sentence (with
+/// the next when that one is only a label, "Tier 1."), cut at a word.
+fn lead(desc: &str, max: usize) -> String {
+    let desc = desc.trim();
+    if desc.len() <= max {
+        return desc.to_string();
+    }
+    let end = desc
+        .match_indices(". ")
+        .map(|(at, _)| at + 1)
+        .find(|end| *end >= 24)
+        .unwrap_or(desc.len());
+    let first = &desc[..end];
+    if first.len() <= max {
+        return first.to_string();
+    }
+    let mut cut = max;
+    while !first.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let cut = first[..cut].rfind(' ').unwrap_or(cut);
+    format!("{}…", first[..cut].trim_end_matches([',', ';', ':', ' ']))
 }
 
 /// The newest user message's text, when it has one.

@@ -15,9 +15,10 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::amr::AmrStore;
-use crate::hub_sync::{MemoryDocSyncRecord, SyncHlc};
+use crate::hub_sync::{MemoryDocSyncRecord, SyncConflictCopy, SyncHlc};
 use crate::mesh_chat::sha256_bytes;
 use crate::mesh_sync::MeshError;
+use crate::sync_conflicts;
 
 /// Strict allowlist of synced memory document filenames under `{config_dir}/memory/`.
 pub const SYNCED_MEMORY_DOCS: [&str; 2] = ["SOUL.md", "USER.md"];
@@ -330,6 +331,86 @@ fn save_conflict_copy(
     Ok(rec)
 }
 
+/// Offer the losing side of a collision between two hand-written documents
+/// for review. Defaults and two generated USER.md views need no review.
+fn offer_review(
+    config_dir: &Path,
+    doc_name: &str,
+    kept: &str,
+    lost: &str,
+    lost_hlc: &SyncHlc,
+    now_ms: u64,
+) {
+    let generated =
+        |t: &str| doc_name == "USER.md" && t.trim().starts_with(crate::amr::USER_MD_HEAD);
+    if is_default_memory_doc(doc_name, kept)
+        || is_default_memory_doc(doc_name, lost)
+        || (generated(kept) && generated(lost))
+    {
+        return;
+    }
+    let kept = sanitize_memory_doc_outbound(kept, config_dir);
+    let lost = sanitize_memory_doc_outbound(lost, config_dir);
+    if kept == lost {
+        return;
+    }
+    let lost_hash = sync_conflicts::body_hash(&lost);
+    let id = sync_conflicts::stable_conflict_id(
+        "memory_doc",
+        doc_name,
+        &sync_conflicts::body_hash(&kept),
+        &lost_hash,
+    );
+    let _ = sync_conflicts::record_version_history(
+        config_dir,
+        "memory_doc",
+        doc_name,
+        &lost,
+        &lost_hash,
+        &lost_hlc.node_id,
+        now_ms,
+    );
+    let _ = sync_conflicts::record_conflict_copy(
+        config_dir,
+        SyncConflictCopy {
+            conflict_id: id,
+            kind: "memory_doc".into(),
+            item_id: doc_name.into(),
+            title: doc_name.into(),
+            other_body: lost,
+            other_hash: lost_hash,
+            other_device: lost_hlc.node_id.clone(),
+            other_updated_ms: lost_hlc.physical_ms,
+            other_hlc: Some(lost_hlc.clone()),
+            ..SyncConflictCopy::default()
+        },
+    );
+}
+
+/// A conflict copy fit to cross between computers: `None` for raw routine
+/// copies and for memory copies while memory sync is off.
+pub(crate) fn shareable_conflict(
+    config_dir: &Path,
+    mut copy: SyncConflictCopy,
+    memory_on: bool,
+) -> Option<SyncConflictCopy> {
+    match copy.kind.as_str() {
+        "routine" => None,
+        "memory_doc" => {
+            if !memory_on || !is_allowed_memory_doc(&copy.item_id) {
+                return None;
+            }
+            let clean = sanitize_memory_doc_outbound(&copy.other_body, config_dir);
+            if clean != copy.other_body {
+                copy.other_hash = sync_conflicts::body_hash(&clean);
+                copy.other_body = clean;
+            }
+            Some(copy)
+        }
+        _ => Some(copy),
+    }
+}
+
 /// List recorded conflict copies for `doc_name` (or all synced docs when `None`).
 pub fn list_conflict_copies(config_dir: &Path, doc_name: Option<&str>) -> Vec<DocConflictRecord> {
     let _guard = MEMORY_DOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -635,11 +716,21 @@ pub fn apply_memory_doc(
     let local_is_winner = local_hlc >= rec.hlc;
     let doc_name = rec.name.clone();
     if local_is_winner {
+        offer_review(
+            config_dir,
+            &doc_name,
+            &local_text,
+            &rec.content,
+            &rec.hlc,
+            now_ms,
+        );
         let remote_hlc = rec.hlc.clone();
         let remote_content = rec.content.clone();
         let merged_hlc = advance_hlc_past(&local_hlc, &remote_hlc, now_ms, local_device_id);
         let entry = state.docs.entry(doc_name.clone()).or_default();
         entry.hlc = merged_hlc;
+        // The peer holding the losing text takes this one without a second conflict.
+        entry.parent_rev = Some(incoming_hash);
         entry.deferred = None;
         save_conflict_copy(
             store,
@@ -656,6 +747,14 @@ pub fn apply_memory_doc(
         })
     } else {
         write_local_doc_atomic(&path, &rec.content).map_err(MeshError::Failed)?;
+        offer_review(
+            config_dir,
+            &doc_name,
+            &rec.content,
+            &local_text,
+            &local_hlc,
+            now_ms,
+        );
         let entry = state.docs.entry(doc_name.clone()).or_default();
         entry.last_local_hash = sha256_bytes(rec.content.as_bytes());
         entry.rev_hash = incoming_hash;

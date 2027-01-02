@@ -91,6 +91,28 @@ describe("BackupsPanel", () => {
     expect(restoredRow).toHaveTextContent(`Restored ${formatBackupTime(restored.restoredMs!)}`);
   });
 
+  it("labels a backup with nothing to restore and offers no Undo for it", async () => {
+    api.listActionBackups.mockResolvedValueOnce([
+      sampleRow({
+        actionId: "bak-os",
+        summary: "Reboot",
+        strategy: "restore_point",
+        strategyLabel: "System restore point",
+        restorable: false,
+        restorePoint: "Before reboot",
+      }),
+      sampleRow({ actionId: "bak-part", summary: "Delete logs", restorable: true, partial: true }),
+    ]);
+    render(<BackupsPanel />);
+    const empty = await screen.findByRole("listitem", { name: "Reboot" });
+    expect(empty).toHaveTextContent('Nothing to restore here. Windows restore point: "Before reboot"');
+    expect(within(empty).queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+
+    const part = screen.getByRole("listitem", { name: "Delete logs" });
+    expect(part).toHaveTextContent("Partial backup");
+    expect(within(part).getByRole("button", { name: "Undo" })).toBeInTheDocument();
+  });
+
   it("formats byte sizes and counts cleanly", () => {
     expect(formatBackupBytes(0)).toBe("0 B");
     expect(formatBackupBytes(24)).toBe("24 B");

@@ -2,7 +2,10 @@
 //! ignore `<a download>` on a `data:` URL, so the shell asks where to save
 //! with the system Save dialog and writes the bytes itself.
 
+use std::path::{Path, PathBuf};
+
 use base64::Engine as _;
+use nyx_core::user_files::{self, UserFolder};
 
 /// The bytes of a base64 `data:` URL (`data:<type>;base64,<body>`).
 pub(crate) fn data_url_bytes(url: &str) -> Result<Vec<u8>, String> {
@@ -33,11 +36,25 @@ pub(crate) fn save_name(name: &str) -> String {
     }
 }
 
+/// Ask where to save `name`. The dialog opens in the Images folder inside
+/// the files folder, as Storage says, or wherever the system likes when that
+/// folder can't be made.
+#[cfg(any(desktop, test))]
+fn ask_where(
+    config_dir: &Path,
+    name: &str,
+    dialog: impl FnOnce(String, Option<PathBuf>) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let start = user_files::folder(config_dir, UserFolder::Images).ok();
+    dialog(save_name(name), start)
+}
+
 /// Download: the system Save dialog, then the file. `None` is a cancel, or
 /// no dialog on this computer.
 #[tauri::command]
 pub(crate) async fn save_media_as(
     app: tauri::AppHandle,
+    state: tauri::State<'_, crate::ShellState>,
     name: String,
     data_url: String,
 ) -> Result<Option<String>, String> {
@@ -45,13 +62,15 @@ pub(crate) async fn save_media_as(
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
-        let suggested = save_name(&name);
+        let config_dir = state.config_dir.clone();
         let picked = crate::off_main(move || {
-            app.dialog()
-                .file()
-                .set_file_name(suggested)
-                .blocking_save_file()
-                .and_then(|p| p.into_path().ok())
+            ask_where(&config_dir, &name, |suggested, start| {
+                let mut dialog = app.dialog().file().set_file_name(suggested);
+                if let Some(start) = start {
+                    dialog = dialog.set_directory(start);
+                }
+                dialog.blocking_save_file().and_then(|p| p.into_path().ok())
+            })
         })
         .await?;
         let Some(path) = picked else {
@@ -65,7 +84,7 @@ pub(crate) async fn save_media_as(
     }
     #[cfg(not(desktop))]
     {
-        let _ = (app, name, bytes);
+        let _ = (app, state, name, bytes);
         Ok(None)
     }
 }
@@ -103,5 +122,38 @@ mod tests {
         assert_eq!(save_name("C:\\pics\\vid-1_a.mp4"), "vid-1_a.mp4");
         assert_eq!(save_name(" "), "download");
         assert_eq!(save_name(".."), "download");
+    }
+
+    #[test]
+    fn the_save_dialog_starts_in_the_files_folder() {
+        let root = std::env::temp_dir().join(format!("nyx-save-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = root.join("cfg");
+        std::fs::create_dir_all(&config).unwrap();
+        let _pin = nyx_core::test_support::files_root::pin_files_root(&root.join("files"));
+        let ask = || {
+            let mut asked = None;
+            let picked = ask_where(&config, "../cabin.png", |name, start| {
+                asked = Some((name, start.clone()));
+                start.map(|dir| dir.join("cabin.png"))
+            });
+            (asked.unwrap(), picked)
+        };
+
+        let images = root.join("files").join("Images");
+        let (asked, picked) = ask();
+        assert_eq!(asked, ("cabin.png".to_string(), Some(images.clone())));
+        assert_eq!(picked, Some(images.join("cabin.png")));
+        assert!(images.is_dir());
+
+        user_files::set_files_root(&config, &root.join("chosen")).unwrap();
+        let chosen = root.join("chosen").join("Images");
+        assert_eq!(ask().0 .1, Some(chosen.clone()));
+
+        // A folder that can't be made still leaves the dialog usable.
+        std::fs::remove_dir(&chosen).unwrap();
+        std::fs::write(&chosen, "in the way").unwrap();
+        assert_eq!(ask().0, ("cabin.png".to_string(), None));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

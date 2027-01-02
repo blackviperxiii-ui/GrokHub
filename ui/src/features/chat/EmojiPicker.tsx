@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Plus, Reply } from "lucide-react";
 import type { ReactionEntry } from "../../api";
+import "./EmojiPicker.css";
 
 export const QUICK_REACTIONS = ["🔥", "❤️", "👍", "😂", "🤔", "👎", "😡"] as const;
 

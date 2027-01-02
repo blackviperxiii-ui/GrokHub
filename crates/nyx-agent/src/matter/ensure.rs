@@ -2,7 +2,8 @@
 
 use nyx_core::home_lan::LanScan;
 use nyx_core::matter_sidecar::{
-    download_and_seal, install_dir, is_sealed, manifest_for_host, Fetch, Manifest, NeedReason,
+    ENTRY_NAME, Fetch, Manifest, NeedReason, download_and_seal, install_dir, is_sealed,
+    manifest_for_host,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -26,6 +27,22 @@ pub fn lan_needs_sidecar(scan: &LanScan) -> bool {
 pub fn already_sealed(config_dir: &Path, manifest: &Manifest) -> bool {
     let dir = install_dir(config_dir);
     is_sealed(&dir, &manifest.asset.sha256, &manifest.version)
+}
+
+/// The controller entry of a sealed install, when it is on disk.
+pub fn installed_entry(config_dir: &Path, manifest: &Manifest) -> Option<PathBuf> {
+    if !already_sealed(config_dir, manifest) {
+        return None;
+    }
+    let dir = install_dir(config_dir);
+    let preferred = if cfg!(windows) {
+        dir.join(format!("{ENTRY_NAME}.cmd"))
+    } else {
+        dir.join(ENTRY_NAME)
+    };
+    [preferred, dir.join(ENTRY_NAME)]
+        .into_iter()
+        .find(|entry| entry.is_file())
 }
 
 /// Ensure the Matter sidecar for `reason`. Downloads when missing; never prompts.
@@ -143,5 +160,25 @@ mod tests {
     #[test]
     fn home_action_reason_is_distinct_from_lan() {
         assert_ne!(NeedReason::HomeAction, NeedReason::LanMatterOrThread);
+    }
+
+    #[test]
+    fn installed_entry_needs_a_seal_and_the_entry() {
+        let config = std::env::temp_dir().join(format!("grokhub-ensure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&config);
+        let manifest = nyx_core::matter_sidecar::manifest_for_key("linux-x86_64").unwrap();
+        assert_eq!(installed_entry(&config, &manifest), None);
+
+        let dir = install_dir(&config);
+        nyx_core::matter_sidecar::seal_install(&dir, &manifest.asset.sha256, &manifest.version)
+            .unwrap();
+        assert_eq!(installed_entry(&config, &manifest), None);
+
+        std::fs::write(dir.join("matter-controller"), "").unwrap();
+        assert_eq!(
+            installed_entry(&config, &manifest),
+            Some(dir.join("matter-controller"))
+        );
+        let _ = std::fs::remove_dir_all(&config);
     }
 }

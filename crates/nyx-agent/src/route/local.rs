@@ -1584,6 +1584,10 @@ pub(crate) fn runtime_for(
         return Some(rt);
     }
     let busy = ensure_production_runtime_for(requested_model, allow_loaded_reuse)?;
+    #[cfg(test)]
+    if let Some(make) = super::local_sidecar::replay::runtime() {
+        return Some(make(busy));
+    }
     super::local_http::from_global_sidecar(busy).map(super::local_pair::orchestrator)
 }
 
@@ -1602,6 +1606,10 @@ pub fn warm_runtime() -> Option<Arc<dyn LocalRuntime>> {
         return None;
     }
     super::local_sidecar::global_endpoint()?;
+    #[cfg(test)]
+    if let Some(make) = super::local_sidecar::replay::runtime() {
+        return Some(make(super::local_sidecar::busy()));
+    }
     super::local_http::from_global_sidecar(super::local_sidecar::busy())
         .map(super::local_pair::orchestrator)
 }
@@ -1617,6 +1625,10 @@ pub fn idle_background_runtime() -> Option<Arc<dyn LocalRuntime>> {
         return rt.warmed().then_some(rt);
     }
     let busy = super::local_sidecar::try_hybrid_background(|_| true)?;
+    #[cfg(test)]
+    if let Some(make) = super::local_sidecar::replay::runtime() {
+        return Some(make(busy));
+    }
     super::local_http::from_global_sidecar(busy).map(super::local_pair::orchestrator)
 }
 

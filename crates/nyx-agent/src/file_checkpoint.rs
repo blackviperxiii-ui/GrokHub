@@ -18,6 +18,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,36 @@ const GAPS_NAMED: usize = 5;
 
 thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
+}
+
+/// Running helpers that share their parent's workspace, each with the
+/// conversation their steps are filed under.
+static SHARED: Mutex<std::collections::BTreeMap<String, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn shared() -> MutexGuard<'static, std::collections::BTreeMap<String, String>> {
+    SHARED.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// While it lives, a helper's steps go under the chat that started it.
+pub(crate) struct SharedSteps(String);
+
+impl Drop for SharedSteps {
+    fn drop(&mut self) {
+        shared().remove(&self.0);
+    }
+}
+
+/// File `helper`'s steps under the conversation `parent` files its own
+/// under, so `/rewind` and Changes in that chat see the helper's edits.
+pub(crate) fn share_steps(helper: &str, parent: &str) -> SharedSteps {
+    let mut map = shared();
+    let root = map
+        .get(parent)
+        .cloned()
+        .unwrap_or_else(|| parent.to_string());
+    map.insert(helper.to_string(), root);
+    SharedSteps(helper.to_string())
 }
 
 #[derive(Clone)]
@@ -228,11 +259,24 @@ pub struct StepInfo {
 
 /// Begin a new step for this conversation's next tool batch. Returns the step id.
 pub fn begin_step(conversation_id: &str) -> Option<u64> {
-    let conv = sanitize_id(conversation_id);
+    let conv = match shared().get(conversation_id) {
+        Some(root) => sanitize_id(root),
+        None => sanitize_id(conversation_id),
+    };
     if conv.is_empty() {
         return None;
     }
-    let step = next_step_id(&conv_dir(&conv));
+    let root = conv_dir(&conv);
+    let mut step = next_step_id(&root);
+    // Helpers file steps here at the same time: each takes a folder of its own.
+    if fs::create_dir_all(&root).is_ok() {
+        while let Err(err) = fs::create_dir(step_dir(&conv, step)) {
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                break;
+            }
+            step = step.saturating_add(1);
+        }
+    }
     let dir = step_dir(&conv, step);
     // Even when the folder below can't be made: then `before_write` tries
     // again and refuses the edit, instead of filing it under an older step or
@@ -1361,6 +1405,94 @@ pub fn list_steps(conversation_id: &str) -> Vec<StepInfo> {
         .collect()
 }
 
+/// The newest step whose restore would change a file, for `/rewind files`.
+/// A step that can't be read counts, so its restore can say why.
+pub fn newest_changed_step(conversation_id: &str) -> Option<u64> {
+    let conv = sanitize_id(conversation_id);
+    list_steps(&conv)
+        .into_iter()
+        .rev()
+        .filter(|s| !s.files.is_empty())
+        .map(|s| s.step)
+        .find(|&step| {
+            let dir = step_dir(&conv, step);
+            load_manifest(&dir).is_some_and(|m| differs(&conv, &dir, &m))
+        })
+}
+
+/// Whether restoring `manifest` would change anything on disk.
+fn differs(conv: &str, dir: &Path, manifest: &Manifest) -> bool {
+    let homes = home_keys();
+    let on_disk = |key: &str| PathBuf::from(key.replace('/', std::path::MAIN_SEPARATOR_STR));
+    for entry in &manifest.files {
+        let path = on_disk(&entry.path);
+        if sensitive(&entry.path, &homes) || sensitive(&canonical_key(&path), &homes) {
+            continue;
+        }
+        let changed = match entry.kind {
+            EntryKind::Created => fs::symlink_metadata(&path).is_ok(),
+            EntryKind::Content => {
+                let saved = entry
+                    .blob
+                    .as_deref()
+                    .and_then(|blob| safe_bare_name(blob, "checkpoint blob").ok())
+                    .and_then(|blob| fs::read(dir.join("blobs").join(blob)).ok());
+                saved.is_none() || saved != fs::read(&path).ok()
+            }
+        };
+        if changed {
+            return true;
+        }
+    }
+    let Some(snap) = &manifest.snapshot else {
+        return false;
+    };
+    let Ok(root) = check_snapshot_root(&snap.root) else {
+        return true;
+    };
+    let objects = conv_dir(conv).join("objects");
+    let index = load_index(conv);
+    for f in &snap.files {
+        let Ok(rel) = safe_rel_path(&f.path, "snapshot path") else {
+            return true;
+        };
+        let path = root.join(rel);
+        let key = path_key(&path);
+        if sensitive(&key, &homes) || sensitive(&canonical_key(&path), &homes) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            return true;
+        };
+        let same = index.get(&key).is_some_and(|e| {
+            e.object == f.object
+                && e.len == meta.len()
+                && e.mtime == mtime_nanos(&meta)
+                && e.hashed_at >= e.mtime.saturating_add(RACY_NANOS)
+                && holds(&objects.join(&e.object), e.len)
+        });
+        if !same && !fs::read(&path).is_ok_and(|now| sha_hex(&now) == f.object) {
+            return true;
+        }
+    }
+    if !snap.complete {
+        return false;
+    }
+    let known: std::collections::HashSet<&str> = snap
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .chain(snap.left_out.iter().map(String::as_str))
+        .collect();
+    let (now, _) = walk_files(&root, SNAPSHOT_MAX_FILES.saturating_mul(2));
+    now.iter().any(|(path, rel)| {
+        !known.contains(rel.as_str())
+            && !sensitive(&path_key(path), &homes)
+            && !sensitive(&canonical_key(path), &homes)
+            && fs::metadata(path).is_ok_and(|m| m.len() <= SNAPSHOT_MAX_FILE_BYTES)
+    })
+}
+
 /// Human-readable listing for `/rewind step`.
 pub fn format_steps(conversation_id: &str) -> String {
     let steps = list_steps(conversation_id);
@@ -1797,7 +1929,7 @@ fn is_ignored_by(matchers: &[ignore::gitignore::Gitignore], path: &Path, is_dir:
 /// not a symlink, and not a sensitive path). Paths excluded from snapshots must
 /// retain their explicit `manifest.files` baselines instead of being inferred
 /// as newly created from snapshot absence.
-fn snapshot_covers_rel(ws: &Path, rel: &str, homes: &[String]) -> bool {
+fn snapshot_covers_rel(ws: &Path, rel: &str, homes: &[String], rules: &SavedRules) -> bool {
     let Ok(rel_path) = safe_rel_path(rel, "path") else {
         return false;
     };
@@ -1814,9 +1946,8 @@ fn snapshot_covers_rel(ws: &Path, rel: &str, homes: &[String]) -> bool {
     if let Some(gi) = load_gitignore(ws, &ws.join(".git").join("info").join("exclude")) {
         matchers.push(gi);
     }
-    if let Some(gi) = load_gitignore(ws, &ws.join(".gitignore")) {
-        matchers.push(gi);
-    }
+    let mut under = String::new();
+    matchers.extend(rules.matcher(ws, &under));
 
     let mut cur = ws.to_path_buf();
     for (idx, comp) in comps.iter().enumerate() {
@@ -1828,11 +1959,56 @@ fn snapshot_covers_rel(ws: &Path, rel: &str, homes: &[String]) -> bool {
         if is_ignored_by(&matchers, &cur, !is_last) {
             return false;
         }
-        if !is_last && let Some(gi) = load_gitignore(&cur, &cur.join(".gitignore")) {
-            matchers.push(gi);
+        if !is_last {
+            under.push_str(&comp.as_os_str().to_string_lossy());
+            under.push('/');
+            matchers.extend(rules.matcher(&cur, &under));
         }
     }
     !sensitive(&path_key(&cur), homes)
+}
+
+/// The `.gitignore` files as a snapshot saved them. A file they hid was
+/// there all along, whatever the rules say now.
+struct SavedRules {
+    /// Saved copy by path under the root; `None` when the snapshot left it out.
+    files: std::collections::HashMap<String, Option<PathBuf>>,
+    cache: RefCell<std::collections::HashMap<String, Option<ignore::gitignore::Gitignore>>>,
+}
+
+impl SavedRules {
+    fn of(snap: &Snapshot, objects: &Path) -> Self {
+        let is_rules = |rel: &str| rel == ".gitignore" || rel.ends_with("/.gitignore");
+        let mut files = std::collections::HashMap::new();
+        for f in snap.files.iter().filter(|f| is_rules(&f.path)) {
+            let saved = safe_bare_name(&f.object, "snapshot object")
+                .ok()
+                .map(|name| objects.join(name));
+            files.insert(f.path.clone(), saved);
+        }
+        for rel in snap.left_out.iter().filter(|rel| is_rules(rel)) {
+            files.insert(rel.clone(), None);
+        }
+        Self {
+            files,
+            cache: RefCell::default(),
+        }
+    }
+
+    /// The rules of folder `dir`, whose path under the root is `under`
+    /// (empty, or ending in `/`).
+    fn matcher(&self, dir: &Path, under: &str) -> Option<ignore::gitignore::Gitignore> {
+        let rel = format!("{under}.gitignore");
+        let saved = self.files.get(&rel)?;
+        self.cache
+            .borrow_mut()
+            .entry(rel)
+            .or_insert_with(|| match saved {
+                Some(copy) if copy.is_file() => load_gitignore(dir, copy),
+                _ => load_gitignore(dir, &dir.join(".gitignore")),
+            })
+            .clone()
+    }
 }
 
 fn collect_baselines(
@@ -1858,7 +2034,7 @@ fn collect_baselines(
             .collect();
         steps.sort_unstable();
 
-        let mut complete_snap: Option<(u64, Snapshot)> = None;
+        let mut complete_snap: Option<(u64, Snapshot, SavedRules)> = None;
         let mut snap_known: Option<(
             u64,
             std::collections::HashSet<String>,
@@ -1880,7 +2056,9 @@ fn collect_baselines(
                 if let Some((snap_step, ref snap_paths, ref left_out)) = snap_known
                     && !snap_paths.contains(&rel)
                     && !left_out.contains(&rel)
-                    && snapshot_covers_rel(&ws, &rel, &homes)
+                    && complete_snap
+                        .as_ref()
+                        .is_some_and(|(_, _, rules)| snapshot_covers_rel(&ws, &rel, &homes, rules))
                 {
                     out.insert(
                         rel,
@@ -1954,7 +2132,8 @@ fn collect_baselines(
                         let left_out: std::collections::HashSet<String> =
                             snap.left_out.iter().cloned().collect();
                         snap_known = Some((step, paths, left_out));
-                        complete_snap = Some((step, snap.clone()));
+                        complete_snap =
+                            Some((step, snap.clone(), SavedRules::of(snap, &objects_dir)));
                     }
                 }
             }
@@ -1963,7 +2142,7 @@ fn collect_baselines(
         // Files created solely by a shell command after a complete workspace
         // snapshot are absent from both `manifest.files` and `snap.files`:
         // walk the workspace with the same exclusions to mark them as `Created`.
-        if let Some((snap_step, snap)) = complete_snap {
+        if let Some((snap_step, snap, rules)) = complete_snap {
             let snap_paths: std::collections::HashSet<&str> =
                 snap.files.iter().map(|f| f.path.as_str()).collect();
             let left_out: std::collections::HashSet<&str> =
@@ -1981,6 +2160,9 @@ fn collect_baselines(
                     continue;
                 }
                 if fs::metadata(&abs).is_ok_and(|m| m.len() > SNAPSHOT_MAX_FILE_BYTES) {
+                    continue;
+                }
+                if !rules.files.is_empty() && !snapshot_covers_rel(&ws, &rel, &homes, &rules) {
                     continue;
                 }
                 out.insert(
@@ -2401,7 +2583,8 @@ pub fn checkpoint_undo_all(
     Ok((left, Some(undo)))
 }
 
-/// Drop oldest conversation runs past [`MAX_RUNS`] or over [`MAX_BYTES`], but
+/// Drop oldest conversation runs past [`MAX_RUNS`] or over [`MAX_BYTES`]
+/// (runs that saved nothing don't count), but
 /// never the run named `keep`: the one being written or restored right now
 /// still counts toward the caps, it just isn't a victim.
 /// Oldest first by sub-second mtime, ties broken by name, so runs made in the
@@ -2421,6 +2604,9 @@ fn prune_keeping(keep: Option<&str>) {
         }
         let size = dir_size(&path);
         total += size;
+        if holds_nothing(&path) {
+            continue;
+        }
         if keep.is_some_and(|k| ent.file_name() == k) {
             kept += 1;
             continue;
@@ -2438,6 +2624,26 @@ fn prune_keeping(keep: Option<&str>) {
         total = total.saturating_sub(size);
         count -= 1;
     }
+}
+
+/// A run that only opened steps and saved nothing in them.
+fn holds_nothing(run: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(run) else {
+        return false;
+    };
+    rd.flatten().all(|ent| {
+        let path = ent.path();
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name == "turn-mark.json" {
+            return fs::read(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<TurnMark>(&raw).ok())
+                .is_some_and(|mark| mark.kept.is_empty());
+        }
+        name.parse::<u64>().is_ok()
+            && load_manifest(&path)
+                .is_some_and(|m| m.files.is_empty() && m.snapshot.is_none() && m.unsaved.is_empty())
+    })
 }
 
 fn checkpoints_root() -> PathBuf {
