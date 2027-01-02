@@ -166,6 +166,7 @@ import {
   VIEW_ORDER,
   dockableViews,
   hasPage,
+  isDesktopApp,
   isDockable,
   preloadViews,
   type View,
@@ -388,8 +389,8 @@ export function App() {
     enabled: Boolean(caps.autoSetup && caps.localAi),
     firstRun: auto.reply?.firstRun === true,
   });
-  // Halt is the computer's own: phones and the web app have no desktop control.
-  const canHalt = caps.desktopControl && !caps.remote;
+  // Halt is the computer's own: phones and the web app have none.
+  const canHalt = isDesktopApp(caps);
   /** No system title bar: the top bar drags the window and holds its buttons. */
   const drags = Boolean(caps.windowControls) && !caps.remote;
   const busy = Object.values(activity).some((item) => item.status === "running" || item.status === "waiting");

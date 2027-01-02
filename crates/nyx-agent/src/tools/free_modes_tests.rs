@@ -93,7 +93,6 @@ fn print_lab_sends_its_print_tools() {
         [
             "blender_inspect_scene",
             "cad_compile",
-            "cad_gen3d",
             "cad_repair_export",
             "cad_status",
             "list_dir",

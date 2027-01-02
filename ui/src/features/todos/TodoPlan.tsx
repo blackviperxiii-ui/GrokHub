@@ -1,6 +1,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -19,8 +20,12 @@ import { errorText } from "../../errorText";
 import { TodoProgress } from "../../Progress";
 import { useModalFocus } from "../../ui";
 import { XpBar } from "../../xp";
+import { copyText } from "../clipboard/copyText";
 import { useRailSlot } from "../rail/RailContext";
+import { useChatPlan } from "./chatPlanContext";
 import { dedupeTodos, dismissPlan, publishManualToggle } from "./planStore";
+import { SteerDraftsContext, useSteerDrafts, type SteerDraft } from "./steerDrafts";
+import "./TodoPlan.css";
 
 export type TodoSurface = "rail" | "pill" | "code" | "inline";
 
@@ -246,6 +251,56 @@ function TodoTaskDetail({
   );
 }
 
+function MarkDoneError({ message }: { message?: string | null }) {
+  if (!message) return null;
+  return (
+    <p className="todo-plan-error" role="alert">
+      {message}
+    </p>
+  );
+}
+
+function UnsentSteer({ text, onDismiss }: { text: string; onDismiss: () => void }) {
+  const id = useId();
+  const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
+  const onCopy = async (button: HTMLButtonElement) => {
+    const hadFocus = document.activeElement === button;
+    const ok = await copyText(text);
+    // The clipboard fallback selects a hidden textarea and drops focus with it.
+    if (hadFocus && document.activeElement === document.body) button.focus({ preventScroll: true });
+    setCopy(ok ? "copied" : "failed");
+  };
+  return (
+    <div className="todo-plan-unsent" role="group" aria-labelledby={`${id}-note ${id}-text`}>
+      <div className="todo-plan-unsent-body" role="status">
+        <p id={`${id}-note`} className="todo-plan-unsent-note">
+          This helper stopped before your instructions were sent.
+        </p>
+        <p id={`${id}-text`} className="todo-plan-unsent-text">
+          {text}
+        </p>
+      </div>
+      {copy === "failed" && (
+        <p className="todo-plan-unsent-failed" role="alert">
+          Couldn't copy. Select the text to copy it.
+        </p>
+      )}
+      <div className="todo-plan-unsent-actions">
+        <button type="button" onClick={(event) => void onCopy(event.currentTarget)}>
+          {copy === "copied" ? "Copied" : "Copy"}
+        </button>
+        <button type="button" className="quiet" onClick={onDismiss}>
+          Dismiss
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function UnsentSteerList({ unsent, onDismiss }: { unsent: readonly SteerDraft[]; onDismiss: (id: number) => void }) {
+  return unsent.map((d) => <UnsentSteer key={d.id} text={d.text} onDismiss={() => onDismiss(d.id)} />);
+}
+
 export function TodoPlan({
   todos,
   conversationId,
@@ -275,8 +330,9 @@ export function TodoPlan({
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [detailKey, setDetailKey] = useState<string | null>(null);
-  const [steerOpen, setSteerOpen] = useState<string | null>(null);
-  const [steerText, setSteerText] = useState("");
+  const { drafts, draft, unsent } = useSteerDrafts(conversationId);
+  const steerOpen = draft?.worker ?? null;
+  const steerText = draft?.text ?? "";
   const [note, setNote] = useState<string | null>(null);
   const [busyWorkers, setBusyWorkers] = useState<ReadonlySet<string>>(() => new Set());
   const inFlight = useRef(new Set<string>());
@@ -287,25 +343,24 @@ export function TodoPlan({
   const work = isWorkPlan(todos);
   const detail = detailKey === null ? null : rows.find((row) => todoKey(row.todo, row.index) === detailKey)?.todo ?? null;
 
-  // Another chat: drop this one's open row, Steer draft and error.
+  // Another chat: drop this one's open row and error. Steer drafts reset with their store.
   if (shownChat !== conversationId) {
     setShownChat(conversationId);
     setExpanded(null);
     setDetailKey(null);
-    setSteerOpen(null);
-    setSteerText("");
     setNote(null);
   }
 
   // Steer only reaches a helper that is still working.
   const steerLive =
     steerOpen !== null && rows.some((r) => r.todo.worker === steerOpen && r.todo.status === "in_progress");
-  if (steerOpen !== null && !steerLive) {
-    setSteerOpen(null);
-    setSteerText("");
-  }
+  useLayoutEffect(() => {
+    drafts.retire((worker) =>
+      todos.some((t) => t.worker === worker && t.status === "in_progress"),
+    );
+  }, [drafts, todos]);
 
-  const held = expanded !== null || steerOpen !== null || detailKey !== null;
+  const held = expanded !== null || steerLive || detailKey !== null || unsent.length > 0;
   useEffect(() => {
     chatRef.current = conversationId;
   }, [conversationId]);
@@ -318,24 +373,26 @@ export function TodoPlan({
 
   if (summary && summaryLabel) {
     return (
-      <ChatPlanSummary
-        label={summaryLabel}
-        expanded={summaryOpen}
-        onExpandedChange={setSummaryOpen}
-        todos={todos}
-        conversationId={conversationId}
-        surface={surface}
-        linked={linked}
-        onTodos={onTodos}
-        onAddToBoard={onAddToBoard}
-        onError={onError}
-        onComment={onComment}
-        onCommentPlan={onCommentPlan}
-        onMarkDone={onMarkDone}
-        markError={markDoneError}
-        xp={xp}
-        onOpenObjectives={onOpenObjectives}
-      />
+      <SteerDraftsContext.Provider value={drafts}>
+        <ChatPlanSummary
+          label={summaryLabel}
+          expanded={summaryOpen}
+          onExpandedChange={setSummaryOpen}
+          todos={todos}
+          conversationId={conversationId}
+          surface={surface}
+          linked={linked}
+          onTodos={onTodos}
+          onAddToBoard={onAddToBoard}
+          onError={onError}
+          onComment={onComment}
+          onCommentPlan={onCommentPlan}
+          onMarkDone={onMarkDone}
+          markError={markDoneError}
+          xp={xp}
+          onOpenObjectives={onOpenObjectives}
+        />
+      </SteerDraftsContext.Provider>
     );
   }
 
@@ -392,18 +449,26 @@ export function TodoPlan({
   }
 
   function closeSteer() {
-    setSteerOpen(null);
-    setSteerText("");
+    drafts.close();
   }
 
   function steer(event: FormEvent, worker: string) {
     event.preventDefault();
     const words = steerText.trim();
-    if (!words) return;
-    runOnce(worker, (chat) => steerTask(chat, worker, words), () => {
-      closeSteer();
-      setNote(null);
-    });
+    if (!words || !draft) return;
+    const { id } = draft;
+    // Settle on the store itself: this view may be gone before the answer lands.
+    const send = async (chat: string) => {
+      drafts.beginSend(id);
+      try {
+        await steerTask(chat, worker, words);
+      } catch (err) {
+        drafts.settle(id, false);
+        throw err;
+      }
+      drafts.settle(id, true);
+    };
+    runOnce(worker, send, () => setNote(null));
   }
 
   function steerKeys(event: KeyboardEvent<HTMLInputElement>) {
@@ -444,6 +509,9 @@ export function TodoPlan({
           </button>
         )}
       </div>
+
+      <MarkDoneError message={markDoneError} />
+      <UnsentSteerList unsent={unsent} onDismiss={drafts.dismiss} />
 
       {!collapsed && (
         <ul className="todo-plan-list" aria-label={work ? "Work orders" : undefined}>
@@ -492,10 +560,7 @@ export function TodoPlan({
                           aria-expanded={steerOpen === todo.worker}
                           aria-label={`Steer ${todo.content}`}
                           disabled={busy}
-                          onClick={() => {
-                            setSteerOpen(steerOpen === todo.worker ? null : todo.worker ?? null);
-                            setSteerText("");
-                          }}
+                          onClick={() => drafts.open(steerOpen === todo.worker ? null : todo.worker ?? null)}
                         >
                           Steer
                         </button>
@@ -518,7 +583,7 @@ export function TodoPlan({
                         aria-label={`What ${todo.content} should do next`}
                         placeholder="Tell this helper what to do next"
                         value={steerText}
-                        onChange={(e) => setSteerText(e.target.value)}
+                        onChange={(e) => drafts.edit(e.target.value)}
                         onKeyDown={steerKeys}
                       />
                       <button type="submit" disabled={busy || !steerText.trim()}>
@@ -688,6 +753,10 @@ export function ChatPlanSummary({
   xp?: Xp | null;
   onOpenObjectives?: () => void;
 }) {
+  const { drafts, unsent } = useSteerDrafts(conversationId);
+  // A draft still open when the summary appears belonged to the live plan it replaced.
+  useLayoutEffect(() => drafts.retire(() => false), [drafts]);
+  const planShown = expanded && summarizeTodos(todos).total > 0;
   return (
     <div
       className={`todo-plan-summary todo-plan-summary--${surface}`}
@@ -713,27 +782,31 @@ export function ChatPlanSummary({
           </button>
         )}
       </div>
-      {markError && (
-        <p className="note" role="alert">
-          {markError}
-        </p>
+      {!planShown && (
+        <>
+          <MarkDoneError message={markError} />
+          <UnsentSteerList unsent={unsent} onDismiss={drafts.dismiss} />
+        </>
       )}
       {expanded && (
-        <TodoPlan
-          todos={todos}
-          conversationId={conversationId}
-          surface={surface === "rail" ? "inline" : surface}
-          defaultCollapsed={false}
-          linked={linked}
-          onTodos={onTodos}
-          onAddToBoard={onAddToBoard}
-          onError={onError}
-          onComment={onComment}
-          onCommentPlan={onCommentPlan}
-          onMarkDone={onMarkDone}
-          xp={xp}
-          onOpenObjectives={onOpenObjectives}
-        />
+        <SteerDraftsContext.Provider value={drafts}>
+          <TodoPlan
+            todos={todos}
+            conversationId={conversationId}
+            surface={surface === "rail" ? "inline" : surface}
+            defaultCollapsed={false}
+            linked={linked}
+            onTodos={onTodos}
+            onAddToBoard={onAddToBoard}
+            onError={onError}
+            onComment={onComment}
+            onCommentPlan={onCommentPlan}
+            onMarkDone={onMarkDone}
+            markDoneError={markError}
+            xp={xp}
+            onOpenObjectives={onOpenObjectives}
+          />
+        </SteerDraftsContext.Provider>
       )}
     </div>
   );
@@ -771,6 +844,7 @@ export function RailTodoPlan({
   onOpenObjectives?: () => void;
 }) {
   const { total, allDone } = summarizeTodos(todos);
+  const chatPlan = useChatPlan();
   const planId = `${conversationId}:${todos.map((t) => t.id).join("|")}`;
   const [dismissedId, setDismissedId] = useState<string | null>(null);
   const [compact, setCompact] = useState(true);
@@ -825,6 +899,7 @@ export function RailTodoPlan({
         }
         planState={planState}
         summaryLabel={summaryLabel}
+        markDoneError={chatPlan?.conversationId === conversationId ? chatPlan.markDoneError : null}
         xp={xp}
         onOpenObjectives={onOpenObjectives}
       />

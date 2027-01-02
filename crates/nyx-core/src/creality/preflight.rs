@@ -296,6 +296,17 @@ pub(super) fn find_file(
     })
 }
 
+/// A warning when the file was sliced for another model than this printer.
+/// Both names come from the catalog, so nothing a file says reaches the card.
+fn other_model(print: &Fingerprint, job: Option<&JobFacts>) -> Option<String> {
+    let (sliced, here) = (job?.printer_model.as_deref()?, print.model.as_deref()?);
+    let catalog = crate::print3d::ProfileRegistry::bundled().ok()?;
+    let (sliced, here) = (catalog.model_of(sliced)?, catalog.model_of(here)?);
+    (!crate::print3d::profiles::same_hardware(sliced, here)).then(|| {
+        format!("This file was sliced for a {sliced}, but this printer is a {here}. It may not print correctly.")
+    })
+}
+
 fn judge(
     target: &Target,
     snap: Snapshot,
@@ -379,6 +390,9 @@ fn judge(
         );
         Some(Vec::new())
     } else {
+        if let Some(warning) = other_model(&snap.fingerprint, job.as_ref()) {
+            checks.add("Printer model", Verdict::Confirm, warning);
+        }
         let feed = feed(&snap, ask, job.as_ref(), &mut checks);
         checks.add(
             "Build plate",

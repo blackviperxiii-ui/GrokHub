@@ -261,3 +261,70 @@ fn a_broken_step_the_model_replans_goes_to_one_assistant_turn() {
     );
     assert_eq!(asked[1].text_format, None);
 }
+
+fn halt(config: &Path, at: u64) {
+    std::fs::write(
+        config.join(nyx_core::desktop_mcp::HALT_STAMP_FILE),
+        at.to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn halt_holds_due_routines_and_webhooks_until_it_ends() {
+    let config = temp("halt-hold");
+    reader(
+        &config,
+        "held",
+        json!([{ "timer": "every 30m" }, { "webhook": "h" }]),
+    );
+    let route = route_in(scripted(&[]), &config);
+    let clock = |ms| LocalClock::at_offset(ms, 0);
+    let now = nyx_core::now_ms();
+    assert_eq!(tick(LeaseOwner::Shell, &config, clock(now), &route), vec![]);
+    let due = now + 30 * MIN;
+    halt(&config, due - MIN);
+    assert_eq!(tick(LeaseOwner::Shell, &config, clock(due), &route), vec![]);
+    assert!(nyx_agent::routine_log::stats(&config).is_empty());
+
+    halt(&config, now);
+    let hooked = webhook(&config, "h", &json!({}), &route).unwrap();
+    assert_eq!(hooked.result.stop, "halted");
+    assert!(!hooked.worth_a_notification());
+    assert!(nyx_agent::routine_log::stats(&config).is_empty());
+
+    // The trigger stayed due and runs once the hold ends.
+    crate::night::note_send(&config, now + 1);
+    let fired = tick(LeaseOwner::Shell, &config, clock(due), &route);
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].result.stop, FINISHED, "{}", fired[0].result.error);
+}
+
+#[test]
+fn a_halt_during_a_routine_stops_it_and_an_earlier_one_does_not() {
+    let config = temp("halt-mid");
+    reader(&config, "midway", json!(["chat"]));
+    let (dir, routine) = routine_triggers::for_chat(&config).remove(0);
+    let start = Start {
+        name: "midway".into(),
+        dir,
+        routine,
+        inputs: serde_json::Map::new(),
+        why: "run now".into(),
+    };
+    let now = nyx_core::now_ms();
+    halt(&config, now);
+    let ran = run_in(&config, &start, Some(&config), None, &no_route);
+    assert_eq!(ran.stop, FINISHED, "{}", ran.error);
+
+    let halting = || {
+        halt(&config, now + 1);
+        no_route()
+    };
+    let stopped = run_in(&config, &start, Some(&config), None, &halting);
+    assert_eq!(
+        (stopped.stop.as_str(), stopped.text.as_str()),
+        ("halted", "Stopped by Halt.")
+    );
+    assert!(!stopped.failed());
+}

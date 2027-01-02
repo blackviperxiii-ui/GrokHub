@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::model_download::{Control, Progress};
+use crate::print3d::engines::{detect::Host, install::copy_from_disk_image};
 use crate::runtime_download::{self as rd, Fetch, Outcome, PlatformAsset};
 
 /// One build for one platform key (`linux-x86_64`).
@@ -16,7 +17,7 @@ pub struct Build {
     pub url: &'static str,
     pub size: u64,
     pub sha256: &'static str,
-    /// `tar.bz2` or `zip`.
+    /// `tar.bz2`, `zip`, `appimage`, or `dmg` for a Mac disk image.
     pub format: &'static str,
 }
 
@@ -33,6 +34,11 @@ pub struct Tool {
 }
 
 const MARK: &str = "version.txt";
+/// A Mac disk image, which only [`Tool`] installs unpack.
+pub(crate) const DISK_IMAGE: &str = "dmg";
+
+/// One first-use install at a time, so two callers share one download.
+static FIRST_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The program a specialty model runs in: the speech engine for a speech
 /// model, the picture engine for a picture model. Chat models run in
@@ -89,8 +95,15 @@ impl Tool {
         }
     }
 
+    /// The installed program: in the folder, or inside the Mac app there.
     pub fn program_path(&self, config_dir: &Path) -> PathBuf {
-        self.dir(config_dir).join(self.program_rel())
+        let dir = self.dir(config_dir);
+        let program = self.program_rel();
+        let direct = dir.join(&program);
+        if direct.is_file() {
+            return direct;
+        }
+        in_mac_app(&dir, self.program).unwrap_or(direct)
     }
 
     /// The pinned build is unpacked and marked with this version.
@@ -129,6 +142,68 @@ impl Tool {
         ctl: &Control,
         on: &mut dyn FnMut(Progress),
     ) -> Result<PathBuf, Outcome> {
+        self.install_on(config_dir, asset, fetch, ctl, on, Host::current)
+    }
+
+    /// The pinned build for this computer, downloaded the first time it is
+    /// needed. `label` names the tool in what the person reads.
+    pub fn install_on_first_use(
+        &self,
+        config_dir: &Path,
+        label: &str,
+        fetch: &dyn Fetch,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<PathBuf, String> {
+        let _one = FIRST_USE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.installed(config_dir) {
+            return Ok(self.program_path(config_dir));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        let fake = fake::current();
+        #[cfg(any(test, feature = "test-support"))]
+        let (pinned, fetch): (Option<PlatformAsset>, &dyn Fetch) = match &fake {
+            Some(fake) => (Some(fake.asset.clone()), &**fake),
+            None => (self.host_asset(), fetch),
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let pinned = self.host_asset();
+        let asset = pinned.ok_or_else(|| format!("{label} has no download for this computer."))?;
+        crate::offline::refuse()?;
+        let ctl = Control::default();
+        let mut on = |_| {
+            if cancelled() {
+                ctl.cancel();
+            }
+        };
+        self.install(config_dir, &asset, fetch, &ctl, &mut on)
+            .map_err(|out| match out {
+                Outcome::Failed(why) => {
+                    format!("Couldn't install {label}. {}.", why.trim_end_matches('.'))
+                }
+                Outcome::BadChecksum => format!(
+                    "The {label} download didn't match its checksum, so it was deleted. Try again."
+                ),
+                Outcome::Cancelled => format!("The {label} install was cancelled."),
+                Outcome::Done { .. } | Outcome::Paused { .. } => {
+                    format!("The {label} download stopped.")
+                }
+            })
+    }
+
+    /// The build pinned for this computer.
+    pub fn host_asset(&self) -> Option<PlatformAsset> {
+        self.asset_for(rd::platform_key()?)
+    }
+
+    fn install_on(
+        &self,
+        config_dir: &Path,
+        asset: &PlatformAsset,
+        fetch: &dyn Fetch,
+        ctl: &Control,
+        on: &mut dyn FnMut(Progress),
+        host: impl FnOnce() -> Option<Host>,
+    ) -> Result<PathBuf, Outcome> {
         let fail = |e: String| Outcome::Failed(format!("Couldn't set up {}: {e}", self.name));
         let bin = rd::bin_dir(config_dir);
         fs::create_dir_all(&bin).map_err(|e| fail(e.to_string()))?;
@@ -136,6 +211,28 @@ impl Tool {
         let dest = self.dir(config_dir);
         let staging = dest.with_extension("new");
         let _ = fs::remove_dir_all(&staging);
+        if asset.format == DISK_IMAGE {
+            let copied = host()
+                .ok_or_else(|| "disk images open only on a Mac".to_string())
+                .and_then(|host| {
+                    copy_from_disk_image(self.name, &[self.program], &host, &part, &staging)
+                })
+                .and_then(|()| {
+                    in_mac_app(&staging, self.program)
+                        .map(|_| ())
+                        .ok_or_else(|| format!("{} is missing from the disk image", self.program))
+                });
+            let _ = fs::remove_file(&part);
+            if let Err(e) = copied {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(fail(e));
+            }
+            // The copy keeps the app's own modes, which its signature covers.
+            let _ = fs::remove_dir_all(&dest);
+            fs::rename(&staging, &dest).map_err(|e| fail(e.to_string()))?;
+            fs::write(dest.join(MARK), self.version).map_err(|e| fail(e.to_string()))?;
+            return Ok(self.program_path(config_dir));
+        }
         let fmt = asset
             .archive_format()
             .ok_or_else(|| fail("archive".into()))?;
@@ -161,7 +258,7 @@ impl Tool {
                 staging.clone()
             }
         };
-        if !root.join(&program).is_file() {
+        if !root.join(&program).is_file() && in_mac_app(&root, self.program).is_none() {
             let _ = fs::remove_dir_all(&staging);
             return Err(fail(format!(
                 "{} is missing from the archive",
@@ -190,10 +287,95 @@ impl Tool {
     }
 }
 
+/// `name` inside the one Mac app in `dir`: `UVtools.app/Contents/MacOS/UVtoolsCmd`.
+/// Mac builds spell the name their own way (`OpenSCAD`).
+fn in_mac_app(dir: &Path, name: &str) -> Option<PathBuf> {
+    let app = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "app") && p.is_dir())?;
+    fs::read_dir(app.join("Contents").join("MacOS"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+                && p.is_file()
+        })
+}
+
 fn only_dir(dir: &Path) -> Option<PathBuf> {
     let mut it = fs::read_dir(dir).ok()?.flatten();
     let first = it.next()?.path();
     (it.next().is_none() && first.is_dir()).then_some(first)
+}
+
+/// Tests only: a stand-in for the pinned build and its server.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake {
+    use std::cell::RefCell;
+    use std::io::Cursor;
+    use std::rc::Rc;
+
+    use super::{Fetch, PlatformAsset};
+    use crate::model_download as md;
+
+    pub struct Served {
+        pub(super) asset: PlatformAsset,
+        body: Vec<u8>,
+        urls: RefCell<Vec<String>>,
+    }
+
+    impl Fetch for Served {
+        fn open(&self, url: &str, _offset: u64) -> Result<md::Opened, String> {
+            self.urls.borrow_mut().push(url.to_string());
+            let len = self.body.len() as u64;
+            Ok((Box::new(Cursor::new(self.body.clone())), 0, Some(len)))
+        }
+    }
+
+    thread_local! {
+        static CURRENT: RefCell<Option<Rc<Served>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn current() -> Option<Rc<Served>> {
+        CURRENT.with(|c| c.borrow().clone())
+    }
+
+    /// First-use installs on this thread get `program` as a one-file AppImage,
+    /// until dropped.
+    pub struct Serve(Rc<Served>);
+
+    impl Serve {
+        pub fn program(url: &str, program: &[u8]) -> Self {
+            let served = Rc::new(Served {
+                asset: PlatformAsset {
+                    url: url.into(),
+                    size: program.len() as u64,
+                    sha256: md::sha256_hex(program),
+                    format: "appimage".into(),
+                    version: None,
+                },
+                body: program.to_vec(),
+                urls: RefCell::default(),
+            });
+            CURRENT.with(|c| *c.borrow_mut() = Some(served.clone()));
+            Self(served)
+        }
+
+        /// Every address asked for so far.
+        pub fn urls(&self) -> Vec<String> {
+            self.0.urls.borrow().clone()
+        }
+    }
+
+    impl Drop for Serve {
+        fn drop(&mut self) {
+            CURRENT.with(|c| *c.borrow_mut() = None);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +589,108 @@ mod tests {
             Err(Outcome::BadChecksum)
         );
         assert!(!tool.installed(&other));
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openscad_installs_from_a_mac_disk_image() {
+        use crate::print3d::engines::Os;
+        use std::os::unix::fs::PermissionsExt;
+        let cfg = tmp("dmg");
+        let tools = cfg.join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        for (name, body) in [
+            (
+                "hdiutil",
+                "case \"$1\" in\nattach) mkdir -p \"$6/OpenSCAD.app/Contents/MacOS\"; echo bin > \"$6/OpenSCAD.app/Contents/MacOS/OpenSCAD\";;\ndetach) rm -rf \"$3/OpenSCAD.app\";;\nesac\n",
+            ),
+            ("ditto", "cp -R \"$1\" \"$2\"\n"),
+        ] {
+            let path = tools.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let host = Host {
+            os: Os::Macos,
+            arm: true,
+            home: None,
+            path: Vec::new(),
+            roots: Vec::new(),
+            flatpak: Vec::new(),
+            tools: Some(tools),
+        };
+        let body = b"image".to_vec();
+        let got = openscad()
+            .install_on(
+                &cfg,
+                &asset(&body, "dmg"),
+                &Served(body),
+                &Control::default(),
+                &mut |_| {},
+                || Some(host),
+            )
+            .unwrap();
+        assert_eq!(
+            got,
+            cfg.join("bin/openscad/OpenSCAD.app/Contents/MacOS/OpenSCAD")
+        );
+        assert!(openscad().installed(&cfg));
+        assert_eq!(fs::read_dir(cfg.join("bin")).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uvtools_installs_from_the_mac_zip_layout() {
+        let cfg = tmp("maczip");
+        let inside = "UVtools.app/Contents/MacOS/UVtoolsCmd";
+        let body = zip(&[(inside.into(), b"bin")]);
+        let got = uvtools()
+            .install(
+                &cfg,
+                &asset(&body, "zip"),
+                &Served(body),
+                &Control::default(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(got, cfg.join("bin/uvtools").join(inside));
+        assert!(crate::print3d::uvtools_installed(&cfg));
+        assert_eq!(crate::print3d::find_uvtools(&cfg).unwrap().path, got);
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn a_first_use_install_downloads_once_and_explains_failures() {
+        struct Down;
+        impl Fetch for Down {
+            fn open(&self, _: &str, _: u64) -> Result<md::Opened, String> {
+                Err("no network".into())
+            }
+        }
+        let cfg = tmp("first");
+        let tool = Tool {
+            name: "first",
+            version: "v1",
+            program: "run",
+            one_top_folder: false,
+            builds: &[],
+        };
+        assert_eq!(
+            tool.install_on_first_use(&cfg, "First", &Down, &|| false),
+            Err("First has no download for this computer.".into())
+        );
+        let served = fake::Serve::program("https://github.com/acme/run", b"bin");
+        assert_eq!(
+            tool.install_on_first_use(&cfg, "First", &Down, &|| true),
+            Err("The First install was cancelled.".into())
+        );
+        for _ in 0..2 {
+            let got = tool.install_on_first_use(&cfg, "First", &Down, &|| false);
+            assert_eq!(got, Ok(cfg.join("bin/first").join(exe("run"))));
+        }
+        assert_eq!(served.urls().len(), 2);
         let _ = fs::remove_dir_all(&cfg);
     }
 }

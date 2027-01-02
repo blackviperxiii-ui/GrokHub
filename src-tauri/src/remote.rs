@@ -238,8 +238,6 @@ pub enum Route {
     Events,
     Remember,
     Tts,
-    /// Authenticated loopback-only coding-task hand-off.
-    CodeTask,
     Call(String),
     /// Companion endpoint proxied over loopback to `NodeHost` (`/node/v1/*`, never `/mcp/*`).
     Node(String),
@@ -267,8 +265,7 @@ pub fn route(method: &Method, url: &str) -> Route {
             (Method::Get, "/events") => Route::Events,
             (Method::Post, "/remember") => Route::Remember,
             (Method::Post, "/tts") => Route::Tts,
-            (Method::Post, "/code-task") => Route::CodeTask,
-            (_, "/hello" | "/events" | "/remember" | "/tts" | "/code-task") => Route::Wrong(405),
+            (_, "/hello" | "/events" | "/remember" | "/tts") => Route::Wrong(405),
             (Method::Post, _) => match rest.strip_prefix("/call/") {
                 Some(name) if !name.is_empty() => Route::Call(name.to_string()),
                 _ => Route::Wrong(404),
@@ -791,11 +788,13 @@ impl WebAccess {
             let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             if running.is_none() {
                 let store_dir = tls.map(Path::to_path_buf);
+                // Same lock order as forgetting, so a phone forgotten now stays gone.
+                let mut rem = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
                 *self.store_dir.lock().unwrap_or_else(|e| e.into_inner()) = store_dir.clone();
                 if let Some(dir) = &store_dir {
-                    let loaded = crate::remote_devices::RememberedStore::load(dir);
-                    *self.remembered.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+                    *rem = crate::remote_devices::RememberedStore::load(dir);
                 }
+                drop(rem);
                 let plain = match tls {
                     Some(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                     None => SocketAddr::new(bind, port),
@@ -968,6 +967,17 @@ impl WebAccess {
             if let Some(alert) = chat_alert_from_event(chat, &payload["event"], seq) {
                 let _ = self.notify_alert(&alert);
             }
+        }
+    }
+
+    /// Reads the remembered phones saved under `dir` once, so they can be
+    /// listed and revoked before web access has started.
+    pub fn load_store(&self, dir: &Path) {
+        let mut rem = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store_dir = self.store_dir.lock().unwrap_or_else(|e| e.into_inner());
+        if store_dir.is_none() {
+            *rem = crate::remote_devices::RememberedStore::load(dir);
+            *store_dir = Some(dir.to_path_buf());
         }
     }
 
@@ -1243,63 +1253,7 @@ fn handle(mut req: Request, job: &Job, slot: Slot, node_polls: Arc<AtomicUsize>)
     let paired = paired_code || remembered_hit;
     match route(req.method(), req.url()) {
         Route::Hello => send_json(req, 200, &json!({ "kind": KIND, "version": VERSION })),
-        Route::Events | Route::Remember | Route::Tts | Route::CodeTask if !paired => refuse(req),
-        Route::CodeTask => {
-            // Loopback-only: outside orchestrators attach over authenticated
-            // loopback when Web Access is on; LAN peers use the desktop app.
-            if !req.remote_addr().is_some_and(|addr| addr.ip().is_loopback()) {
-                return send_json(
-                    req,
-                    403,
-                    &json!({ "ok": false, "error": "code-task is loopback-only." }),
-                );
-            }
-            let mut body = Vec::new();
-            let read = req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut body);
-            if read.is_err() || body.len() > MAX_BODY {
-                return send_json(
-                    req,
-                    413,
-                    &json!({ "ok": false, "error": "That code-task request is too big." }),
-                );
-            }
-            let Ok(args) = serde_json::from_slice::<Value>(&body) else {
-                return send_json(req, 400, &json!({ "ok": false, "error": "Bad code-task JSON." }));
-            };
-            let repo = args["repo"].as_str().unwrap_or("").trim();
-            let branch = args["branch"].as_str().unwrap_or("").trim();
-            let spec = args["spec"].as_str().unwrap_or("").trim();
-            if repo.is_empty() || branch.is_empty() || spec.is_empty() {
-                return send_json(
-                    req,
-                    400,
-                    &json!({ "ok": false, "error": "code-task needs repo, branch, and spec." }),
-                );
-            }
-            let req_task = nyx_agent::code_task::CodeTaskRequest {
-                repo: PathBuf::from(repo),
-                branch: branch.to_string(),
-                spec: PathBuf::from(spec),
-                local_only: args["localOnly"].as_bool().unwrap_or(false)
-                    || args["local_only"].as_bool().unwrap_or(false),
-                json: true,
-            };
-            let config = match &job.store_dir {
-                Some(dir) => dir.clone(),
-                None => nyx_core::paths::config_dir(),
-            };
-            match nyx_agent::code_task::run(&req_task, &config, None) {
-                Ok(result) => match serde_json::to_value(&result) {
-                    Ok(v) => send_json(req, 200, &v),
-                    Err(e) => send_json(
-                        req,
-                        500,
-                        &json!({ "ok": false, "error": format!("encode failed: {e}") }),
-                    ),
-                },
-                Err(e) => send_json(req, 400, &json!({ "ok": false, "error": e.message })),
-            }
-        }
+        Route::Events | Route::Remember | Route::Tts if !paired => refuse(req),
         Route::Events => {
             // A stream lasts as long as the tab; it doesn't hold a call's place.
             drop(slot);
@@ -1884,9 +1838,12 @@ mod tests {
         );
         assert_eq!(
             route(&Method::Post, "/remote/v1/code-task"),
-            Route::CodeTask
+            Route::Wrong(404)
         );
-        assert_eq!(route(&Method::Get, "/remote/v1/code-task"), Route::Wrong(405));
+        assert_eq!(
+            route(&Method::Get, "/remote/v1/code-task"),
+            Route::Wrong(404)
+        );
         assert_eq!(route(&Method::Post, "/remote/v1/call/"), Route::Wrong(404));
         assert_eq!(
             route(&Method::Get, "/remote/v1/call/send_chat"),
@@ -3735,6 +3692,196 @@ mod tests {
         );
 
         restarted.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-{tag}-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// Web access behind its TLS front, as the app starts it.
+    fn serve_tls(access: &WebAccess, dir: &Path) -> WebAccessView {
+        access
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                Some(dir),
+                Arc::new(|_, _| Ok(Value::Null)),
+                Arc::new(|_| None),
+            )
+            .expect("starts")
+    }
+
+    fn link_port(view: &WebAccessView, scheme: &str) -> u16 {
+        let prefix = format!("{scheme}://127.0.0.1:");
+        view.links
+            .iter()
+            .find_map(|l| l.strip_prefix(prefix.as_str()))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("a localhost link")
+    }
+
+    /// The status of one POST through the TLS front.
+    fn post_tls(dir: &Path, port: u16, path: &str, code: &str, body: &str) -> u16 {
+        use rustls::pki_types::pem::PemObject;
+        let pem = std::fs::read(dir.join(crate::remote_tls::DIR).join("cert.pem")).expect("cert");
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from_pem_slice(&pem).expect("pem"))
+            .expect("root");
+        // Keep ring provider until workspace switches to aws-lc-rs.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1").expect("name");
+        let conn = rustls::ClientConnection::new(Arc::new(config), name).expect("client");
+        let sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        sock.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        write!(
+            tls,
+            "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("send");
+        let mut raw = Vec::new();
+        let _ = tls.read_to_end(&mut raw);
+        let raw = String::from_utf8_lossy(&raw);
+        raw.split(' ')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("no status in {raw:?}"))
+    }
+
+    #[test]
+    fn a_paired_browser_over_tls_cannot_run_a_code_task() {
+        let dir = scratch("code-task-tls");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let git = |args: &[&str]| {
+            let out = nyx_core::proc_util::command("git")
+                .args(["-c", "user.name=user", "-c", "user.email=user@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "develop"]);
+        git(&["commit", "--allow-empty", "-m", "seed"]);
+        let seed = git(&["rev-parse", "HEAD"]);
+        let spec = dir.join("spec.json");
+        let order = json!({
+            "goal": "Add hello.rs",
+            "verify": "exit 0",
+            "target": {"writes": ["hello.rs"]},
+            "acceptance": [{"kind": "command", "run": "exit 0"}],
+            "report": {"format": "plain"}
+        });
+        std::fs::write(&spec, order.to_string()).expect("spec");
+        let body = json!({"repo": repo, "branch": "feat/x", "spec": spec, "localOnly": true});
+
+        let access = WebAccess::default();
+        let view = serve_tls(&access, &dir);
+        let port = link_port(&view, "https");
+        let call = "/remote/v1/call/get_settings";
+        assert_eq!(post_tls(&dir, port, call, &view.code, "{}"), 200);
+        let status = post_tls(
+            &dir,
+            port,
+            "/remote/v1/code-task",
+            &view.code,
+            &body.to_string(),
+        );
+        access.stop();
+        assert_eq!(status, 404);
+        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"]), "develop");
+        assert_eq!(git(&["rev-parse", "HEAD"]), seed);
+        assert!(!repo.join("hello.rs").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two remembered phones saved in `dir`: (id, token) each.
+    fn two_phones(dir: &Path) -> [(String, String); 2] {
+        let mut store = crate::remote_devices::RememberedStore::default();
+        let phones = [1, 2].map(|at| {
+            let (record, token) = store.remember(FIREFOX_ANDROID, at);
+            (record.id, token)
+        });
+        store.save(dir).expect("saved");
+        phones
+    }
+
+    fn phone_ids(dir: &Path) -> Vec<String> {
+        crate::remote_devices::RememberedStore::load(dir)
+            .views()
+            .into_iter()
+            .map(|phone| phone.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_remembered_phone_can_be_seen_and_forgotten_before_web_access_starts() {
+        let dir = scratch("forget-before-start");
+        let [(lost, lost_token), (kept, kept_token)] = two_phones(&dir);
+
+        let access = WebAccess::default();
+        access.load_store(&dir);
+        let listed = access.devices();
+        assert!(!listed.on);
+        let ids: Vec<String> = listed.remembered.into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, [kept.clone(), lost.clone()]);
+
+        assert_eq!(access.forget_device(&lost).remembered.len(), 1);
+        assert_eq!(phone_ids(&dir), [kept]);
+
+        let port = link_port(&serve_tls(&access, &dir), "http");
+        access.load_store(&dir);
+        assert_eq!(access.devices().remembered.len(), 1);
+        assert_eq!(
+            call_as(port, "get_settings", &lost_token, FIREFOX_ANDROID, "").0,
+            401
+        );
+        assert_eq!(
+            call_as(port, "get_settings", &kept_token, FIREFOX_ANDROID, "").0,
+            200
+        );
+        access.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_remembered_phone_can_be_signed_out_before_web_access_starts() {
+        let dir = scratch("forget-all-before-start");
+        let phones = two_phones(&dir);
+
+        let access = WebAccess::default();
+        access.load_store(&dir);
+        assert!(access.forget_all().remembered.is_empty());
+        assert_eq!(phone_ids(&dir), Vec::<String>::new());
+
+        let port = link_port(&serve_tls(&access, &dir), "http");
+        for (_, token) in &phones {
+            assert_eq!(
+                call_as(port, "get_settings", token, FIREFOX_ANDROID, "").0,
+                401
+            );
+        }
+        access.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

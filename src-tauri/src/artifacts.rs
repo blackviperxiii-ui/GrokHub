@@ -53,7 +53,9 @@ pub fn list(config_dir: &Path) -> Vec<Artifact> {
 
 /// [`list`] with a chat-ownership filter for remote browser callers.
 pub fn list_with(config_dir: &Path, may_read: &dyn Fn(&str) -> bool) -> Vec<Artifact> {
+    let trashed = history::trashed_ids(config_dir);
     let mut chats = history::list(config_dir);
+    chats.retain(|chat| !trashed.contains(&chat.id));
     // Scan newest-updated chats first so hitting ARTIFACTS_CAP keeps recent artifacts.
     chats.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
     let mut out = Vec::new();
@@ -615,5 +617,29 @@ mod tests {
             items.iter().all(|a| a.name != "secret.png"),
             "symlinked dir leaked artifact: {items:?}"
         );
+    }
+
+    #[test]
+    fn a_deleted_chats_media_leaves_the_gallery_until_restored() {
+        let d = dirs("trashed");
+        for (id, name) in [
+            ("shell-art-gone", "gone.png"),
+            ("shell-art-kept", "kept.png"),
+        ] {
+            write_session(&d.config, id, "pictures", "Here it is.");
+            let media = d.config.join("sessions").join(id).join("media");
+            std::fs::create_dir_all(&media).unwrap();
+            std::fs::write(media.join(name), png_bytes()).unwrap();
+        }
+        let names = || {
+            let mut names: Vec<String> = list(&d.config).into_iter().map(|a| a.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(), ["gone.png", "kept.png"]);
+        crate::chat_tabs::soft_delete_tab(&d.config, "shell-art-gone", nyx_core::now_ms()).unwrap();
+        assert_eq!(names(), ["kept.png"]);
+        crate::chat_tabs::restore_deleted_tab(&d.config, "shell-art-gone").unwrap();
+        assert_eq!(names(), ["gone.png", "kept.png"]);
     }
 }

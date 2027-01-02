@@ -1828,11 +1828,16 @@ pub fn with<T>(
     if !session.pins.is_empty() {
         session.restore(&registry)?;
     }
+    let had = session.selection.machine.clone();
     let done = change(&mut session, &registry)?;
     if !session.pins.is_empty() {
         session.restore(&registry)?;
     }
     let mut state = session.state(&registry)?;
+    // The page sends back the printer it opened with, which is no choice.
+    if session.picked && session.selection.machine != had {
+        let _ = super::profiles::remember_choice(config_dir, &session.selection.machine);
+    }
     let before = old.and_then(|old| old.state(&registry).ok());
     let changed = before.as_ref() != Some(&state);
     if changed {

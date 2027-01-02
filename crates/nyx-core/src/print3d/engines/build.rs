@@ -43,7 +43,7 @@ pub(in crate::print3d) fn refusal(id: EngineId, program: &Path) -> Option<String
 }
 
 /// The version in a Creality Print program's files.
-pub(super) fn creality_version(program: &Path) -> Option<String> {
+pub(in crate::print3d) fn creality_version(program: &Path) -> Option<String> {
     match creality(program) {
         Creality::Cli(version) => version,
         Creality::Old(version) => Some(version),

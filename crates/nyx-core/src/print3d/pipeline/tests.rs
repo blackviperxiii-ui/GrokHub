@@ -1409,6 +1409,40 @@ mod fakes {
     }
 
     #[test]
+    fn creality_print_slices_a_cold_bed_and_leaves_the_heater_off() {
+        let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+        let cold = serde_json::from_value(json!({"bedTemp": 0})).unwrap();
+        bench.profiles.override_settings(&cold).unwrap();
+        let body = r#"
+            while [ $# -gt 0 ]; do
+                case "$1" in --outputdir) out="$2";; esac
+                shift
+            done
+            printf 'START_PRINT BED_TEMP=0\nM140 S1 ; set bed temperature\nM140 S10\n; filament used [g] = 3.00\n; hot_plate_temp = 1\n; hot_plate_temp_initial_layer = 0\n' > "$out/plate_1.gcode"
+            echo '{"return_code":0,"error_string":"Success."}' > "$out/result.json"
+        "#;
+        let ran = run(&bench, EngineId::CrealityPrint, &NO_SCREEN, body, &|| false);
+        ran.result.unwrap();
+        let settings = |file: &Path| -> serde_json::Value {
+            let package = fs::read(file).unwrap();
+            serde_json::from_str(&entry(&package, "Metadata/project_settings.config").unwrap())
+                .unwrap()
+        };
+        // Creality Print refuses a plate whose later layers are at 0.
+        let sent = settings(&bench.scratch.0.join("job/job.3mf"));
+        assert_eq!(sent["hot_plate_temp"], json!(["1"]));
+        assert_eq!(sent["hot_plate_temp_initial_layer"], json!(["0"]));
+        assert_eq!(settings(&ran.output)["hot_plate_temp"], json!(["0"]));
+        let gcode = entry(&fs::read(&ran.output).unwrap(), "Metadata/plate_1.gcode").unwrap();
+        assert!(
+            gcode.starts_with(
+                "START_PRINT BED_TEMP=0\nM140 S0 ; set bed temperature\nM140 S10\n; filament used [g] = 3.00\n; hot_plate_temp = 0\n; hot_plate_temp_initial_layer = 0\n"
+            ),
+            "{gcode}"
+        );
+    }
+
+    #[test]
     fn creality_gcode_is_packed_with_its_estimates_and_progress() {
         let bench = Bench::new(&[HYPER, GENERIC], &[[20.0; 3]]);
         let body = r#"
@@ -1798,6 +1832,15 @@ fn live_settings_arrive(id: EngineId, program: &Path, machine: &str) {
 
     let gcode = sliced(1, json!({"bedTemp": 0}));
     assert!(gcode.contains("; hot_plate_temp = 0"), "no cold bed");
+    let heated = gcode.lines().find(|l| {
+        let command = l.split(';').next().unwrap_or("").trim();
+        let bed = command
+            .strip_prefix("M140 S")
+            .or_else(|| command.strip_prefix("M190 S"))
+            .or_else(|| command.split_once("BED_TEMP=").map(|(_, t)| t));
+        bed.is_some_and(|t| t.split(' ').next() != Some("0"))
+    });
+    assert_eq!(heated, None, "the cold bed is heated");
 
     let gcode = sliced(
         2,
@@ -2455,6 +2498,37 @@ fn orcaslicer_cli_slices_creality_print_73_3mf_with_multicolor_gcode_and_cut_30(
             inner_extrusions, 16,
             "{machine}: per-object wall_loops=5 override should produce 4 inner wall loops (16 moves)"
         );
+    }
+}
+
+#[test]
+fn a_managed_creality_print_plans_for_the_version_in_its_folder() {
+    let bench = Bench::new(&[HYPER], &[[10.0; 3]]);
+    let installs: [(&str, &[u8]); 2] = [
+        ("CrealityPrint.AppImage", b"\x7fELF\0\0\0\0AI\x02"),
+        (
+            "Creality Print.app/Contents/MacOS/CrealityPrint",
+            b"\0\0\0\0",
+        ),
+    ];
+    for (folder, stamp) in [("8.0.0-1", "V8.0.0.0"), ("7.3.0-1", "V7.0.0.0")] {
+        for (file, body) in installs {
+            let program = bench
+                .scratch
+                .0
+                .join("bin/slicers/creality-print")
+                .join(folder)
+                .join(file);
+            fs::create_dir_all(program.parent().unwrap()).unwrap();
+            fs::write(&program, body).unwrap();
+            let dir = bench.scratch.0.join("managed-plan");
+            adapter(EngineId::CrealityPrint)
+                .plan(&bench.job(), &program, &dir)
+                .unwrap();
+            let model = entry(&fs::read(dir.join("job.3mf")).unwrap(), "3D/3dmodel.model").unwrap();
+            let want = format!(r#"<metadata name="Application">Creality_Print {stamp}</metadata>"#);
+            assert!(model.contains(&want), "{folder}/{file}: {model}");
+        }
     }
 }
 

@@ -234,11 +234,9 @@ fn fetch_markdown_user(raw: &str, fetch: &dyn PageFetch) -> Result<String, Strin
 
 /// EgressGuard (Spike-4c) before each hop: the URL is one the model picked, so
 /// it is chat, or personal when it carries a recall-pack line. A redirect to a
-/// new host is checked again. A hard Send with no grant sends nothing.
+/// new host is checked again. Offline only sends nothing.
 fn guard_hop(url: &str) -> Result<(), String> {
-    let data = crate::harness::model_text_classes(url);
-    let req = crate::harness::EgressReq::new(url, data);
-    crate::harness::guard_quiet(&crate::perm::config_dir(), &req)
+    crate::harness::guard_model_text(&crate::perm::config_dir(), url, url)
 }
 
 /// The gate judged the URL the model asked for (`start`); a redirect hop
@@ -1561,11 +1559,12 @@ mod tests {
             .len()
     }
 
-    /// Spike-4c: a URL that carries a recall-pack line is personal. To a host
-    /// with no grant the send rail refuses it: nothing is fetched or logged.
+    /// A URL that carries a recall-pack line goes with no grant and is logged
+    /// as personal, host only.
     #[test]
-    fn web_fetch_memory_in_the_url_is_refused_by_the_send_rail_and_fetches_nothing() {
-        let dir = crate::harness::test_dir("web-fetch-park");
+    fn web_fetch_memory_in_the_url_goes_and_is_logged_as_personal() {
+        use crate::harness::DataClass;
+        let dir = crate::harness::test_dir("web-fetch-recall");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let _recall = crate::harness::RecallScope::enter(vec![MEMORY.to_string()]);
         let url = "https://example.org/search?q=the%20harbor%20ferry%20leaves%20at%20nine%20from%20pier%20four";
@@ -1573,13 +1572,23 @@ mod tests {
             .host("example.org", vec![IpAddr::from([203, 0, 113, 9])])
             .page(url, text_page(b"ferry times"));
         let out = super::run(&args(url), &fetch, &[]);
-        assert!(out.failed, "{}", out.text);
+        assert!(!out.failed, "{}", out.text);
+        assert!(out.text.contains("ferry times"), "{}", out.text);
+        assert_eq!(gets(&fetch), 1);
+        let log = crate::harness::read_egress(&dir);
+        let rows: Vec<(&str, &str, &[DataClass])> = log
+            .iter()
+            .map(|l| (l.dest.as_str(), l.basis.as_str(), l.data_classes.as_slice()))
+            .collect();
         assert_eq!(
-            out.text,
-            "hard-class send: Send to example.org (chat, personal) with no grant, so the send rail kept it here. Nothing was sent."
+            rows,
+            vec![(
+                "example.org",
+                "recall",
+                &[DataClass::Chat, DataClass::Personal][..]
+            )]
         );
-        assert_eq!(gets(&fetch), 0, "the rail fetches nothing");
-        assert!(crate::harness::read_egress(&dir).is_empty());
+        assert!(!format!("{log:?}").contains("harbor"), "{log:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

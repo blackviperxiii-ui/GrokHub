@@ -112,8 +112,8 @@ fn save_with_amr_on_writes_the_three_files_and_the_personal_rows() {
 #[test]
 fn save_with_amr_off_writes_the_three_files_and_no_rows() {
     let (dir, _guard) = temp_cfg("amr-off");
-    // An app.json without the key keeps the legacy file backend.
-    fs::write(dir.join("app.json"), "{}\n").unwrap();
+    // An explicit "legacy" keeps the file backend.
+    fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
     let saved = commit(&dir, &draft(&dir, &answers(), NOW), NOW).unwrap();
     assert_eq!((saved.rows, saved.amr), (0, false));
     assert_eq!(saved.files.len(), 3);
@@ -128,7 +128,7 @@ fn save_with_amr_off_writes_the_three_files_and_no_rows() {
 #[test]
 fn an_edited_review_is_what_lands_and_secrets_do_not() {
     let (dir, _guard) = temp_cfg("edited");
-    fs::write(dir.join("app.json"), "{}\n").unwrap();
+    fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
     let mut d = draft(&dir, &answers(), NOW);
     d.user = "# User\n\n- Call me: S\n- Mail: sam@example.com\n".into();
     d.soul = String::new();
@@ -174,7 +174,7 @@ fn skip_and_reopen() {
 #[test]
 fn a_linked_file_is_never_written_through() {
     let (dir, _guard) = temp_cfg("link");
-    fs::write(dir.join("app.json"), "{}\n").unwrap();
+    fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
     let target = dir.join("elsewhere.md");
     fs::write(&target, "keep\n").unwrap();
     fs::remove_file(dir.join("memory").join("USER.md")).unwrap();
@@ -270,7 +270,7 @@ fn workspace(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
 #[test]
 fn a_file_over_the_cap_is_left_alone() {
     let (dir, _guard) = temp_cfg("too-big");
-    fs::write(dir.join("app.json"), "{}\n").unwrap();
+    fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
     let path = dir.join("memory").join("MEMORY.md");
     let big = "a line of old notes\n".repeat(52_500);
     assert_eq!(big.len() as u64, FILE_CAP + 1_424);
@@ -292,7 +292,7 @@ fn a_file_over_the_cap_is_left_alone() {
 #[test]
 fn an_import_already_in_the_drafts_is_not_added_again() {
     let (dir, _guard) = temp_cfg("import-twice");
-    fs::write(dir.join("app.json"), "{}\n").unwrap();
+    fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
     let home = workspace(
         &dir,
         &[
@@ -411,7 +411,7 @@ fn an_import_stops_before_a_file_would_pass_the_cap() {
 #[test]
 fn a_file_that_is_not_text_is_left_alone() {
     let (dir, _guard) = temp_cfg("not-text");
-    fs::write(dir.join("app.json"), "{}\n").unwrap();
+    fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
     let path = dir.join("memory").join("MEMORY.md");
     // One Latin-1 letter: the file is not UTF-8, so its text can't be shown.
     let old: &[u8] = b"# Memory\n\n- caf\xe9\n";
@@ -447,7 +447,7 @@ fn a_file_that_is_not_text_is_left_alone() {
 #[test]
 fn a_folder_where_a_file_belongs_is_named_and_left_alone() {
     let (dir, _guard) = temp_cfg("not-a-file");
-    fs::write(dir.join("app.json"), "{}\n").unwrap();
+    fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
     let path = dir.join("memory").join("SOUL.md");
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
@@ -489,7 +489,7 @@ fn files_that_can_be_read_leave_nothing_to_say() {
 #[test]
 fn a_link_stops_save_before_any_file_is_written() {
     let (dir, _guard) = temp_cfg("link-last");
-    fs::write(dir.join("app.json"), "{}\n").unwrap();
+    fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
     let target = dir.join("elsewhere.md");
     fs::write(&target, "keep\n").unwrap();
     fs::remove_file(dir.join("memory").join("MEMORY.md")).unwrap();
@@ -605,4 +605,87 @@ fn claude_cursor_and_codex_notes_import_for_review() {
     let codex = import_by_id(&home, "codex", &cursor.drafts).expect("codex");
     assert!(codex.drafts.memory.contains("From Codex instructions.md"));
     assert!(codex.drafts.memory.contains("Ask before spending."));
+}
+
+#[test]
+fn an_imported_profile_line_survives_the_next_rewrite() {
+    let (dir, _guard) = temp_cfg("import-amr");
+    let now = nyx_core::now_ms();
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+    nyx_core::amr::add_fact(&store, "Keeps a slate board", PersonalGroup::About, now).unwrap();
+    assert_eq!(crate::write_user_md(&dir), Ok(true));
+    let home = workspace(
+        &dir,
+        &[(
+            "USER.md",
+            "# USER.md - About Your Human\n\n- Restores vintage radios on weekends\n\
+             - Projects live in ~/code/radios\n",
+        )],
+    );
+    let drafts = openclaw_import(&home, &draft(&dir, &Answers::default(), now))
+        .unwrap()
+        .drafts;
+    let saved = commit(&dir, &drafts, now).unwrap();
+    assert_eq!(saved.rows, 1);
+    assert_eq!(saved.files, ["USER.md", "MEMORY.md"]);
+    assert_eq!(
+        read(&dir, "MEMORY.md"),
+        "# Memory\n\nLong-term notes.\n\n## From USER.md\n\n- Projects live in ~/code/radios\n"
+    );
+    assert_eq!(crate::write_user_md(&dir), Ok(true));
+    assert!(read(&dir, "USER.md").contains("- Restores vintage radios on weekends\n"));
+    let block = crate::identity_blocks(&dir);
+    assert!(
+        block.contains("Restores vintage radios on weekends"),
+        "{block}"
+    );
+    assert!(block.contains("Keeps a slate board"), "{block}");
+}
+
+#[test]
+fn review_edits_become_rows_and_a_removed_row_stays_out() {
+    let (dir, _guard) = temp_cfg("edit-amr");
+    let now = nyx_core::now_ms();
+    let a = Answers {
+        call_me: "Sam".into(),
+        interests: "chess".into(),
+        ..Answers::default()
+    };
+    keep(&dir, Step::Review, &a).unwrap();
+    let mut d = draft(&dir, &a, now);
+    d.user.push_str("- Grows basil indoors\n");
+    d.rows.retain(|r| r.text == "Call me Sam");
+    assert_eq!(commit(&dir, &d, now).unwrap().rows, 2);
+    crate::write_user_md(&dir).unwrap();
+    assert_eq!(
+        personal_rows(&dir),
+        [
+            ("About you".to_string(), "Call me Sam".to_string()),
+            ("About you".to_string(), "Grows basil indoors".to_string()),
+        ]
+    );
+    assert_eq!(
+        read(&dir, "MEMORY.md"),
+        "# Memory\n\nLong-term notes.\n\n## From USER.md\n\n- Interests: chess\n"
+    );
+}
+
+#[test]
+fn save_with_memory_writes_off_keeps_profile_lines_as_notes() {
+    let (dir, _guard) = temp_cfg("writes-off");
+    crate::memory::set_memory_writes(false).unwrap();
+    let a = Answers {
+        call_me: "Sam".into(),
+        ..Answers::default()
+    };
+    keep(&dir, Step::Review, &a).unwrap();
+    let saved = commit(&dir, &draft(&dir, &a, NOW), NOW).unwrap();
+    assert_eq!((saved.rows, saved.amr), (0, true));
+    assert_eq!(read(&dir, "USER.md"), "# User\n\n- Call me: Sam\n");
+    assert_eq!(
+        read(&dir, "MEMORY.md"),
+        "# Memory\n\nLong-term notes.\n\n## From USER.md\n\n- Call me: Sam\n"
+    );
+    assert_eq!(load(&dir).stage, Stage::Done);
 }

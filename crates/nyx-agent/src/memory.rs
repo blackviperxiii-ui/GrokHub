@@ -529,8 +529,8 @@ fn judge_rewrite(old: &str, new_body: &str, dropped: &[String]) -> DreamVerdict 
 /// First-turn recall, fenced and capped. `None` when there is nothing to say.
 /// Failure to open the index returns `None` so a turn still runs.
 ///
-/// A missing `app.json` (new install) also reads the agent memory repo.
-/// An existing file that omits `memory_backend` stays on the index.
+/// The agent memory repo is read unless `app.json` sets `"memory_backend"`
+/// to `"legacy"`, which stays on the index.
 /// When AMR is on, dual-read leads with AMR lines, drops identical lines, and
 /// never shows a tombstoned or locked node. Legacy reads only the index.
 ///
@@ -867,9 +867,8 @@ fn pack_legacy(hits: Vec<Hit>, already: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// AMR is on when `app.json` is missing (a new install) or sets
-/// `"memory_backend": "amr"`. An existing file that omits the key stays legacy.
-/// `memory_migrated` does not override that omission.
+/// AMR is on unless `app.json` sets `"memory_backend": "legacy"`. Nothing
+/// writes that key, so a missing file or a missing key means on.
 pub fn amr_enabled() -> bool {
     amr_enabled_at(&crate::perm::config_dir())
 }
@@ -878,7 +877,7 @@ pub(crate) fn amr_enabled_at(dir: &Path) -> bool {
     let Some(value) = read_app_json_at(dir) else {
         return true;
     };
-    value.get("memory_backend").and_then(|b| b.as_str()) == Some("amr")
+    value.get("memory_backend").and_then(|b| b.as_str()) != Some("legacy")
 }
 
 /// Model dream is on only when `app.json` sets `"dream_model": true`.
@@ -2720,8 +2719,8 @@ mod tests {
         remember_line(&store, &line("the harbor ferry leaves at nine"), 1).unwrap();
         let ask = "when does the harbor ferry leave today";
 
-        // An omitted key is an existing install: AMR is not read.
-        fs::write(cfg.join("app.json"), "{}\n").unwrap();
+        // Explicit legacy: AMR is not read.
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         assert!(!amr_enabled());
         let legacy = first_turn_injection(&ws, ask).unwrap();
         assert!(
@@ -3120,8 +3119,8 @@ mod tests {
         let (cfg, ws, _guard) = temp_pair("apps-inject");
         let keys = Arc::new(crate::harness::MemoryKeyStore::new());
         crate::harness::use_key_store_for(&cfg, keys);
-        // Omitted key: existing install, legacy. Scope facts still live in AMR.
-        fs::write(cfg.join("app.json"), "{}\n").unwrap();
+        // Explicit legacy. Scope facts still live in AMR.
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         assert!(!amr_enabled());
 
         let store = amr_store();
@@ -3183,7 +3182,7 @@ mod tests {
         let (cfg, ws, _guard) = temp_pair("apps-paused");
         let keys = Arc::new(crate::harness::MemoryKeyStore::new());
         crate::harness::use_key_store_for(&cfg, keys);
-        fs::write(cfg.join("app.json"), "{}\n").unwrap();
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         let store = amr_store();
         store.init().unwrap();
         for (item, name) in [
@@ -3630,7 +3629,7 @@ mod tests {
     #[test]
     fn later_turn_recall_injects_only_new_hits() {
         let (cfg, ws, _guard) = temp_pair("later");
-        fs::write(cfg.join("app.json"), "{}\n").unwrap();
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         fs::write(
             workspace_memory_path(&ws),
             "the harbor ferry leaves at nine\n",
@@ -3710,7 +3709,7 @@ mod tests {
     #[test]
     fn recall_token_cap_is_configurable() {
         let (cfg, ws, _guard) = temp_pair("cap");
-        fs::write(cfg.join("app.json"), "{}\n").unwrap();
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         let huge = format!("harbor {}\n", "light ".repeat(4_000));
         fs::write(workspace_memory_path(&ws), &huge).unwrap();
         let ask = "tell me about the harbor lights please";
@@ -3721,11 +3720,23 @@ mod tests {
             "{}",
             estimate_tokens(&wide)
         );
-        fs::write(cfg.join("app.json"), r#"{"recall_token_cap":0}"#).unwrap();
+        fs::write(
+            cfg.join("app.json"),
+            r#"{"memory_backend":"legacy","recall_token_cap":0}"#,
+        )
+        .unwrap();
         assert_eq!(inject_token_cap(), INJECT_TOKEN_CAP);
-        fs::write(cfg.join("app.json"), r#"{"recall_token_cap":9000}"#).unwrap();
+        fs::write(
+            cfg.join("app.json"),
+            r#"{"memory_backend":"legacy","recall_token_cap":9000}"#,
+        )
+        .unwrap();
         assert_eq!(inject_token_cap(), INJECT_TOKEN_CAP);
-        fs::write(cfg.join("app.json"), r#"{"recall_token_cap":80}"#).unwrap();
+        fs::write(
+            cfg.join("app.json"),
+            r#"{"memory_backend":"legacy","recall_token_cap":80}"#,
+        )
+        .unwrap();
         assert_eq!(inject_token_cap(), 80);
         let tight = first_turn_injection(&ws, ask).unwrap();
         let tight_tokens = estimate_tokens(&tight);
@@ -3739,18 +3750,40 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_app_json_reads_amr_and_an_omitted_key_stays_legacy() {
+    fn a_learned_fact_still_reaches_chat_after_an_unrelated_setting_is_saved() {
+        use nyx_core::amr::{add_fact, PersonalGroup};
+        let (cfg, ws, _guard) = temp_pair("backend-stays-on");
+        let fact = "Keeps a telescope on the balcony";
+        let ask = "where do I keep my telescope";
+        let store = amr_store();
+        store.init().unwrap();
+        add_fact(&store, fact, PersonalGroup::About, nyx_core::now_ms()).unwrap();
+        assert!(!cfg.join("app.json").exists());
+
+        nyx_core::app_json::patch(&cfg, &[("memoryRawTidyDone", true.into())]).unwrap();
+        let block = crate::identity_blocks(&cfg);
+        assert!(block.contains(fact), "{block}");
+        let pack = first_turn_injection(&ws, ask).unwrap_or_default();
+        assert!(pack.contains(fact), "{pack}");
+
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
+        assert_eq!(crate::identity_blocks(&cfg), "");
+        assert_eq!(first_turn_injection(&ws, ask), None);
+    }
+
+    #[test]
+    fn amr_stays_on_unless_the_backend_is_explicitly_legacy() {
         let (cfg, _ws, _guard) = temp_pair("backend");
         assert!(!cfg.join("app.json").exists());
         assert!(amr_enabled());
         fs::write(cfg.join("app.json"), "{}\n").unwrap();
-        assert!(!amr_enabled());
+        assert!(amr_enabled());
         fs::write(cfg.join("app.json"), "{\"memory_backend\":\"legacy\"}\n").unwrap();
         assert!(!amr_enabled());
         fs::write(cfg.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
         assert!(amr_enabled());
         fs::write(cfg.join("app.json"), "{\"memory_migrated\":true}\n").unwrap();
-        assert!(!amr_enabled());
+        assert!(amr_enabled());
     }
 
     /// Thirty notes all share "the"; only the newest names the save folder.
@@ -3775,7 +3808,7 @@ mod tests {
     #[test]
     fn a_short_prompt_recalls_by_its_own_stemmed_words() {
         let (cfg, ws, _guard) = temp_pair("saves");
-        fs::write(cfg.join("app.json"), "{}\n").unwrap();
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         write_thirty_notes(&ws);
         let block = first_turn_injection(&ws, "where are my saves").unwrap();
         assert!(block.contains("D:/Loadout/saves"), "{block}");
@@ -4054,7 +4087,7 @@ mod tests {
     #[test]
     fn the_pack_never_carries_more_than_five_index_chunks() {
         let (cfg, ws, _guard) = temp_pair("pack5");
-        fs::write(cfg.join("app.json"), "{}\n").unwrap();
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         let text: String = (0..9)
             .map(|i| format!("harbor lamp {i} is green\n\n"))
             .collect();
