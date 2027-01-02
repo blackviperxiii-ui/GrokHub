@@ -22,7 +22,7 @@
 ## What depends on it
 - The composer picker (`filter_slash_hits` merges cabin rows with Grok extras from `grok_command_hits`), `/recall` and AMR, and `/workflow` forwarding.
 ## Non-obvious
-- `/learn` belongs to the cabin: a Grok extra with the same verb must not become an insert-only chip.
+- `/learn` belongs to the cabin: a Grok extra with the same verb must not become an insert-only chip. `/inhabit` is retired in `src-tauri/src/slash.rs`: it is off the menu and points at `/sync`. The goal `/goal` pins rides in each desktop chat turn's context (`set_goal` in `crates/nyx-agent/src/prefix_cache.rs`). `/context` counts the live context against the last routed model's window (`context_fill` in `crates/nyx-agent/src/session.rs`). `/learn <path>` reads any path typed on the desktop and stays in the workspace for a paired browser.
 - `/workflow pause|resume|stop` with no target is `WorkflowUsage` and is not forwarded; any other first word is a launch name.
 - `/btw` keeps persist id `ask`; `/bg` with no task lists the background runs and what they found.
 - Slash results are stored with `SLASH_RESULT_PREFIX` so they stay on the pane. `message_origin` reads that tag (never the text) and makes them `ChatKind::Result`, which keeps one bubble as it ages and never folds into a thought (GL-05).
@@ -30,7 +30,6 @@
 - `/privacy` is a cabin view (run_privacy) and shadows the Grok CLI pager builtin. Slash text never writes a grant; only a Settings click in ui_privacy_rows or ui_scope_rows does. Its ghost Revoke rows (paint_privacy_revokes) answer a pointer click only.
 - `run_slash` calls dispatch_native_slash first on every thread. It returns false off native (Lab) threads; on them Remember, Dream, Inspect, Rewind, Usage and Workflow return true and skip the cabin match.
 - `/rewind step` / `/rewind step <n>` (`Slash::RewindStep`) lists or restores `file_checkpoint` steps for the thread's grok_session; bare `/rewind` stays N/A on native.
-- `/inhabit` is retired in `src-tauri/src/slash.rs`: it is off the menu and points at `/sync`. The goal `/goal` pins rides in each desktop chat turn's context (`set_goal` in `crates/nyx-agent/src/prefix_cache.rs`). `/context` counts the live context against the last routed model's window (`context_fill` in `crates/nyx-agent/src/session.rs`). `/learn <path>` reads any path typed on the desktop and stays in the workspace for a paired browser.
 ## See also
 - [amr](amr.md), [nyx-agent](nyx-agent.md). Desktop `src-tauri/src/slash.rs` runs /imagine, /journal, /learn, /mcps, /plugins, /resume. `/learn` reflects; `/learn chat|url|folder|.pdf` drafts a skill via `learn_skill` (scanner + Confirm). /download starts a catalog model or opens Local AI.
 - Preloaded Chat skills (`Source::Chat` rows in `src-tauri/src/skills.rs`) are slash hits in Chat only: the skill-hit builder in `slash.rs` skips them in a Code session, and `slash_ops.rs` answers a Chat skill typed in Code with "only available in Chat" and a removed one with "was removed. Restore it in Skills."
