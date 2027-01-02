@@ -19,9 +19,11 @@ import {
   pushToastOnly,
   pushUpdateNotice,
   removeNotice,
+  restoreNotices,
   saveNotices,
   shownText,
   spendAction,
+  takeNotices,
   unreadBadge,
   unreadCount,
   chatFrom,
@@ -186,6 +188,37 @@ describe("the Notifications menu's model", () => {
     expect(cleared.items).toEqual([]);
     expect(unreadCount(cleared)).toBe(0);
     expect(cleared.next).toBe(n.next);
+  });
+
+  it("takes only the named entries, and restoring puts every one back in its place", () => {
+    let n = NO_NOTICES;
+    n = pushNotice(n, "info", "oldest", 1);
+    n = pushNotice(n, "info", "middle", 2);
+    n = pushNotice(n, "error", "newest", 3);
+    // Read the middle one, then take the unread ones, as Clear these does.
+    const read = markNoticeRead(n, n.items[1].id);
+    const unreadIds = filterNotices(read, "unread").map((entry) => entry.id);
+    const { next, taken, watermark } = takeNotices(read, unreadIds);
+    expect(taken.map((t) => t.notice.text)).toEqual(["newest", "oldest"]);
+    expect(next.items.map((i) => i.text)).toEqual(["middle"]);
+    const restored = restoreNotices(next, taken, watermark);
+    expect(restored.items.map((i) => i.text)).toEqual(["newest", "middle", "oldest"]);
+    expect(restored.items.map((i) => i.read)).toEqual([false, true, false]);
+    // Restoring again, or taking ids that are not there, changes nothing.
+    expect(restoreNotices(restored, taken, watermark)).toBe(restored);
+    expect(takeNotices(restored, [999]).next).toBe(restored);
+    expect(takeNotices(restored, [999]).taken).toEqual([]);
+  });
+
+  it("a full take and restore keeps entries that arrived in between ahead", () => {
+    let n = NO_NOTICES;
+    n = pushNotice(n, "info", "one", 1);
+    n = pushNotice(n, "info", "two", 2);
+    const { next, taken, watermark } = takeNotices(n, n.items.map((i) => i.id));
+    expect(next.items).toEqual([]);
+    const arrived = pushNotice(next, "info", "meanwhile", 3);
+    const restored = restoreNotices(arrived, taken, watermark);
+    expect(restored.items.map((i) => i.text)).toEqual(["meanwhile", "two", "one"]);
   });
 
   it("a pressed Undo is spent but the entry stays; an Open button stays", () => {

@@ -328,6 +328,65 @@ export function clearNotices(notices: Notices): Notices {
   return { ...skipping(notices, notices.items), items: [] };
 }
 
+/** One entry a clear took, with the place it sat, so Undo can put it back. */
+export interface ClearedNotice {
+  notice: Notice;
+  index: number;
+}
+
+/** Takes the entries with these ids out of the bell (Clear all, or Clear
+ * these under a filter) and hands them back, so an Undo can restore them.
+ * The update-skip memory is kept, as in a full clear. `watermark` is the id
+ * the next new entry will take: anything at or past it arrived after the
+ * clear, which is how a restore tells arrivals from survivors. */
+export function takeNotices(
+  notices: Notices,
+  ids: readonly number[],
+): { next: Notices; taken: ClearedNotice[]; watermark: number } {
+  const gone = new Set(ids);
+  const taken: ClearedNotice[] = [];
+  const kept: Notice[] = [];
+  notices.items.forEach((notice, index) => {
+    if (gone.has(notice.id)) taken.push({ notice, index });
+    else kept.push(notice);
+  });
+  if (taken.length === 0) return { next: notices, taken, watermark: notices.next };
+  return {
+    next: { ...skipping(notices, taken.map((t) => t.notice)), items: kept },
+    taken,
+    watermark: notices.next,
+  };
+}
+
+/** Puts back the entries a clear took, each at the place it sat among the
+ * entries that were already there. Entries that arrived since (id at or
+ * past the clear's `watermark`) are newer and stay ahead, and one already
+ * back is not doubled. An update entry that comes back may be announced
+ * again, so its skip is forgotten. */
+export function restoreNotices(
+  notices: Notices,
+  taken: readonly ClearedNotice[],
+  watermark: number,
+): Notices {
+  const present = new Set(notices.items.map((n) => n.id));
+  const back = taken.filter((t) => !present.has(t.notice.id));
+  if (back.length === 0) return notices;
+  const arrivals = notices.items.filter((n) => n.id >= watermark);
+  const merged = notices.items.filter((n) => n.id < watermark);
+  for (const { notice, index } of [...back].sort((a, b) => a.index - b.index)) {
+    merged.splice(Math.min(index, merged.length), 0, notice);
+  }
+  const unskipped = back.some((t) => {
+    const version = updateVersion(t.notice);
+    return version !== undefined && version === notices.skippedUpdate;
+  });
+  return {
+    ...notices,
+    items: capped([...arrivals, ...merged]),
+    ...(unskipped ? { skippedUpdate: undefined } : {}),
+  };
+}
+
 /** A pressed one-time button (Undo) is spent: the entry stays as the record,
  * without it. Buttons that open something stay, since opening twice is fine. */
 export function spendAction(notices: Notices, id: number): Notices {
