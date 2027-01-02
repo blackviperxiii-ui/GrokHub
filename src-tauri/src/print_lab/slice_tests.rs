@@ -611,3 +611,82 @@ endsolid huge
     );
 
 }
+
+#[test]
+fn slice_start_without_quality_speed_cap_defaults_false() {
+    let parsed: SliceStart = serde_json::from_value(request()).unwrap();
+    assert!(!parsed.quality_speed_cap);
+
+    let mut capped = request();
+    capped["qualitySpeedCap"] = json!(true);
+    let parsed_capped: SliceStart = serde_json::from_value(capped).unwrap();
+    assert!(parsed_capped.quality_speed_cap);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quality_speed_cap_caps_fast_printers_keeps_slow_printers_and_honors_user_overrides() {
+    let lab = Lab::new("quality-cap");
+    fs::write(
+        lab.0.join("print-lab/part.stl"),
+        "solid part\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 10 10\nendloop\nendfacet\nendsolid part\n",
+    )
+    .unwrap();
+    let slicer_dir = install_fake_slicer(&lab);
+    fs::write(slicer_dir.join("keep"), "").unwrap();
+    fs::write(slicer_dir.join("go"), "").unwrap();
+
+    let slice_speed = |mut asked: Value| -> String {
+        asked["layout"] = json!([
+            {
+                "model": "part.stl",
+                "matrix": [1, 0, 0, 0, 1, 0, 0, 0, 1, 50, 60, 0],
+                "filament": 1
+            }
+        ]);
+        begin(&lab, asked).unwrap();
+        let done = wait_for(|s| !matches!(s, SliceState::Running { .. }));
+        assert!(matches!(done.state, SliceState::Done { .. }), "{done:?}");
+        let settings: Value = serde_json::from_str(
+            &fs::read_to_string(slicer_dir.join("project_settings.config")).unwrap(),
+        )
+        .unwrap();
+        settings["outer_wall_speed"].as_str().unwrap().to_string()
+    };
+
+    // AC-1 & AC-3: Ender-3 V2 (25 mm/s) stays at 25 with qualitySpeedCap under standard & functional.
+    let ender_machine = "Creality Ender-3 V2 0.4 nozzle";
+    let ender_opts = options(&lab.0, ender_machine).unwrap();
+    for purpose in ["standard", "functional"] {
+        let mut ender = request();
+        ender["machine"] = json!(ender_machine);
+        ender["process"] = json!(ender_opts.process);
+        ender["filaments"][0]["name"] = json!(ender_opts.filament);
+        ender["purpose"] = json!(purpose);
+        ender["qualitySpeedCap"] = json!(true);
+        assert_eq!(slice_speed(ender), "25", "{purpose}");
+    }
+
+    // AC-3: Explicit user override of 80 on Ender-3 V2 is applied verbatim.
+    let mut ender_override = request();
+    ender_override["machine"] = json!(ender_machine);
+    ender_override["process"] = json!(ender_opts.process);
+    ender_override["filaments"][0]["name"] = json!(ender_opts.filament);
+    ender_override["qualitySpeedCap"] = json!(true);
+    ender_override["overrides"] = json!({"outerWallSpeed": 80});
+    assert_eq!(slice_speed(ender_override), "80");
+
+    // AC-2: K2 Plus (200 mm/s) drops to 80 with qualitySpeedCap under standard.
+    let mut fast_capped = request();
+    fast_capped["qualitySpeedCap"] = json!(true);
+    assert_eq!(slice_speed(fast_capped), "80");
+
+    // AC-3: Explicit user override of 150 on K2 Plus is applied verbatim despite cap.
+    let mut fast_override = request();
+    fast_override["qualitySpeedCap"] = json!(true);
+    fast_override["overrides"] = json!({"outerWallSpeed": 150});
+    assert_eq!(slice_speed(fast_override), "150");
+
+    // AC-8: Omitted qualitySpeedCap leaves K2 Plus standard at 200.
+    assert_eq!(slice_speed(request()), "200");
+}

@@ -1,5 +1,46 @@
-import type { Purpose, SliceOverrides } from "./sliceApi";
-import { OVERRIDE_FIELDS, type OverrideDraft, type PresetId } from "./slotMapping";
+import type { Purpose, SliceOverrides, SupportStyle } from "./sliceApi";
+import type { SettingState } from "./sessionApi";
+import { OVERRIDE_FIELDS, readOverrides, type OverrideDraft, type OverrideKey, type PresetId } from "./slotMapping";
+
+export type TrackedFieldKey = OverrideKey | "supportStyle";
+export type FieldOrigin = "auto" | "edited" | "cleared";
+export type FieldTracking = Record<TrackedFieldKey, FieldOrigin>;
+
+export const TRACKED_FIELDS: readonly TrackedFieldKey[] = [
+  "layerHeight",
+  "walls",
+  "infill",
+  "outerWallSpeed",
+  "supportStyle",
+];
+
+export const INITIAL_FIELD_TRACKING: FieldTracking = {
+  layerHeight: "auto",
+  walls: "auto",
+  infill: "auto",
+  outerWallSpeed: "auto",
+  supportStyle: "auto",
+};
+
+export const ALL_CLEARED_TRACKING: FieldTracking = {
+  layerHeight: "cleared",
+  walls: "cleared",
+  infill: "cleared",
+  outerWallSpeed: "cleared",
+  supportStyle: "cleared",
+};
+
+export function isSupportStyle(value: unknown): value is SupportStyle {
+  return value === "normal" || value === "tree" || value === "organic";
+}
+
+export function releaseTrackedFields(tracking: FieldTracking, keys: readonly string[]): FieldTracking {
+  const next: FieldTracking = { ...tracking };
+  for (const key of TRACKED_FIELDS) {
+    if (keys.includes(key)) next[key] = "auto";
+  }
+  return next;
+}
 
 /** Purpose floors layered over chip overrides. Matches print3d Purpose::at_least. */
 const PURPOSE_FLOORS: Record<Purpose, { walls?: number; infill?: number }> = {
@@ -68,26 +109,133 @@ export function resolveChipOverrides(chip: SliceOverrides, purpose: Purpose): Sl
 }
 
 /**
- * Write only the chip's own keys into the draft. Leaves manual edits, Auto-Tune
- * values, and invalid typed text on every other field alone.
+ * Write only the chip's own automatic keys into the draft. Leaves user-edited,
+ * user-cleared, manual, Auto-Tune, and invalid typed text on every other field alone.
  */
 export function patchDraftWithChipOverrides(
   draft: OverrideDraft,
   chip: SliceOverrides,
   resolved: SliceOverrides,
+  tracking?: Partial<FieldTracking>,
 ): OverrideDraft {
   const values = { ...draft.values };
   for (const { key } of OVERRIDE_FIELDS) {
     if (!Object.prototype.hasOwnProperty.call(chip, key)) continue;
+    if (tracking?.[key] === "edited" || tracking?.[key] === "cleared") continue;
     const value = resolved[key];
     if (typeof value === "number") values[key] = String(value);
     else delete values[key];
   }
   let supportStyle = draft.supportStyle;
-  if (Object.prototype.hasOwnProperty.call(chip, "supportStyle")) {
-    supportStyle = typeof resolved.supportStyle === "string" ? resolved.supportStyle : "";
+  if (
+    Object.prototype.hasOwnProperty.call(chip, "supportStyle")
+    && tracking?.supportStyle !== "edited"
+    && tracking?.supportStyle !== "cleared"
+  ) {
+    supportStyle = isSupportStyle(resolved.supportStyle) ? resolved.supportStyle : "";
   }
   return { values, supportStyle };
+}
+
+/**
+ * Update `presetSettings` on a Purpose change: cleared keys stay absent,
+ * user-edited keys stay untouched (never raised to a Purpose floor), and
+ * untouched chip keys recompute from the chip's originals.
+ */
+export function patchPresetSettingsWithChipOverrides(
+  current: SliceOverrides,
+  chip: SliceOverrides,
+  resolved: SliceOverrides,
+  tracking?: Partial<FieldTracking>,
+): SliceOverrides {
+  const next: SliceOverrides = { ...current };
+  for (const key of TRACKED_FIELDS) {
+    const origin = tracking?.[key];
+    if (origin === "cleared") {
+      delete next[key];
+      continue;
+    }
+    if (origin === "edited") continue;
+    if (!Object.prototype.hasOwnProperty.call(chip, key)) continue;
+    if (key === "supportStyle") {
+      if (isSupportStyle(resolved.supportStyle)) next.supportStyle = resolved.supportStyle;
+      else delete next.supportStyle;
+    } else {
+      const value = resolved[key];
+      if (typeof value === "number") next[key] = value;
+      else delete next[key];
+    }
+  }
+  return next;
+}
+
+/**
+ * Reconcile a live synced session with the local draft and field tracking.
+ * Promotes `auto` -> `edited` when the session reports `source: "user"` (e.g.
+ * from Print Lab Chat or pins), never marks `ai` as user-edited, never restores
+ * cleared fields, and preserves invalid typed text.
+ */
+export function adoptTrackedDraft(args: {
+  shown: OverrideDraft;
+  settings: SettingState[];
+  presetSettings: SliceOverrides;
+  tracking: FieldTracking;
+  nozzle: number;
+}): { draft: OverrideDraft; tracking: FieldTracking; trackingChanged: boolean } {
+  const { shown, settings, presetSettings, tracking, nozzle } = args;
+  const settingOf = (key: string) => settings.find((s) => s.key === key);
+  const nextTracking: FieldTracking = { ...tracking };
+  let trackingChanged = false;
+  for (const key of TRACKED_FIELDS) {
+    if (nextTracking[key] === "auto" && settingOf(key)?.source === "user") {
+      nextTracking[key] = "edited";
+      trackingChanged = true;
+    }
+  }
+
+  const wrong = readOverrides(shown, nozzle).invalid;
+  const values: OverrideDraft["values"] = {};
+  for (const { key } of OVERRIDE_FIELDS) {
+    const origin = nextTracking[key];
+    const typed = shown.values[key];
+    const setting = settingOf(key);
+    if (origin === "cleared") continue;
+    if (typed && wrong.includes(key)) {
+      values[key] = typed;
+      continue;
+    }
+    if (origin === "edited") {
+      if (setting?.source === "user" && typeof setting.value === "number") {
+        values[key] = typed && Number(typed) === setting.value ? typed : String(setting.value);
+      } else if (typed !== undefined && typed !== "") {
+        values[key] = typed;
+      }
+      continue;
+    }
+    const changed = setting && setting.source !== "preset" ? setting.value : null;
+    const resolved = typeof changed === "number" ? changed : presetSettings[key];
+    if (typeof resolved === "number") {
+      values[key] = typed && Number(typed) === resolved ? typed : String(resolved);
+    }
+  }
+
+  let supportStyle: SupportStyle | "";
+  const supportOrigin = nextTracking.supportStyle;
+  const supportSetting = settingOf("supportStyle");
+  if (supportOrigin === "cleared") {
+    supportStyle = "";
+  } else if (supportOrigin === "edited") {
+    if (supportSetting?.source === "user" && isSupportStyle(supportSetting.value)) {
+      supportStyle = supportSetting.value;
+    } else {
+      supportStyle = shown.supportStyle;
+    }
+  } else {
+    const changed = supportSetting && supportSetting.source !== "preset" ? supportSetting.value : null;
+    supportStyle = isSupportStyle(changed) ? changed : (presetSettings.supportStyle ?? "");
+  }
+
+  return { draft: { values, supportStyle }, tracking: nextTracking, trackingChanged };
 }
 
 /** Chip adjustments then Purpose floors. Selections themselves are not changed here. */

@@ -17,7 +17,10 @@ import {
   OVERRIDE_FIELDS, PRESETS, readOverrides, SLOT_SYSTEMS, slotNames, turnsCalibrationOff, type OverrideDraft, type OverrideKey, type PresetId, type SlotSystem,
 } from "./slotMapping";
 import {
-  patchDraftWithChipOverrides, purposeConstraintNotes, resolveChipOverrides,
+  ALL_CLEARED_TRACKING, INITIAL_FIELD_TRACKING, TRACKED_FIELDS,
+  adoptTrackedDraft, isSupportStyle, patchDraftWithChipOverrides, patchPresetSettingsWithChipOverrides,
+  purposeConstraintNotes, releaseTrackedFields, resolveChipOverrides,
+  type FieldTracking, type TrackedFieldKey,
 } from "./composeSlicePrefs";
 import { isPip } from "./pipDetect";
 import type { ModelPose } from "./ViewportScene";
@@ -208,6 +211,8 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   const [system, setSystem] = useState<SlotSystem>("cfs");
   const [preset, setPreset] = useState<PresetId | null>(null);
   const [presetSettings, setPresetSettings] = useState<SliceOverrides>({});
+  const [qualitySpeedCap, setQualitySpeedCap] = useState(false);
+  const [fieldTracking, setFieldTracking] = useState<FieldTracking>(INITIAL_FIELD_TRACKING);
   const [draft, setDraft] = useState(() => draftOf({}));
   const [calibration, setCalibration] = useState<boolean | null>(null);
   const [orientationSlot, setOrientationSlot] = useState<HTMLDivElement | null>(null);
@@ -287,22 +292,22 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
     setSavedPa(!!state.recall?.measuredPa);
     setPipAnalysis(state.analysis ?? null);
     const value = (key: string) => changedValue(state.settings, key);
-    setDraft((shown) => {
-      const next = draftOf({
-        ...presetSettings,
-        ...Object.fromEntries([...OWN_FIELDS].flatMap((key) => {
-          const changed = value(key);
-          return changed === null ? [] : [[key, changed]];
-        })),
-      });
-      const wrong = readOverrides(shown, nozzle).invalid;
-      for (const { key } of OVERRIDE_FIELDS) {
-        const typed = shown.values[key];
-        // Typing goes on: "0.10" stays, and so does a number that isn't done.
-        if (typed && (wrong.includes(key) || Number(typed) === Number(next.values[key]))) next.values[key] = typed;
+    const nextTracking: FieldTracking = { ...fieldTracking };
+    let trackingChanged = false;
+    for (const key of TRACKED_FIELDS) {
+      if (nextTracking[key] === "auto" && state.settings.find((s) => s.key === key)?.source === "user") {
+        nextTracking[key] = "edited";
+        trackingChanged = true;
       }
-      return next;
-    });
+    }
+    if (trackingChanged) setFieldTracking(nextTracking);
+    setDraft((shown) => adoptTrackedDraft({
+      shown,
+      settings: state.settings,
+      presetSettings,
+      tracking: nextTracking,
+      nozzle,
+    }).draft);
     const on = value("supports");
     const edge = value("brimType");
     const calibrated = value("calibration");
@@ -333,7 +338,9 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   const live = useSlicerSession(picked ? {
     model,
     plate: layoutNeeded && report.kind === "ready" ? report.layout : [],
-    machine, printer: held?.name ?? null, process, preset, presetSettings, purpose, waste,
+    machine, printer: held?.name ?? null, process, preset, presetSettings,
+    ...(qualitySpeedCap ? { qualitySpeedCap: true } : {}),
+    purpose, waste,
     supports: ownSupports,
     brim: ownBrim,
     filaments: chosen.map((f, i) => ({
@@ -370,7 +377,7 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   const bands = bandsOf(changedValue(live.session?.settings ?? [], "colorChanges"));
   if (banded !== bands.length > 0) setBanded(bands.length > 0);
   const key = JSON.stringify([
-    setup, process, filaments, spoolIds, held?.name, system, routed ? slots : null, draft, everything, purpose, useSupports, useBrim, useCalibration,
+    setup, process, filaments, spoolIds, held?.name, system, routed ? slots : null, draft, everything, qualitySpeedCap, purpose, useSupports, useBrim, useCalibration,
   ]);
   // An advanced setting goes over the waste setting of the same name.
   const flushed = (name: "flushIntoInfill" | "flushIntoSupport") => {
@@ -385,15 +392,76 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
     [source, key, flushIntoInfill, flushIntoSupport, reducePurgeVolume, onInputs],
   );
   const aim = useRef<{ id: number; source: string; sent: boolean; skipped?: boolean; canceled?: boolean } | null>(null);
-  function setField(key: string, shown: OverrideDraft) {
+  function setField(key: TrackedFieldKey, shown: OverrideDraft) {
+    const empty = key === "supportStyle"
+      ? shown.supportStyle === ""
+      : (shown.values[key]?.trim() ?? "") === "";
     setDraft(shown);
+    setFieldTracking((now) => ({ ...now, [key]: empty ? "cleared" : "edited" }));
+    if (empty) {
+      setPresetSettings(({ [key]: _, ...rest }) => rest);
+      if (key === "outerWallSpeed") setQualitySpeedCap(false);
+      live.edit({ [key]: null });
+      return;
+    }
     const read = readOverrides(shown, nozzle);
     if (read.invalid.some((k) => k === key)) return;
-    if (read.overrides[key] === undefined) setPresetSettings(({ [key]: _, ...rest }) => rest);
     live.edit({ [key]: read.overrides[key] ?? null });
   }
   const settings = live.session?.settings ?? [];
   const warnings = live.session?.warnings ?? [];
+  function handleRevert(keys: string[] | null, to: "ai" | "preset") {
+    const reverted = keys === null ? TRACKED_FIELDS : TRACKED_FIELDS.filter((k) => keys.includes(k));
+    if (reverted.length > 0) {
+      setFieldTracking((now) => releaseTrackedFields(now, reverted));
+      if (reverted.includes("outerWallSpeed")) setQualitySpeedCap(false);
+      const chip = preset !== null
+        ? applyPreset(preset, options.processes, options.process ?? "", { pip: detectedPip })
+        : null;
+      const resolved = chip ? resolveChipOverrides(chip.overrides, purpose) : {};
+      setPresetSettings((current) => {
+        const next: SliceOverrides = { ...current };
+        for (const field of reverted) {
+          const owned = chip !== null && Object.prototype.hasOwnProperty.call(chip.overrides, field);
+          if (field === "supportStyle") {
+            if (owned && isSupportStyle(resolved.supportStyle)) next.supportStyle = resolved.supportStyle;
+            else delete next.supportStyle;
+          } else if (owned && typeof resolved[field] === "number") {
+            next[field] = resolved[field];
+          } else {
+            delete next[field];
+          }
+        }
+        return next;
+      });
+      setDraft((shown) => {
+        const values = { ...shown.values };
+        let supportStyle = shown.supportStyle;
+        for (const field of reverted) {
+          const owned = chip !== null && Object.prototype.hasOwnProperty.call(chip.overrides, field);
+          if (field === "supportStyle") {
+            supportStyle = owned && isSupportStyle(resolved.supportStyle) ? resolved.supportStyle : "";
+          } else if (owned && typeof resolved[field] === "number") {
+            values[field] = String(resolved[field]);
+          } else {
+            delete values[field];
+          }
+        }
+        return { values, supportStyle };
+      });
+    }
+    live.revert(keys, to);
+  }
+  function handleFix(rule: string) {
+    const touched = warnings
+      .filter((w) => w.rule === rule)
+      .flatMap((w) => Object.keys(w.fix?.settings ?? {}));
+    const released = TRACKED_FIELDS.filter((k) => touched.includes(k));
+    if (released.length > 0) {
+      setFieldTracking((now) => releaseTrackedFields(now, released));
+    }
+    live.fix(rule);
+  }
   const stateOf = (key: string) => settings.find((s) => s.key === key);
   const groups = visibleGroups(
     catalog && live.session ? catalog : BASIC_SETTINGS, settings, live.session?.capabilities, { cfs, many: filaments.length > 1 },
@@ -409,7 +477,7 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
 
   function editSetting(key: string, value: SettingValue | null) {
     if (key === "supportStyle") {
-      setField(key, { ...draft, supportStyle: value === "tree" || value === "normal" || value === "organic" ? value : "" });
+      setField(key, { ...draft, supportStyle: isSupportStyle(value) ? value : "" });
       return;
     }
     live.edit({ [key]: value });
@@ -438,6 +506,7 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
     onSlice({
       ...(layoutNeeded && report.kind === "ready" ? { layout: report.layout } : {}),
       ...(Object.keys(everything).length > 0 ? { overrides: everything } : {}),
+      ...(qualitySpeedCap ? { qualitySpeedCap: true } : {}),
       ...(routed ? { slots, keepSlots: true } : {}),
       ...(inSlots.some(Boolean) ? { loaded: inSlots } : {}),
       ...(turnsCalibrationOff(materials, measured, calibration) ? { skipCalibration: true } : {}),
@@ -598,27 +667,29 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
     setSupports(null);
     setBrim(null);
     setPresetSettings(overrides);
+    setQualitySpeedCap(Boolean(next.qualitySpeedCap));
+    setFieldTracking(INITIAL_FIELD_TRACKING);
     setDraft(draftOf(overrides));
     setCalibration(null);
     live.revert(null, "preset");
   }
 
   function changePurpose(next: Purpose) {
-    // Purpose never clears the pressed chip. Recompute only from the chip's
-    // original keys so leaving a stricter Purpose drops raised floors.
+    // Purpose never clears the pressed chip. Recompute only untouched chip
+    // keys from the chip's originals so edited and cleared fields survive.
     setPurpose(next);
     if (preset === null) return;
     const chip = applyPreset(preset, options.processes, options.process ?? "", { pip: detectedPip });
     const overrides = resolveChipOverrides(chip.overrides, next);
-    setPresetSettings(overrides);
-    setDraft((shown) => patchDraftWithChipOverrides(shown, chip.overrides, overrides));
+    setPresetSettings((current) => patchPresetSettingsWithChipOverrides(current, chip.overrides, overrides, fieldTracking));
+    setDraft((shown) => patchDraftWithChipOverrides(shown, chip.overrides, overrides, fieldTracking));
   }
 
   const profile = (
     <div className="advanced-profile">
       <label className="slice-field slice-wide">
         <span>Process</span>
-        <select value={process} onChange={(event) => { setProcess(event.target.value); setPreset(null); }}>
+        <select value={process} onChange={(event) => { setProcess(event.target.value); setPreset(null); setQualitySpeedCap(false); }}>
           {process === "" && <option value="">Pick a process…</option>}
           {options.processes.map((name) => <option key={name}>{name}</option>)}
         </select>
@@ -739,8 +810,8 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
               skipped={live.session.recall?.skipped}
               notes={[...live.notes, ...(live.session.recall?.notes ?? [])]}
               error={live.error ?? live.session.saveError ?? null}
-              onRevert={live.revert}
-              onFix={live.fix}
+              onRevert={handleRevert}
+              onFix={handleFix}
             />
           )}
         </div>
@@ -899,11 +970,13 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
         filaments={filaments.length}
         changed={custom}
         onEdit={editSetting}
-        onRevert={live.revert}
-        onFix={live.fix}
+        onRevert={handleRevert}
+        onFix={handleFix}
         onClear={() => {
           setDraft(draftOf({}));
           setPresetSettings({});
+          setQualitySpeedCap(false);
+          setFieldTracking(ALL_CLEARED_TRACKING);
           live.revert(null, "ai");
         }}
       >

@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  ALL_CLEARED_TRACKING,
+  INITIAL_FIELD_TRACKING,
+  adoptTrackedDraft,
   clampOverridesForPurpose,
   composeChipAndPurpose,
   defaultSupportsFor,
   patchDraftWithChipOverrides,
+  patchPresetSettingsWithChipOverrides,
   purposeConstraintNotes,
+  releaseTrackedFields,
   resolveChipOverrides,
   resolveSupports,
 } from "./composeSlicePrefs";
@@ -105,8 +110,9 @@ describe("composeChipAndPurpose", () => {
     expect(resolveChipOverrides(strong.overrides, "articulated")).toMatchObject({ walls: 6, infill: 30 });
 
     const quality = applyPreset("quality", PROCESSES, STANDARD);
-    expect(quality.overrides).toMatchObject({ outerWallSpeed: 80 });
-    expect(resolveChipOverrides(quality.overrides, "functional")).toMatchObject({ outerWallSpeed: 80 });
+    expect(quality.overrides).toEqual({});
+    expect(quality.qualitySpeedCap).toBe(true);
+    expect(resolveChipOverrides(quality.overrides, "functional")).toEqual({});
   });
 
   it("patches only chip keys and leaves manual, Auto-Tune, and invalid draft fields alone", () => {
@@ -135,6 +141,99 @@ describe("composeChipAndPurpose", () => {
       infill: "10",
       layerHeight: "0.16",
       outerWallSpeed: "12x",
+    });
+  });
+
+  it("skips edited and cleared numeric and supportStyle fields when patching draft and presetSettings", () => {
+    const speedChip = applyPreset("speed", PROCESSES, STANDARD);
+    const resolved = resolveChipOverrides(speedChip.overrides, "functional");
+    const tracking = { ...INITIAL_FIELD_TRACKING, walls: "edited" as const, infill: "cleared" as const };
+
+    const draft = patchDraftWithChipOverrides(
+      { values: { walls: "4" }, supportStyle: "" },
+      speedChip.overrides,
+      resolved,
+      tracking,
+    );
+    expect(draft.values).toEqual({ walls: "4" });
+
+    const presetSettings = patchPresetSettingsWithChipOverrides(
+      { walls: 4, infill: 10 },
+      speedChip.overrides,
+      resolved,
+      tracking,
+    );
+    expect(presetSettings).toEqual({ walls: 4 });
+
+    const supportChip = applyPreset("support", PROCESSES, STANDARD);
+    const supportDraft = patchDraftWithChipOverrides(
+      { values: {}, supportStyle: "organic" },
+      supportChip.overrides,
+      supportChip.overrides,
+      { supportStyle: "edited" },
+    );
+    expect(supportDraft.supportStyle).toBe("organic");
+
+    const clearedSupport = patchDraftWithChipOverrides(
+      { values: {}, supportStyle: "" },
+      supportChip.overrides,
+      supportChip.overrides,
+      { supportStyle: "cleared" },
+    );
+    expect(clearedSupport.supportStyle).toBe("");
+    expect(patchPresetSettingsWithChipOverrides(
+      { supportStyle: "tree" },
+      supportChip.overrides,
+      supportChip.overrides,
+      { supportStyle: "cleared" },
+    )).toEqual({});
+  });
+
+  it("releases only reverted fields back to auto", () => {
+    const released = releaseTrackedFields(ALL_CLEARED_TRACKING, ["walls", "supportStyle", "nozzleTemp"]);
+    expect(released).toEqual({
+      layerHeight: "cleared",
+      walls: "auto",
+      infill: "cleared",
+      outerWallSpeed: "cleared",
+      supportStyle: "auto",
+    });
+  });
+
+  it("adoptTrackedDraft preserves clears and invalid text, promotes user source, and ignores ai source for tracking", () => {
+    const result = adoptTrackedDraft({
+      shown: { values: { outerWallSpeed: "999", walls: "4" }, supportStyle: "organic" },
+      settings: [
+        { key: "walls", label: "Walls", group: "strength", value: 4, source: "user" },
+        { key: "infill", label: "Infill", group: "strength", value: 25, source: "ai" },
+        { key: "layerHeight", label: "Layer height", group: "quality", value: 0.12, source: "user" },
+        { key: "supportStyle", label: "Support style", group: "supports", value: "tree", source: "ai" },
+      ],
+      presetSettings: { infill: 10, supportStyle: "tree" },
+      tracking: {
+        layerHeight: "cleared",
+        walls: "auto",
+        infill: "auto",
+        outerWallSpeed: "edited",
+        supportStyle: "edited",
+      },
+      nozzle: 0.4,
+    });
+    expect(result.trackingChanged).toBe(true);
+    expect(result.tracking).toEqual({
+      layerHeight: "cleared",
+      walls: "edited",
+      infill: "auto",
+      outerWallSpeed: "edited",
+      supportStyle: "edited",
+    });
+    expect(result.draft).toEqual({
+      values: {
+        walls: "4",
+        infill: "25",
+        outerWallSpeed: "999",
+      },
+      supportStyle: "organic",
     });
   });
 

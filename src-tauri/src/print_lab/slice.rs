@@ -149,6 +149,9 @@ pub struct SliceStart {
     layout: Vec<PlacedModel>,
     #[serde(default)]
     overrides: Overrides,
+    /// Cap outer wall speed at 80 mm/s without raising slower profiles (Quality chip).
+    #[serde(default)]
+    quality_speed_cap: bool,
     /// The printer slot each filament goes to, in the same order.
     #[serde(default)]
     slots: Vec<String>,
@@ -332,6 +335,9 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         &ledger,
     )?;
     safety::correct_presets(&mut preset);
+    if request.quality_speed_cap {
+        preset.apply_quality_speed_cap();
+    }
     let mut profiles = preset.clone();
     session::apply_for_engine(&mut profiles, engine, &request.overrides)?;
     for (key, value) in &request.overrides.0 {

@@ -92,4 +92,58 @@ describe("useSlicerSession", () => {
     expect(sessionApi.sessionTune).toHaveBeenCalledTimes(1);
     expect(sessionApi.sessionTune).toHaveBeenCalledWith("articulated");
   });
+
+  it("sends qualitySpeedCap in sessionSync and adopts synced user/ai states", async () => {
+    let pushEvent!: (state: SlicerSession) => void;
+    vi.mocked(sessionApi.onSessionChange).mockImplementation(async (handler) => {
+      pushEvent = handler;
+      return () => {};
+    });
+    const adopted: SlicerSession[] = [];
+    const cappedSelection: SessionSelection = {
+      ...SELECTION,
+      preset: "quality",
+      purpose: "standard",
+      qualitySpeedCap: true,
+    };
+    const syncedState: SlicerSession = {
+      ...BASE_STATE,
+      revision: 2,
+      settings: [
+        { key: "outerWallSpeed", label: "Outer wall speed", group: "speed", value: 25, source: "preset" },
+        { key: "walls", label: "Walls", group: "strength", value: 4, source: "user" },
+      ],
+    };
+    vi.mocked(sessionApi.sessionSync).mockResolvedValue({ state: syncedState });
+
+    renderHook(() => useSlicerSession(cappedSelection, (state) => adopted.push(state)));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+
+    expect(sessionApi.sessionSync).toHaveBeenCalledWith(expect.objectContaining({ qualitySpeedCap: true }));
+    expect(adopted).toEqual([syncedState]);
+
+    // A pushed session event with a newer revision (e.g. from Chat) is adopted.
+    const fromChat: SlicerSession = {
+      ...syncedState,
+      revision: 3,
+      settings: [
+        { key: "outerWallSpeed", label: "Outer wall speed", group: "speed", value: 25, source: "preset" },
+        { key: "walls", label: "Walls", group: "strength", value: 5, source: "user" },
+        { key: "infill", label: "Infill", group: "strength", value: 25, source: "ai", why: "Chat suggestion." },
+      ],
+    };
+    await act(async () => {
+      pushEvent(fromChat);
+    });
+    expect(adopted[adopted.length - 1]).toEqual(fromChat);
+
+    // An older revision pushed later does not roll back the adopted state.
+    await act(async () => {
+      pushEvent({ ...syncedState, revision: 1 });
+    });
+    expect(adopted[adopted.length - 1]).toEqual(fromChat);
+  });
 });
