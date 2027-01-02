@@ -1744,12 +1744,17 @@ pub fn serve(class: &str, text: &str, cancel: &CancelToken) -> Result<TurnOutput
 }
 
 /// [`serve`] honoring an explicit routed model pick when one was selected.
+/// Memory and routine calls are answered from the whole request.
 pub(crate) fn serve_model(
     class: &str,
     model: Option<&str>,
+    req: &crate::client::ResponsesRequest,
     text: &str,
     cancel: &CancelToken,
 ) -> Result<TurnOutput, ClientError> {
+    if takes_whole_request(class) {
+        return serve_whole(class, model, req, text, cancel);
+    }
     serve_within_model(class, model, text, HEAVY_WAIT, cancel)
 }
 
@@ -1881,8 +1886,9 @@ pub(crate) fn arm_residency_for_serve(
 }
 
 /// Chat path that keeps function tools (cabin `web_search` / `web_fetch`) so the
-/// agent loop can run them and round-trip results. Background classes stay
-/// text-only via [`serve`].
+/// agent loop can run them and round-trip results. Memory and routine calls
+/// keep their whole request; other background classes stay text-only via
+/// [`serve`].
 pub fn serve_request(
     class: &str,
     req: &crate::client::ResponsesRequest,
@@ -1998,6 +2004,10 @@ pub(super) fn serve_request_streaming(
     let class_norm = class_row(class).map(|r| r.class).unwrap_or(class);
     // Only the app's own background work is text-only; every other class is a
     // reply someone reads (a math turn, a plan, an 18+ turn kept on device).
+    if takes_whole_request(class) {
+        let fleet = (req.model.trim() == FLEET_GPU_ROUTE_ID).then_some(FLEET_GPU_ROUTE_ID);
+        return serve_whole(class, fleet, req, &text, cancel);
+    }
     if class_norm.starts_with("background:") {
         return serve(class, &text, cancel);
     }
@@ -2271,6 +2281,128 @@ fn note_task_reply(kind: Option<TaskKind>, out: &Result<TurnOutput, String>, can
         Err(_) => false,
     };
     super::local_task::note_reply(&crate::perm::app_config_dir(), &model, kind, ok);
+}
+
+/// Background calls that bring their own instructions and reply shape, so
+/// the device answers the whole request. Matched before aliases:
+/// `routine:fill` routes as `background:classify`.
+const WHOLE_REQUEST_CLASSES: &[&str] = &["background:dream", "background:memory", "routine:fill"];
+
+/// Most tokens such a call may write, so a runaway reply ends.
+pub(super) const WHOLE_REPLY_TOKENS: u64 = 4_096;
+
+thread_local! {
+    static WHOLE_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread is serving a whole background request: the engine keeps it
+/// off the chat's slot and bounds its reply.
+pub(super) fn whole_call() -> bool {
+    WHOLE_CALL.with(std::cell::Cell::get)
+}
+
+struct WholeCallGuard(bool);
+
+impl Drop for WholeCallGuard {
+    fn drop(&mut self) {
+        WHOLE_CALL.with(|c| c.set(self.0));
+    }
+}
+
+fn takes_whole_request(class: &str) -> bool {
+    WHOLE_REQUEST_CLASSES.contains(&class.trim())
+}
+
+/// Bytes of prompt a whole background request of `bytes` may carry on this
+/// device, with room left for its reply. `None` when it fits as it is or a
+/// cloud model would read it whole. It is cut down only when the device is
+/// what answers it, or nothing answers it whole and the device takes it cut.
+pub(crate) fn whole_prompt_budget(class: &str, model: &str, bytes: usize) -> Option<usize> {
+    if !takes_whole_request(class) || !available() {
+        return None;
+    }
+    let window = warm_runtime()
+        .and_then(|rt| rt.context_tokens())
+        .map_or(ctx_cap(), |n| n.min(ctx_cap()));
+    let room = window.saturating_sub(super::local_fit::reply_reserve(window));
+    let full = crate::tokens::estimate_token_bytes(bytes as u64);
+    if full <= room {
+        return None;
+    }
+    let dir = crate::perm::app_config_dir();
+    // No session, so this look ahead leaves no episode state behind.
+    let decide = |ctx_tokens| {
+        let call = super::RouteCall {
+            provider: super::PROVIDER_XAI,
+            class,
+            model,
+            effort: Some("low"),
+            ctx_tokens,
+            providers: true,
+            ..super::RouteCall::default()
+        };
+        super::live::decide(&dir, &call, nyx_core::now_ms())
+    };
+    let here = |d: &super::live::Decision| d.on_device() && d.route.model != FLEET_GPU_ROUTE_ID;
+    let whole = decide(full);
+    let nowhere = whole.route.no_route
+        || (!whole.on_provider()
+            && !crate::chatgpt_plan::is_model(&whole.route.model)
+            && whole
+                .route
+                .rule_ids
+                .iter()
+                .any(|r| r == "cost:not_included"));
+    (here(&whole) || (nowhere && here(&decide(room))))
+        .then(|| crate::tokens::estimate_chars(room) as usize)
+}
+
+/// Answer a whole background request on the device: its system prompt,
+/// messages and reply schema go to the model as they are. It never waits for
+/// RampUp, since someone may be waiting on it, but a pause still refuses it.
+fn serve_whole(
+    class: &str,
+    requested_model: Option<&str>,
+    req: &crate::client::ResponsesRequest,
+    text: &str,
+    cancel: &CancelToken,
+) -> Result<TurnOutput, ClientError> {
+    if cancel.is_cancelled() {
+        return Err(ClientError::Cancelled);
+    }
+    if super::local_gov::paused() {
+        return Err(ClientError::Protocol(LOCAL_PAUSED_MSG.into()));
+    }
+    let tokens = crate::compact::estimate_input_tokens(&req.input);
+    let _need = super::local_scale::NeedGuard::set(super::local_scale::need(class, tokens, text));
+    let _kind = super::local_task::KindGuard::set(super::local_task::kind(class, tokens, text));
+    let mut req = req.clone();
+    if req.effort.is_none() {
+        req.effort = Some("low".into());
+    }
+    let mut out = if requested_model.is_some_and(|m| m.trim() == FLEET_GPU_ROUTE_ID) {
+        try_fleet_gpu_streaming(&req, cancel, &mut |_| {})?
+    } else {
+        super::local_spec::note_tools();
+        let Some(rt) = runtime_for(requested_model, false) else {
+            return Err(ClientError::Protocol(no_runtime_msg()));
+        };
+        let _whole = WholeCallGuard(WHOLE_CALL.with(|c| c.replace(true)));
+        rt.chat_tools(&req, cancel).map_err(|e| {
+            if cancel.is_cancelled() {
+                ClientError::Cancelled
+            } else {
+                ClientError::Protocol(e)
+            }
+        })?
+    };
+    if out.truncated {
+        return Err(ClientError::Protocol(
+            "The on-device model's reply was cut off.".into(),
+        ));
+    }
+    out.reasoning_items.clear();
+    Ok(out)
 }
 
 #[cfg(test)]
