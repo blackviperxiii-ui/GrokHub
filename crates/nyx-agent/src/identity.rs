@@ -261,12 +261,6 @@ pub(crate) fn user_lines(doc: &str) -> Vec<UserLine> {
     out
 }
 
-impl UserLine {
-    pub(crate) fn text(&self) -> &str {
-        &self.text
-    }
-}
-
 /// The Personal row Get to know you makes from one of its own USER.md lines.
 fn onboard_row(text: &str) -> Option<String> {
     let (label, value) = text.split_once(": ")?;
@@ -283,6 +277,18 @@ fn line_ids(text: &str) -> Vec<String> {
     let mut ids = vec![line_id(text)];
     ids.extend(onboard_row(text).map(|row| line_id(&row)));
     ids
+}
+
+impl UserLine {
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether this line stands for one of `rows`.
+    pub(crate) fn is_one_of(&self, rows: &[String]) -> bool {
+        let ids = line_ids(&self.text);
+        rows.iter().any(|row| ids.contains(&line_id(row)))
+    }
 }
 
 fn same_fact_key(text: &str) -> Option<String> {

@@ -313,19 +313,17 @@ pub fn commit(config_dir: &Path, drafts: &Drafts, now_ms: u64) -> Result<Saved, 
                 rows += 1;
             }
         }
-        let before = readable_notes(&dir.join("USER.md"));
-        let mut lines = match &before {
-            Some(_) if !d.user.trim().is_empty() => identity::user_lines(&d.user),
-            _ => Vec::new(),
-        };
-        // Lines of the generated view are the store's own, some of them stale.
-        if let Some(before) = before.filter(|b| b.starts_with(nyx_core::amr::USER_MD_HEAD)) {
-            let shown = oi::reviewed(&Drafts {
+        let mut lines = Vec::new();
+        if let Some(before) = readable_notes(&dir.join("USER.md")) {
+            // Only new lines: a generated view's own lines may be stale, and
+            // `write_user_md` takes over a hand-written file's older ones.
+            let before = oi::reviewed(&Drafts {
                 user: before,
                 ..Drafts::default()
             });
-            let shown = identity::user_lines(&shown.user);
-            lines.retain(|l| !shown.contains(l));
+            let shown = identity::user_lines(&before.user);
+            lines = identity::user_lines(&d.user);
+            lines.retain(|l| !shown.contains(l) || l.is_one_of(&declined));
         }
         let base = readable_notes(&dir.join("MEMORY.md")).map(|now| {
             if d.memory.trim().is_empty() {
