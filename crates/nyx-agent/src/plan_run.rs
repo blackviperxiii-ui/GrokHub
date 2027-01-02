@@ -67,6 +67,12 @@ impl PlanRunCtx {
         self
     }
 
+    /// Mark the run as chat-only / scheduling (no execution playbook todos).
+    pub fn with_no_playbook_todos(mut self, value: bool) -> Self {
+        self.no_playbook_todos = value;
+        self
+    }
+
     pub fn ensure_run_id(&mut self) {
         if self.run_id.trim().is_empty() {
             self.run_id = nyx_core::uid("run");
@@ -120,17 +126,6 @@ pub fn inherit_for_child(parent_session: &str, child_session: &str) {
         return;
     };
     begin_run(child_session, parent);
-}
-
-/// Mark the current run as chat-only / scheduling (no execution playbook todos).
-pub fn set_no_playbook_todos(session: &str, value: bool) {
-    if session.is_empty() {
-        return;
-    }
-    let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ctx) = map.get_mut(session) {
-        ctx.no_playbook_todos = value;
-    }
 }
 
 pub fn no_playbook_todos(session: &str) -> bool {
