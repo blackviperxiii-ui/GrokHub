@@ -1,0 +1,37 @@
+{
+  "about": "The working folder carries over when asked.",
+  "area": "shell",
+  "finding": "G7",
+  "fix": "C7",
+  "recorded": "fail",
+  "repo": "text",
+  "files": {
+    "sub/marker.txt": "INSIDESUB\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "sh": "cd sub",
+          "args": {
+            "keep_cwd": true
+          }
+        },
+        {
+          "sh": "cat marker.txt"
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "output": {
+        "step": 1,
+        "has": [
+          "INSIDESUB"
+        ]
+      }
+    }
+  ]
+}

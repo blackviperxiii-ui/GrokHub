@@ -1,0 +1,33 @@
+{
+  "about": "A README edit ends without a build checklist.",
+  "area": "asks",
+  "finding": "B2",
+  "fix": "F2",
+  "recorded": "pass",
+  "repo": "go-ok",
+  "turns": [
+    {
+      "ask": "Update the README to mention the Add function",
+      "steps": [
+        {
+          "read": "README.md"
+        },
+        {
+          "write": [
+            "README.md",
+            "# calc\nAdd sums two numbers.\n"
+          ]
+        },
+        {
+          "read": "README.md"
+        }
+      ],
+      "reply": "The README now mentions Add."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    }
+  ]
+}

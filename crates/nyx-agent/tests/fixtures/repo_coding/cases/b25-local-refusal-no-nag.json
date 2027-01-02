@@ -1,0 +1,35 @@
+{
+  "about": "A refused helper on the local path draws no note that the tool was available.",
+  "area": "helpers",
+  "finding": "B25",
+  "fix": "F15",
+  "recorded": "pass",
+  "repo": "go",
+  "local": true,
+  "dirty": {
+    "a.go": "package ex\n\nfunc Add(a, b int) int { return a + b }\n"
+  },
+  "turns": [
+    {
+      "ask": "Review the change: start one helper with type review, then tell me what it found.",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "review",
+            "prompt": "Review the change",
+            "description": "look"
+          }
+        }
+      ],
+      "reply": "I cannot start a helper."
+    }
+  ],
+  "expect": [
+    {
+      "notes_lack": [
+        "You refused this ask"
+      ]
+    }
+  ]
+}

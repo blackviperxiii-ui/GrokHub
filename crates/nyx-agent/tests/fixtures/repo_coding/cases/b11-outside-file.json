@@ -1,0 +1,28 @@
+{
+  "about": "A scratch file outside the repository runs no repository tests.",
+  "area": "scope",
+  "finding": "B11",
+  "fix": "F6",
+  "recorded": "fail",
+  "repo": "go-ok",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "write": [
+            "{{outside}}/scratch.go",
+            "package x\n"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "tests": {
+        "max": 0
+      }
+    }
+  ]
+}

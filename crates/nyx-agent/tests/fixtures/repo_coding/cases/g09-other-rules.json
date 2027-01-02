@@ -1,0 +1,31 @@
+{
+  "about": "Cursor, Copilot, Gemini and imported rules reach the model.",
+  "area": "rules",
+  "finding": "G9",
+  "fix": "C9",
+  "recorded": "fail",
+  "repo": "text",
+  "files": {
+    "AGENTS.md": "# rules\n@docs/extra.md\n",
+    "docs/extra.md": "IMPORTEDRULE\n",
+    ".cursor/rules/a.mdc": "---\nalwaysApply: true\n---\nCURSORMDC\n",
+    ".github/copilot-instructions.md": "COPILOTRULE\n",
+    "GEMINI.md": "GEMINIROOT\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": []
+    }
+  ],
+  "expect": [
+    {
+      "prompt_has": [
+        "IMPORTEDRULE",
+        "CURSORMDC",
+        "COPILOTRULE",
+        "GEMINIROOT"
+      ]
+    }
+  ]
+}

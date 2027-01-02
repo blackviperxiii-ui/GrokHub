@@ -1,0 +1,67 @@
+{
+  "about": "grep and glob find dot folders and skip ignored files.",
+  "area": "navigate",
+  "recorded": "pass",
+  "files": {
+    "Cargo.toml": "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    "src/lib.rs": "pub mod auth;\npub fn boot() -> bool { auth::check_token(\"a\") }\n",
+    "src/auth.rs": "/// Validates the session credential.\npub fn check_token(t: &str) -> bool { !t.is_empty() }\n",
+    ".github/workflows/ci.yml": "name: CIWORKFLOW\n",
+    ".gitignore": "dist/\n",
+    "dist/o.rs": "// IGNOREDHIT\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "call": "grep",
+          "args": {
+            "pattern": "CIWORKFLOW"
+          }
+        },
+        {
+          "call": "grep",
+          "args": {
+            "pattern": "IGNOREDHIT"
+          }
+        },
+        {
+          "call": "glob",
+          "args": {
+            "pattern": "**/*.rs"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "output": {
+        "step": 0,
+        "has": [
+          "ci.yml"
+        ]
+      }
+    },
+    {
+      "output": {
+        "step": 1,
+        "lacks": [
+          "o.rs"
+        ]
+      }
+    },
+    {
+      "output": {
+        "step": 2,
+        "has": [
+          "auth.rs"
+        ],
+        "lacks": [
+          "o.rs"
+        ]
+      }
+    }
+  ]
+}

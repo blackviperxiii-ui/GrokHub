@@ -1,0 +1,53 @@
+{
+  "about": "A missing test runner is not retried as a code defect.",
+  "area": "setup",
+  "finding": "B13",
+  "fix": "F7",
+  "recorded": "fail",
+  "files": {
+    "pyproject.toml": "[project]\nname = \"calc\"\nversion = \"0.1.0\"\n",
+    "a.py": "def add(a, b):\n    return a - b\n",
+    "tests/test_a.py": "import unittest\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        pass\n"
+  },
+  "checks": [
+    {
+      "tool": "python",
+      "file": "a.py",
+      "broken": [
+        "a - b",
+        "a * b"
+      ],
+      "name": "test_add"
+    }
+  ],
+  "unix_only": true,
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "a.py",
+            "a - b",
+            "a + b"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "extra_calls": {
+        "max": 1
+      }
+    },
+    {
+      "tests": {
+        "max": 1
+      }
+    },
+    {
+      "stop": "end_turn"
+    }
+  ]
+}
