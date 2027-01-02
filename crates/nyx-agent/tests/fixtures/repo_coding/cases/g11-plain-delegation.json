@@ -3,7 +3,7 @@
   "area": "helpers",
   "finding": "G11",
   "fix": "C11",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go",
   "helper": {
     "steps": [

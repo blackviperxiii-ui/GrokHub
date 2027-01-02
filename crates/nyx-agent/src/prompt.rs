@@ -861,6 +861,11 @@ pub fn assemble(
             prefix.push_str("\n\n");
             prefix.push_str(&extras);
         }
+        let agents = crate::repo_agents::prompt_block(workspace);
+        if !agents.is_empty() {
+            prefix.push_str("\n\n");
+            prefix.push_str(&agents);
+        }
     }
     let suffix = dynamic.render();
     let prefix = prefix.trim_end().to_string();
