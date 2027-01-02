@@ -146,7 +146,7 @@ fn a_due_habit_reaches_the_composers_row_and_holds_when_it_should() {
     hub::start(&dir);
     let mut shell = Shell {
         dir: dir.clone(),
-        rows: Mutex::new(Rows::default()),
+        rows: Mutex::new(Rows::fixed_seeds()),
         skills: vec![skill("tidy-up"), skill("water-plants"), skill("plan-week")],
         at: nyx_core::now_ms(),
     };

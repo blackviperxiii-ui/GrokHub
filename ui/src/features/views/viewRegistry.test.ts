@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Capabilities } from "../../api";
-import { hasPage, preloadView, preloadViews, resetPreloadedViewsForTest, VIEW_LOADERS } from "./viewRegistry";
+import { hasPage, preloadView, preloadViews, resetPreloadedViewsForTest, VIEW_LOADERS, type View } from "./viewRegistry";
 
 const DESKTOP: Capabilities = {
   desktopControl: true,
@@ -19,6 +19,15 @@ describe("print lab gating", () => {
     expect(hasPage({ ...DESKTOP, remote: true }, "print-lab")).toBe(false);
     expect(hasPage({ ...DESKTOP, printLab: false }, "print-lab")).toBe(false);
     expect(hasPage({ ...DESKTOP, printLab: undefined }, "print-lab")).toBe(false);
+  });
+});
+
+describe("hasPage", () => {
+  it("says no to a page this app does not have", () => {
+    for (const gone of ["imagine", "", "toString"]) {
+      expect(hasPage(DESKTOP, gone as View)).toBe(false);
+    }
+    expect(hasPage(DESKTOP, "skills")).toBe(true);
   });
 });
 

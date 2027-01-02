@@ -1,0 +1,1 @@
+- Permissions: deny rules now catch commands inside longer shell lines and paths written with `~`, Windows backslashes or Claude Code syntax, and Settings describes each permission mode accurately.

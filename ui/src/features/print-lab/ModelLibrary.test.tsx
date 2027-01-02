@@ -348,4 +348,24 @@ describe("Print Lab model library", () => {
       set.mockRestore();
     }
   });
+
+  it("reuses an embedded thumbnail for an oversized 3MF without starting WebGL", async () => {
+    const { PreviewTooLargeError } = await import("./loadMesh");
+    const { modelThumbnail } = await import("./thumbnail");
+    const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    vi.mocked(loadMesh).mockRejectedValueOnce(new PreviewTooLargeError({ thumbnail: png }));
+    try {
+      const result = await modelThumbnail({ name: "gear.3mf", format: "3mf", size: 1000 }, () => false);
+      expect(result).toBe(png);
+      expect(getContext).not.toHaveBeenCalled();
+
+      vi.mocked(loadMesh).mockRejectedValueOnce(new PreviewTooLargeError({ thumbnail: null }));
+      const empty = await modelThumbnail({ name: "gear-no-thumb.3mf", format: "3mf", size: 1000 }, () => false);
+      expect(empty).toBeNull();
+      expect(getContext).not.toHaveBeenCalled();
+    } finally {
+      getContext.mockRestore();
+    }
+  });
 });
