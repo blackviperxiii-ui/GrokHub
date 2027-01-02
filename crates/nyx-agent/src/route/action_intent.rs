@@ -603,7 +603,7 @@ fn is_printable_3d_model_ask(lower: &str) -> bool {
         return false;
     }
     let toks = words(lower);
-    requests_3d_work(lower) && names_3d_object(&toks)
+    names_3d_object(&toks) && requests_3d_work(lower)
 }
 
 const MAKE_3D_VERBS: &[&str] = &[
@@ -735,7 +735,7 @@ fn after_frame<'t, 'a>(toks: &'t [&'a str], frames: &[&str]) -> Option<&'t [&'a 
         .filter_map(|frame| {
             let len = frame.split(' ').count();
             (toks.len() > len && frame.split(' ').eq(toks[..len].iter().copied()))
-                .then_some(&toks[len..])
+                .then(|| &toks[len..])
         })
         .min_by_key(|rest| rest.len())
 }
