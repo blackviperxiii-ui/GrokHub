@@ -1,10 +1,32 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { zipSync, type Zippable } from "three/examples/jsm/libs/fflate.module.js";
 import { disposeMesh, loadMesh } from "./loadMesh";
 import { footprint } from "./plateLayout";
 import { bedMatrixFromStreamed, footprintFromStreamed, linearPoseKey, stream3mfPlacement } from "./stream3mfPlacement";
 import { bedMatrix, type ModelPose } from "./ViewportScene";
 import type { BuildVolume } from "./volume";
+
+/** Re-cuts the bytes of a stored archive entry, so a test picks every chunk boundary. */
+const chunks = vi.hoisted(() => ({ split: null as ((data: Uint8Array) => Uint8Array[]) | null }));
+
+vi.mock("./loadMesh", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./loadMesh")>();
+  const streamZipEntry: typeof actual.streamZipEntry = (bytes, entry, max, onChunk, signal) => {
+    const split = chunks.split;
+    if (!split) return actual.streamZipEntry(bytes, entry, max, onChunk, signal);
+    const parts: Uint8Array[] = [];
+    const used = actual.streamZipEntry(bytes, entry, max, (chunk) => parts.push(chunk), signal);
+    const whole = new Uint8Array(used);
+    let at = 0;
+    for (const part of parts) {
+      whole.set(part, at);
+      at += part.byteLength;
+    }
+    for (const chunk of split(whole)) onChunk(chunk);
+    return used;
+  };
+  return { ...actual, streamZipEntry };
+});
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const RELS = encode(
@@ -165,5 +187,69 @@ describe("stream3mfPlacement", () => {
     const aborted = new AbortController();
     aborted.abort(new Error("stopped"));
     expect(() => stream3mfPlacement(big, [], { signal: aborted.signal })).toThrow("stopped");
+  });
+});
+
+describe("stream3mfPlacement markup across chunk boundaries", () => {
+  const cases = [
+    { name: "comment", open: "<!--", close: "-->" },
+    { name: "processing instruction", open: "<?note ", close: "?>" },
+    { name: "CDATA", open: "<![CDATA[", close: "]]>" },
+  ];
+  const archive = (xml: string) => makeArchive({ "3D/model.model": [encode(xml), { level: 0 }] });
+  const cut = (data: Uint8Array, at: number[]) => [0, ...at].map((from, i) => data.subarray(from, at[i] ?? data.length));
+  const eachChar = (data: Uint8Array) => Array.from(data, (_, i) => data.subarray(i, i + 1));
+  const withEmpty = (parts: Uint8Array[]) => parts.flatMap((part) => [new Uint8Array(0), part, new Uint8Array(0)]);
+
+  afterEach(() => {
+    chunks.split = null;
+  });
+
+  describe.each(cases)("$name", ({ open, close }) => {
+    // Tags hidden in the markup must stay ignored, and the tag right after it must be read.
+    const hidden = (tag: string) => `${open} x ${close[0]} ${tag}${close}`;
+    const xml =
+      `<model>${hidden('<object id="1"/>')}<resources><object id="1"><mesh><vertices>` +
+      `<vertex x="0" y="0" z="0"/>${hidden('<vertex x="900" y="900" z="900"/>')}<vertex x="20" y="10" z="6"/>` +
+      `</vertices></mesh></object></resources><build><item objectid="1"/>` +
+      `${hidden('<item objectid="1" transform="1 0 0 0 1 0 0 0 1 900 0 0"/>')}` +
+      `<item objectid="1" transform="1 0 0 0 1 0 0 0 1 50 0 0"/></build></model>`;
+    const ends: number[] = [];
+    for (let at = xml.indexOf(close); at >= 0; at = xml.indexOf(close, at + 1)) ends.push(at);
+
+    it("keeps the geometry and build items after a terminator split anywhere", () => {
+      const bytes = archive(xml);
+      const whole = stream3mfPlacement(bytes, []);
+      expect(whole.isBedLayout).toBe(true);
+      expect(whole.savedBounds).toEqual({ min: [0, 0, 0], max: [70, 10, 6] });
+      expect(ends).toHaveLength(3);
+
+      const splits: ((data: Uint8Array) => Uint8Array[])[] = [eachChar, (data) => withEmpty(eachChar(data))];
+      for (const end of ends) {
+        for (let k = 0; k <= close.length; k++) {
+          splits.push((data) => cut(data, [end + k]));
+          splits.push((data) => withEmpty(cut(data, [end + k])));
+          splits.push((data) => cut(data, [end + k - 1, end + k]));
+        }
+        const inside = Array.from({ length: close.length + 1 }, (_, k) => end + k);
+        splits.push((data) => withEmpty(cut(data, inside)));
+      }
+      for (const split of splits) {
+        chunks.split = split;
+        expect(stream3mfPlacement(bytes, [])).toEqual(whole);
+      }
+    });
+
+    it("still rejects markup that never ends", () => {
+      for (let k = 0; k < close.length; k++) {
+        const bytes = archive(`${xml}${open} x ${close.slice(0, k)}`);
+        chunks.split = null;
+        expect(() => stream3mfPlacement(bytes, [])).toThrow(/broken XML/);
+        chunks.split = (data) => withEmpty(eachChar(data));
+        expect(() => stream3mfPlacement(bytes, [])).toThrow(/broken XML/);
+        chunks.split = (data) => withEmpty(cut(data, [data.length - 1]));
+        expect(() => stream3mfPlacement(bytes, [])).toThrow(/broken XML/);
+      }
+    });
   });
 });

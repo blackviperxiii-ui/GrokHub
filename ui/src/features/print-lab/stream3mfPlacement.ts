@@ -50,6 +50,8 @@ interface XmlToken {
 
 type ParserMode = "text" | "tag" | "comment" | "pi" | "cdata" | "doctype";
 
+const TERMINATORS: Record<"comment" | "pi" | "cdata", string> = { comment: "-->", pi: "?>", cdata: "]]>" };
+
 /** Incremental XML tag scanner that streams arbitrary UTF-8 chunks without
  * building a DOM or holding the entire file in memory. */
 class StreamingXmlScanner {
@@ -68,6 +70,28 @@ class StreamingXmlScanner {
     }
   }
 
+  /** Where `chunk` resumes after `end`, which may begin in the tail kept from
+   * earlier chunks. Returns -1 and keeps a new tail when `end` isn't there yet. */
+  private skipPast(chunk: string, from: number, end: string): number {
+    const keep = end.length - 1;
+    let resume = -1;
+    if (this.buf) {
+      const seam = (this.buf + chunk.slice(from, from + keep)).indexOf(end);
+      if (seam >= 0) resume = from + seam + end.length - this.buf.length;
+    }
+    if (resume < 0) {
+      const at = chunk.indexOf(end, from);
+      if (at >= 0) resume = at + end.length;
+    }
+    if (resume < 0) {
+      this.buf = (this.buf + chunk.slice(Math.max(from, chunk.length - keep))).slice(-keep);
+      return -1;
+    }
+    this.mode = "text";
+    this.buf = "";
+    return resume;
+  }
+
   push(chunk: string): void {
     let i = 0;
     const len = chunk.length;
@@ -82,42 +106,9 @@ class StreamingXmlScanner {
         continue;
       }
 
-      if (this.mode === "comment") {
-        const end = chunk.indexOf("-->", i);
-        if (end >= 0) {
-          this.mode = "text";
-          this.buf = "";
-          i = end + 3;
-        } else {
-          this.buf = (this.buf + chunk.slice(i)).slice(-2);
-          return;
-        }
-        continue;
-      }
-
-      if (this.mode === "pi") {
-        const end = chunk.indexOf("?>", i);
-        if (end >= 0) {
-          this.mode = "text";
-          this.buf = "";
-          i = end + 2;
-        } else {
-          this.buf = (this.buf + chunk.slice(i)).slice(-1);
-          return;
-        }
-        continue;
-      }
-
-      if (this.mode === "cdata") {
-        const end = chunk.indexOf("]]>", i);
-        if (end >= 0) {
-          this.mode = "text";
-          this.buf = "";
-          i = end + 3;
-        } else {
-          this.buf = (this.buf + chunk.slice(i)).slice(-2);
-          return;
-        }
+      if (this.mode === "comment" || this.mode === "pi" || this.mode === "cdata") {
+        i = this.skipPast(chunk, i, TERMINATORS[this.mode]);
+        if (i < 0) return;
         continue;
       }
 
