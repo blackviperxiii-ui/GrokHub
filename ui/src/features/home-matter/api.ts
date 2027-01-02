@@ -2,6 +2,8 @@ import { call } from "../../transport";
 
 /** Passive LAN scan summary for Add a device. */
 export interface HomeMatterView {
+  /** False when no Matter controller can run on this PC. */
+  available?: boolean;
   fabrics: string[];
   commissionable: number;
   borderRouters: string[];
