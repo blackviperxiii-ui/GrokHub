@@ -10,6 +10,7 @@ use crate::perm::ConfigGuard;
 
 const WORKER_ENV: &str = "NYX_PREPARE_TEST_WORKER";
 const ORIGINAL: &str = "solid original\nendsolid original\n";
+static NEXT_LAB: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static EVENTS: RefCell<Vec<OutputWritten>> = const { RefCell::new(Vec::new()) };
@@ -133,9 +134,10 @@ impl Lab {
             });
         });
         EVENTS.with(|events| events.borrow_mut().clear());
+        let seq = NEXT_LAB.fetch_add(1, Ordering::Relaxed);
         Self {
             dir,
-            session: format!("prepare-{tag}"),
+            session: format!("prepare-{tag}-{}-{seq}", std::process::id()),
             _config: config,
         }
     }
@@ -200,6 +202,8 @@ impl Lab {
 impl Drop for Lab {
     fn drop(&mut self) {
         TEST_WORKER.with(|slot| *slot.borrow_mut() = None);
+        EVENTS.with(|events| events.borrow_mut().clear());
+        forget_told(&self.lib(""));
     }
 }
 
@@ -490,22 +494,69 @@ fn a_sliced_file_from_any_tool_is_announced_once() {
 
 #[test]
 fn a_sliced_file_from_a_background_command_is_announced_when_it_ends() {
+    struct HaltHub(Arc<crate::tasks::TaskHub>);
+    impl Drop for HaltHub {
+        fn drop(&mut self) {
+            self.0.halt_all();
+        }
+    }
+
     let lab = Lab::new("background");
+    let expected_dir = lab.lib("");
     let (send, heard) = std::sync::mpsc::channel();
     let send = Mutex::new(send);
-    set_output_observer(Arc::new(move |event| {
-        let _ = send.lock().unwrap().send(event.name.clone());
+    let _observer = OutputObserverGuard::set(Arc::new(move |event| {
+        if expected_dir.join(&event.name).is_file() {
+            let _ = send.lock().unwrap().send(event.name.clone());
+        }
     }));
-    let hub = crate::tasks::TaskHub::new("background");
+    let hub = crate::tasks::TaskHub::new(&lab.session);
+    let _halt = HaltHub(Arc::clone(&hub));
     let command = if cfg!(windows) {
         "Start-Sleep -Seconds 1; Set-Content late.gcode G28"
     } else {
         "sleep 1; echo G28 > late.gcode"
     };
-    hub.spawn(&lab.dir.path().join("print-lab"), command)
-        .unwrap();
+    let task_id = hub.spawn(&lab.lib(""), command).unwrap();
     let told = heard.recv_timeout(std::time::Duration::from_secs(60));
+    let _ = hub.read_output(&task_id, 10_000);
     assert_eq!(told.as_deref(), Ok("late.gcode"));
+}
+
+#[test]
+fn scoped_observer_and_told_state_restore_after_panic() {
+    let mut leaked_file = None;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let lab = Lab::new("panic-cleanup");
+        let file = lab.lib("panic.gcode");
+        fs::write(&file, "G28\n").unwrap();
+        let _observer = OutputObserverGuard::set(Arc::new(|_| {}));
+        notify(
+            &lab.lib(""),
+            &OutputWritten {
+                tool: "write".into(),
+                source: "panic.gcode".into(),
+                name: "panic.gcode".into(),
+                prediction_s: None,
+            },
+        );
+        leaked_file = Some(file);
+        panic!("simulated assertion panic");
+    }));
+    assert!(outcome.is_err());
+    let leaked_file = leaked_file.expect("file created before panic");
+    assert!(
+        SCOPED_OBSERVER.with(|slot| slot.borrow().is_none()),
+        "scoped observer was not restored on panic"
+    );
+    assert!(events().is_empty(), "EVENTS was not cleared on panic");
+    assert!(
+        !TOLD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&leaked_file),
+        "TOLD retained entry after Lab::drop on panic"
+    );
 }
 
 #[test]

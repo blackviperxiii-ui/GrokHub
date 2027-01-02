@@ -52,6 +52,30 @@ const CARD: &str = "3D printer";
 const MAX_FOUND: usize = 16;
 const MAX_FILE: u64 = 1024 * 1024 * 1024;
 
+#[cfg(test)]
+#[derive(Clone)]
+struct WatchExits(Arc<(Mutex<usize>, std::sync::Condvar)>);
+
+#[cfg(test)]
+impl Default for WatchExits {
+    fn default() -> Self {
+        Self(Arc::new((Mutex::new(0), std::sync::Condvar::new())))
+    }
+}
+
+#[cfg(test)]
+struct ExitSignal(WatchExits);
+
+#[cfg(test)]
+impl Drop for ExitSignal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0 .0;
+        let mut exited = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *exited += 1;
+        cvar.notify_all();
+    }
+}
+
 /// What this app remembers about printers between calls. None of it is
 /// saved: after a restart the checks run again.
 #[derive(Default)]
@@ -76,9 +100,97 @@ struct Bench {
     usb: BTreeSet<PathBuf>,
     /// Addresses a file or a start is on its way to.
     busy: BTreeSet<String>,
+    #[cfg(test)]
+    closed: bool,
+    #[cfg(test)]
+    watchers: Vec<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    watch_exits: WatchExits,
 }
 
 static BENCH: Mutex<Option<Bench>> = Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static SCOPED_BENCH: std::cell::RefCell<Option<Arc<Mutex<Bench>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct BenchGuard {
+    own: Option<Arc<Mutex<Bench>>>,
+    prev: Option<Arc<Mutex<Bench>>>,
+}
+
+#[cfg(test)]
+impl BenchGuard {
+    pub(super) fn fresh() -> Self {
+        let own = Arc::new(Mutex::new(Bench::default()));
+        let prev = SCOPED_BENCH.with(|slot| slot.borrow_mut().replace(Arc::clone(&own)));
+        Self {
+            own: Some(own),
+            prev,
+        }
+    }
+
+    fn attach(bench: Arc<Mutex<Bench>>) -> Self {
+        let prev = SCOPED_BENCH.with(|slot| slot.borrow_mut().replace(bench));
+        Self { own: None, prev }
+    }
+
+    pub(super) fn stop_watchers(&self) {
+        let Some(own) = &self.own else {
+            return;
+        };
+        let watchers = {
+            let mut b = own.lock().unwrap_or_else(|e| e.into_inner());
+            b.closed = true;
+            std::mem::take(&mut b.watchers)
+        };
+        for handle in watchers {
+            let _ = handle.join();
+        }
+    }
+
+    pub(super) fn wait_watch_exits(&self, count: usize, timeout: std::time::Duration) -> bool {
+        let Some(own) = &self.own else {
+            return false;
+        };
+        let exits = own
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .watch_exits
+            .0
+            .clone();
+        let (lock, cvar) = &*exits;
+        let deadline = Instant::now() + timeout;
+        let mut exited = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *exited < count {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if left.is_zero() {
+                return false;
+            }
+            let (guard, wait) = cvar
+                .wait_timeout(exited, left)
+                .unwrap_or_else(|e| e.into_inner());
+            exited = guard;
+            if wait.timed_out() && *exited < count {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+impl Drop for BenchGuard {
+    fn drop(&mut self) {
+        self.stop_watchers();
+        SCOPED_BENCH.with(|slot| *slot.borrow_mut() = self.prev.take());
+    }
+}
 
 impl Bench {
     /// Void every check and remembered file for the printer called `name` at
@@ -120,6 +232,11 @@ fn busy(name: &str) -> String {
 }
 
 fn bench<R>(use_it: impl FnOnce(&mut Bench) -> R) -> R {
+    #[cfg(test)]
+    if let Some(scoped) = SCOPED_BENCH.with(|slot| slot.borrow().clone()) {
+        let mut held = scoped.lock().unwrap_or_else(|e| e.into_inner());
+        return use_it(&mut held);
+    }
     let mut held: MutexGuard<'_, Option<Bench>> = BENCH.lock().unwrap_or_else(|e| e.into_inner());
     use_it(held.get_or_insert_with(Bench::default))
 }
@@ -738,8 +855,29 @@ fn watch(
         return;
     };
     let (name, tasks) = (name.to_string(), ctx.tasks.clone());
-    std::thread::spawn(move || {
-        let newer = || bench(|b| b.starts.get(&name).copied()) != Some(nth);
+    #[cfg(test)]
+    let scoped = SCOPED_BENCH.with(|slot| slot.borrow().clone());
+    #[cfg(test)]
+    let exit = scoped.as_ref().map(|b| {
+        b.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .watch_exits
+            .clone()
+    });
+    let handle = std::thread::spawn(move || {
+        #[cfg(test)]
+        let _exit = exit.map(ExitSignal);
+        #[cfg(test)]
+        let _bench = scoped.map(BenchGuard::attach);
+        let newer = || {
+            bench(|b| {
+                #[cfg(test)]
+                if b.closed {
+                    return true;
+                }
+                b.starts.get(&name).copied() != Some(nth)
+            })
+        };
         let end = creality::watch_slots(&target, &seen, &plan, pace, &newer);
         if newer() {
             return;
@@ -754,6 +892,19 @@ fn watch(
             tasks.tell(text);
         }
     });
+    #[cfg(test)]
+    if let Some(scoped) = SCOPED_BENCH.with(|slot| slot.borrow().clone()) {
+        let mut guard = scoped.lock().unwrap_or_else(|e| e.into_inner());
+        let closed = guard.closed;
+        if closed {
+            drop(guard);
+            let _ = handle.join();
+        } else {
+            guard.watchers.push(handle);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = handle;
 }
 
 /// What to tell the chat when the watch over a print ends badly.
