@@ -35,7 +35,7 @@ function isMinecraftTile(game: LibraryGame): boolean {
 
 /** Pick the per-game companion screen for a Library tile, if any. */
 export function companionScreen(tile: CompanionTile): ReactNode {
-  if (tile.kind === "battlenet" && tile.game.product === "wow") {
+  if (tile.kind === "battlenet" && (tile.game.isWow ?? tile.game.product === "wow")) {
     return <Wow />;
   }
   if (tile.kind === "steam") {

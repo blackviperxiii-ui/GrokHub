@@ -73,36 +73,37 @@ export function AddDevice({ onNote }: { onNote: (text: string) => void }) {
     }
   }
 
+  // Wait for the answer so setup that cannot work here never flashes up.
+  if (!view || view.available === false) return null;
+
   return (
     <div className="home-matter" role="group" aria-label="Matter devices">
       <p className="note">{MATTER_NOTE}</p>
-      {view && (
-        <div className="note" aria-label="Network scan">
+      <div className="note" aria-label="Network scan">
+        <p>
+          {view.fabrics.length > 0
+            ? "Found another smart-home hub on your network."
+            : "No other smart-home hub found on your network yet."}
+        </p>
+        {view.commissionable > 0 && (
           <p>
-            {view.fabrics.length > 0
-              ? "Found another smart-home hub on your network."
-              : "No other smart-home hub found on your network yet."}
+            {view.commissionable === 1
+              ? "1 device on your network is ready to add."
+              : `${view.commissionable} devices on your network are ready to add.`}
           </p>
-          {view.commissionable > 0 && (
-            <p>
-              {view.commissionable === 1
-                ? "1 device on your network is ready to add."
-                : `${view.commissionable} devices on your network are ready to add.`}
-            </p>
-          )}
-          {(view.fabrics.length > 0 || view.borderRouters.length > 0) && (
-            <details>
-              <summary>Network details</summary>
-              {view.fabrics.length > 0 && (
-                <p>Smart home networks found: {view.fabrics.join(", ")}</p>
-              )}
-              {view.borderRouters.length > 0 && (
-                <p>Thread: {view.borderRouters.join("; ")}</p>
-              )}
-            </details>
-          )}
-        </div>
-      )}
+        )}
+        {(view.fabrics.length > 0 || view.borderRouters.length > 0) && (
+          <details>
+            <summary>Network details</summary>
+            {view.fabrics.length > 0 && (
+              <p>Smart home networks found: {view.fabrics.join(", ")}</p>
+            )}
+            {view.borderRouters.length > 0 && (
+              <p>Thread: {view.borderRouters.join("; ")}</p>
+            )}
+          </details>
+        )}
+      </div>
       <div className="chip-group" role="group" aria-label="Where is the device now?">
         <button
           type="button"

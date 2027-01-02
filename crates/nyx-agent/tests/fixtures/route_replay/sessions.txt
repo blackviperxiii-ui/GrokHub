@@ -1,0 +1,396 @@
+# Scripted sessions. `== <name> <kind> [surface]` starts one.
+# kind: healthy, errors, pressure. surface: chat (default) or project.
+# A turn is `<domain> <level> [flag...] | <text>` for a new task, or
+# `cont|ack|fix [flag...] | <text>` to continue, acknowledge or correct it.
+# Flags: gap=<idle seconds before>, steps=<tool steps>, tools, img=<n>,
+# ctx=<tokens of earlier history>, doc=<tokens in an attached file the agent reads>,
+# fail=once|all, strike, verify, dead, game, busy, cpu=<pct>, lowmem, online
+# No single document in a healthy session is over 20000 tokens, so each fits
+# a 32k window. Larger ones are in asks.txt.
+
+== mixed healthy
+chat light | hey, how's it going?
+cont | pretty good, just got home
+code light gap=30 | write a python function that reverses a string
+cont gap=30 | now make it handle unicode properly
+ack | thanks
+chat light | anyway what should I cook tonight?
+code standard gap=30 steps=2 | fix the bug in src/main.rs where the loop never ends
+ack | cool, that worked
+chat light | what's your favorite movie?
+chat standard gap=30 | explain how a refrigerator works
+agentic standard gap=40 tools steps=2 | look through my downloads folder and organize the PDFs by date
+ack | nice
+ack | ok thanks
+code standard gap=60 steps=3 | add a dark mode toggle to the settings page and update the tests
+cont gap=60 steps=1 | also add a keyboard shortcut for it
+code standard gap=200 | why does my rust code fail with error[E0382]: borrow of moved value
+ack | got it
+chat light | tell me a joke about cats
+ack | lol
+reasoning standard gap=40 | compare renting vs buying a car for a two year stay
+fix gap=30 | that's wrong, try again
+ack | makes sense
+reasoning standard gap=40 | plan a three day trip to the coast with a rough itinerary
+ack | sounds fun
+agentic light tools steps=1 | remind me to call mom tomorrow at 5pm
+reasoning extreme gap=60 | design a distributed rate limiter that handles a million requests per second across regions, with tradeoffs
+ack | interesting
+code standard gap=300 | write a bash script that backs up my documents folder every night
+ack | perfect
+chat light | good night
+
+== coding healthy
+code standard steps=2 | I'm getting a KeyError in load_config in app/config.py, can you take a look?
+cont gap=30 steps=1 | it only happens when the file is missing the port key
+cont steps=2 | add a default and a test for that case
+ack | works now, thanks
+code light | what's the cleanest way to read env vars in Python?
+code standard gap=45 steps=2 | write a pytest fixture that spins up a temporary sqlite database
+cont gap=30 steps=1 | make it session scoped
+ack | great
+code heavy gap=90 steps=4 | refactor the order module to remove the circular dependency between billing and inventory
+cont gap=60 steps=2 | move the shared types into their own package too
+cont gap=45 steps=2 | the import in billing/invoice.py still fails
+ack | that fixed it
+code light gap=30 | how do I squash the last three commits in git?
+code standard gap=150 steps=2 | add pagination to the /orders endpoint in api/orders.py
+cont gap=40 steps=1 | use cursor based pagination instead of offsets
+cont steps=1 | and return the next cursor in a header
+ack | looks good
+code standard gap=60 steps=2 | debug why my docker container keeps exiting immediately
+cont gap=30 | the logs just say exec format error
+ack | ah, got it
+code heavy gap=240 steps=3 | find the memory leak in our Node service that grows by 50MB an hour under load
+cont gap=60 steps=2 | here's the heap snapshot summary, the listeners map keeps growing
+cont gap=40 steps=2 | patch it and add a regression test
+ack | perfect
+code light | what does chmod 644 mean?
+code standard gap=400 steps=2 | write a GitHub Actions workflow that runs lint and tests on pull requests
+cont gap=30 steps=1 | cache the npm dependencies
+ack | thanks!
+code extreme gap=120 steps=4 | implement a Raft consensus module in Rust with leader election, log replication, snapshots and deterministic simulation tests
+cont gap=90 steps=2 | start with the leader election part and its tests
+ack | nice work
+
+== research healthy
+agentic heavy tools steps=4 | research the best budget mechanical keyboards and compare three of them
+cont gap=40 steps=2 | which of those is the quietest?
+cont steps=1 | check if any are on sale right now
+ack | helpful, thanks
+agentic standard tools gap=60 steps=2 | look up the current price of a Raspberry Pi 5 at three stores
+cont steps=1 | what about the 8GB version?
+ack | ok
+reasoning standard gap=45 | compare renting vs buying a car for a two year stay
+cont gap=40 | what if I drive 20000 miles a year?
+ack | makes sense
+agentic heavy tools gap=180 steps=4 | research ten competitors for a meal kit startup, gather their pricing from the web and build a comparison report
+cont gap=60 steps=2 | add two European competitors
+cont gap=40 | sort the table by price per serving
+ack | this is great
+chat standard | explain how heat pumps work in cold climates
+agentic standard tools gap=50 steps=3 | search the web for recent reviews of heat pumps for a 1500 square foot house
+cont gap=30 steps=2 | are there rebates available this year?
+ack | noted
+reasoning heavy gap=90 | analyze whether our startup should raise a seed round or bootstrap, modeling runway under three revenue scenarios
+cont gap=60 | rerun it assuming we hire two engineers in month six
+ack | understood
+agentic light tools steps=1 | search the web for the latest news on the Mars rover
+cont steps=1 | when was that published?
+agentic standard tools gap=300 steps=3 | find three well reviewed standing desks under 400 dollars
+cont gap=30 steps=1 | do any of them fit a 40 inch corner?
+ack | thanks
+writing standard gap=40 | draft a short summary of everything we found today for my manager
+cont | make the tone a bit more formal
+ack | perfect
+chat light | that's all for today
+
+== casual healthy
+chat light | good morning!
+cont | slept terribly but coffee is helping
+chat light | any fun facts about octopuses?
+ack | haha wow
+chat light | tell me a joke about cats
+cont | another one
+ack | lol
+chat light gap=40 | what should I cook tonight?
+cont | I only have rice, eggs and spinach
+ack | sounds tasty
+chat light | what's a good name for a goldfish?
+cont | something sillier
+ack | love it
+chat light gap=200 | recommend a cozy book for the weekend
+cont | I've already read that one, anything else?
+ack | ooh nice
+chat light | give me a riddle
+cont | is it a candle?
+ack | ha, close enough
+chat light gap=60 | I had a long day at work and just want to unwind
+cont | my manager moved the deadline up again
+ack | thanks, that helps
+chat light | suggest a board game for four people
+cont | we like cooperative ones
+chat light gap=400 | what's your take on pineapple on pizza?
+ack | fair enough
+chat light | how do you say good night in Italian?
+chat light | what's the best way to keep basil fresh?
+ack | good to know
+chat light | alright, talk tomorrow
+
+== writing healthy
+writing light | write a short birthday message for my sister
+cont | make it funnier, she's turning 30
+ack | perfect
+writing standard gap=60 | write a cover letter for a junior data analyst role
+cont gap=40 | mention that I led a volunteer tutoring program
+cont gap=30 | shorten the second paragraph
+ack | much better
+writing light | fix the typos in this sentence: teh meeting is tomorow at noon
+writing standard gap=90 | write a short story about a lighthouse keeper who finds a message in a bottle
+cont gap=60 | continue the story, what does the message say?
+cont gap=45 | give it a hopeful ending
+ack | I like that
+writing light gap=200 | come up with five names for a bakery
+cont | more playful please
+writing heavy gap=60 | write a 2000 word persuasive essay on whether cities should ban cars downtown, with counterarguments
+cont gap=120 | strengthen the counterargument section
+cont gap=60 | now tighten the conclusion
+ack | thank you
+writing light | translate 'where is the train station' into Spanish
+cont | and into French
+writing standard gap=300 | draft a polite email declining a job offer
+cont | leave the door open for the future
+ack | sending it now
+writing standard gap=45 | outline a blog post about starting a vegetable garden
+cont gap=30 | write the introduction from that outline
+writing heavy gap=100 | draft a full grant proposal for a community library literacy program with goals, budget narrative and evaluation plan
+cont gap=90 | expand the evaluation plan with measurable outcomes
+ack | excellent
+writing light | write a haiku about autumn rain
+ack | lovely
+
+== corrections healthy
+code standard steps=1 | my script that renames photos keeps overwriting files, can you fix it?
+fix gap=30 steps=1 | that's wrong, it still overwrites them
+fix gap=30 steps=1 | still broken. the counter resets for every folder
+ack | ok that works now
+reasoning standard gap=40 | how much should I save each month to have 20000 in five years at 4 percent interest?
+fix gap=30 | no, I meant 4 percent compounded monthly, try again
+ack | got it
+chat light | can you sort out the thing with the dates in my sheet
+fix | no that's not what I meant, I need a formula that converts text dates to real dates in column B
+ack | yes exactly
+writing standard gap=60 | draft a newsletter announcing our new opening hours
+fix | this is too stiff, try again and sound friendlier
+ack | better
+code standard gap=90 steps=2 | write a SQL query that returns each customer's latest order
+fix gap=30 steps=1 | that returns duplicates when two orders share a timestamp
+fix gap=30 steps=1 | you misunderstood, I need exactly one row per customer
+cont steps=1 | now filter to the last 90 days
+ack | thanks
+reasoning standard | a train leaves at 3:40 and the trip takes 2 hours 35 minutes, when does it arrive if it stops for 50 minutes?
+fix | that's incorrect, check your arithmetic
+agentic standard tools gap=120 steps=2 | check my calendar and find a free hour this week
+fix steps=1 | wrong week, I meant next week
+ack | perfect
+chat light gap=200 | what about the other approach for the cache
+fix steps=2 | no, I mean the Redis caching layer in services/cache.go is returning stale values after writes, debug it
+fix gap=40 steps=2 | that didn't help, the stale reads are still happening
+cont gap=30 steps=1 | try invalidating on write inside the same transaction
+ack | that did it
+code light | write a regex that matches US zip codes
+fix | nope, it needs to accept the plus four suffix too
+ack | great
+
+== failures errors
+code standard steps=1 | write a Python script that merges all CSV files in a folder and drops duplicates
+cont | also normalize the column names
+code standard fail=once | add input validation to the signup form in SignupForm.tsx
+ack | thanks
+chat light | how many ounces are in a cup?
+code standard gap=60 fail=all | debug why my docker container keeps exiting immediately
+cont gap=30 | what should I check next?
+chat standard gap=60 | explain how a refrigerator works
+code standard gap=60 steps=1 strike | fix the failing test in tests/test_parser.py
+cont gap=30 steps=1 | run the rest of that file's tests too
+ack | nice
+reasoning standard gap=90 | compare renting vs buying a car for a two year stay
+code heavy gap=60 steps=2 strike | refactor the order module to remove the circular dependency between billing and inventory
+ack | ok
+code standard gap=150 verify steps=1 | update the retry logic in client/http.go to use exponential backoff
+cont gap=30 steps=1 | the build is failing after that change, take another look
+ack | fixed
+writing standard gap=60 fail=once | write a product description for a stainless steel water bottle
+agentic standard tools gap=40 steps=2 | find the largest files on my computer and list the top ten
+code standard gap=60 dead | create a Dockerfile for a Node.js app with a multi-stage build
+cont gap=30 | add a healthcheck to it
+chat light gap=120 | tell me a joke about cats
+code standard gap=60 steps=2 strike | implement binary search in C++ and handle duplicates
+reasoning heavy gap=60 | prove that there are infinitely many primes of the form 4k+3
+ack | neat
+code standard gap=200 fail=all | write unit tests for the parse_date function in utils.py
+writing light gap=30 | write a haiku about autumn rain
+code standard gap=60 steps=1 verify | rename the getUser method to fetchUser across the services folder
+cont gap=30 steps=1 | one caller in auth/session.ts was missed
+ack | all good now
+
+== pressure pressure
+chat light | hey, how's it going?
+code standard | write a bash script that backs up my documents folder every night
+chat light game | tell me something fun while my game loads
+code standard game gap=30 | write a python function that parses an ISO date string
+reasoning standard game gap=30 | what's the best way to split rent between three roommates with different room sizes?
+ack game | cool
+chat light gap=200 | ok I'm done playing
+code standard gap=30 steps=1 | add a dark mode toggle to the settings page and update the tests
+writing standard busy gap=40 | draft a polite email declining a job offer
+code standard busy gap=30 | write unit tests for the parse_date function in utils.py
+chat light busy | what's a good name for a goldfish?
+ack busy | ha
+chat standard gap=120 | why is the sky blue?
+code heavy cpu=60 gap=40 steps=2 | port this synchronous Python crawler to asyncio with rate limiting and retries
+cont cpu=60 gap=40 steps=1 | limit it to five concurrent requests per host
+ack cpu=55 | thanks
+reasoning standard cpu=70 gap=60 | help me plan my week so I can study for an exam and still go to the gym
+code standard lowmem gap=60 | create a Dockerfile for a Node.js app with a multi-stage build
+cont lowmem gap=30 | make the final image smaller
+chat light lowmem | any fun facts about octopuses?
+agentic standard tools gap=180 steps=2 | check my calendar and find a free hour this week
+reasoning heavy game gap=60 | derive the closed form of the Fibonacci sequence from its recurrence
+cont game gap=30 | show the step with the characteristic equation again
+writing light gap=240 | write a short birthday message for my sister
+code standard cpu=80 busy gap=40 | implement binary search in C++ and handle duplicates
+ack | got it
+reasoning standard gap=300 | should I put my savings in an index fund or pay off my credit card?
+cont | the card charges 22 percent
+code light gap=30 | how do I center a div with CSS?
+ack | thanks
+
+== images healthy
+chat light | hi! I have a few pictures to go through
+chat light img=1 | what kind of dog is in this photo?
+cont | how old do you think it is?
+ack | cute, thanks
+chat standard img=1 gap=40 | describe what's happening in this picture
+code standard img=1 gap=60 | find the bug in this screenshot of my code
+cont gap=30 | write out the corrected version
+ack | that works
+reasoning standard img=1 gap=60 | what trend does this chart show?
+cont | what would you forecast for next quarter?
+chat light | what should I cook tonight?
+agentic standard tools img=1 gap=90 steps=1 | put the events from this flyer screenshot on my calendar
+ack | perfect
+writing standard img=1 gap=40 | write alt text and a caption for this product photo
+cont | make the caption shorter
+chat light img=3 gap=200 | which of these three living room layouts looks best?
+cont | what colors would go with it?
+ack | love it
+code light | what's the git command to undo the last commit but keep the changes?
+code standard img=2 gap=60 steps=1 | the rendered page in the first screenshot doesn't match the mockup in the second, fix the CSS
+cont steps=1 | the header spacing is still off
+ack | nailed it
+reasoning light img=1 gap=100 | how much is the tip on this receipt if I add 20 percent?
+chat light img=1 | what plant is this?
+cont | how often should I water it?
+writing light gap=300 | give me a packing list for a weekend camping trip
+reasoning heavy img=4 gap=60 | compare these four architecture diagrams and recommend which design scales best, with tradeoffs
+cont gap=40 | sketch the migration steps for that one
+ack | very helpful
+chat light | bye for now
+
+== long_context healthy
+long_context standard ctx=6000 doc=4000 | summarize the key points of this report and list the action items
+cont gap=40 | who owns the second action item?
+cont | turn those into a checklist
+ack | thanks
+long_context standard gap=60 doc=6000 | pull every date and deadline out of this contract into a table
+cont gap=30 | which deadline comes first?
+chat light | what a long day
+long_context heavy gap=90 doc=12000 | review this entire lease agreement and flag every clause that is unusual or risky for a tenant
+cont gap=60 | draft questions to ask the landlord about the riskiest two
+ack | that helps a lot
+long_context standard gap=60 | based on everything we discussed above, draft the final agenda
+cont | move the budget item to the top
+writing light gap=200 | write a two line welcome message for the attendees
+long_context heavy gap=60 doc=16000 | read this full research paper and critique its methodology, statistics and conclusions
+cont gap=60 | is the sample size large enough for that claim?
+cont gap=40 | list the three weakest points
+ack | understood
+reasoning light | what's 15 percent of 240?
+long_context standard gap=120 | remind me what I said about the budget earlier
+long_context standard doc=8000 | what are the main differences between the two proposals in this document?
+cont gap=30 | which is cheaper over three years?
+ack | great
+code light gap=300 | write a SQL query that counts rows per country
+long_context heavy gap=60 | go back over our whole conversation and find every place where my requirements contradict each other
+cont gap=40 | propose a resolution for each
+ack | agreed
+long_context extreme gap=120 doc=20000 | compare all four quarterly filings in this document and identify every change in accounting policy and its effect
+cont gap=90 | which change had the largest effect on operating income?
+ack | thank you
+long_context light gap=60 | what did we decide earlier in this conversation?
+
+== project healthy project
+code standard steps=2 | give me an overview of how this repository is structured
+cont gap=30 steps=1 | where is the configuration loaded?
+ack | thanks
+code standard gap=40 steps=3 | add a --verbose flag to the CLI in src/cli.rs
+cont gap=40 steps=2 | plumb it through to the logger
+cont steps=1 | update the README with the new flag
+ack | looks good
+code light | what does the ? operator do in Rust again?
+code heavy gap=90 steps=4 | add optimistic locking to the inventory update path and write a concurrency test
+cont gap=60 steps=3 | the concurrency test is flaky, about one run in ten fails
+cont gap=45 steps=2 | use a barrier so both threads start together
+ack | solid now
+reasoning standard gap=60 | should this project use SQLite or Postgres for its local cache?
+cont | it's a single user desktop app
+ack | SQLite it is
+code standard gap=200 steps=3 | write integration tests for the export command
+cont gap=30 steps=1 | cover the empty input case
+code extreme gap=120 steps=5 | Refactor the payment service and the ledger across every crate in the repo, migrate the database schema without downtime, and fix the race condition in the worker pool
+cont gap=90 steps=3 | do the worker pool race first
+fix gap=60 steps=2 | that's wrong, the mutex still spans the await point
+cont gap=45 steps=2 | now move on to the schema migration plan
+ack | good progress
+chat light gap=300 | taking a quick break, how are you?
+code standard gap=400 steps=2 | why is cargo clippy complaining about needless lifetimes in src/store.rs?
+cont steps=1 | apply that fix everywhere in the crate
+writing standard gap=40 | write release notes for today's changes
+cont | group them into features and fixes
+code light steps=1 | bump the version in Cargo.toml to 0.4.0
+ack | perfect
+chat light | that's a wrap for today
+
+== hard_mixed healthy
+reasoning heavy | prove that there are infinitely many primes of the form 4k+3
+cont gap=60 | why doesn't the same proof work for 4k+1?
+ack | fascinating
+chat light | anyway, how's your day?
+reasoning standard gap=40 | think hard about whether I should learn Rust or Go next
+cont | I mostly write backend services
+code heavy gap=90 steps=3 | implement a REST API in Go with pagination, auth middleware and unit tests
+cont gap=60 steps=2 | add refresh token rotation
+ack | impressive
+writing light | write a haiku about autumn rain
+reasoning heavy gap=120 | is it safe to expose my home server to the internet over SSH, and how should I harden it?
+cont gap=40 | is changing the port worth doing?
+reasoning standard gap=40 | I have a headache and a stiff neck, what could it be?
+cont | it started after a long day at the desk
+agentic heavy tools gap=200 steps=3 | go through my inbox, find every receipt, and add them to a table
+cont steps=1 | total them by month
+ack | thanks
+reasoning extreme gap=60 | analyze the root cause of intermittent latency spikes in our microservices and propose a migration plan
+cont gap=60 | the spikes line up with garbage collection on two nodes
+writing standard gap=60 | write a two minute toast for my best friend's wedding
+ack | beautiful
+chat light gap=30 | tell me a joke about cats
+code standard gap=300 steps=2 | delete all the old build artifacts and drop the stale test database tables for this project
+cont steps=1 | keep the ones from this week
+reasoning heavy gap=60 | should we shard our Postgres database or move to a distributed store? We have 4TB and 20k writes per second
+fix online gap=40 | that ignores the operational cost, think it through again
+ack | fair
+writing standard | use the best model to review my cover letter
+cont gap=30 | rewrite the opening line
+reasoning light gap=1200 | what's 15 percent of 240?
+chat light | good night

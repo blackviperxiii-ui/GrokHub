@@ -784,6 +784,12 @@ const EMPTY_LOCAL_AI = {
 
 const EMPTY_PULSE_AUTO = {
   fixes: [],
+  watchers: {
+    id: "nudgeWatchers",
+    label: "Watch for things worth a heads-up",
+    note: "Read only. Posts a Pulse card about low disk space and news for your Steam games. Nothing is installed or deleted.",
+    on: false,
+  },
   reminders: false,
   pause: {
     on: false,
@@ -915,6 +921,8 @@ export function initScript(theme = "ops-dark") {
   return `(() => {
     const fix = ${payload};
     const emptyList = [];
+    let customChips = [];
+    let cooldown = { enabled: false, thresholdC: null };
     const emptyObj = {};
     function boardWatchFixture() {
       let mode = "before";
@@ -1422,8 +1430,12 @@ export function initScript(theme = "ops-dark") {
           }
           return state;
         }
-        case "get_pulse_auto":
         case "set_pulse_auto_fix":
+          if (args?.id === fix.pulseAuto.watchers?.id) {
+            fix.pulseAuto = { ...fix.pulseAuto, watchers: { ...fix.pulseAuto.watchers, on: Boolean(args.on) } };
+          }
+          return fix.pulseAuto;
+        case "get_pulse_auto":
         case "set_proactive_reminders":
         case "set_pulse_auto_pause":
           return fix.pulseAuto;
@@ -1643,6 +1655,33 @@ export function initScript(theme = "ops-dark") {
           return fix.printLab.halotPrinters;
         case "halot_status":
           return fix.printLab.halotStatus;
+        // The plate queue answers with a snapshot, never a bare list.
+        case "print_lab_queue_list":
+          return { cooldown, queues: [] };
+        case "print_lab_queue_observe":
+          return {
+            printer: args.printer,
+            phase: "empty",
+            statusLine: "Queue is empty. Add sliced plates to line up your next print.",
+            nextItemId: null,
+            offline: args.sample?.reachable === false,
+            bedTempC: args.sample?.bedTempC ?? null,
+            awaitingCooldown: false,
+            bedCooled: false,
+            cooledAtTempC: null,
+            approvingItemId: null,
+            items: [],
+          };
+        case "print_lab_queue_set_cooldown_prefs":
+          cooldown = args.prefs;
+          return cooldown;
+        case "print_lab_queue_get_cooldown_prefs":
+          return cooldown;
+        case "set_custom_chips":
+          customChips = args.chips;
+          return customChips;
+        case "get_custom_chips":
+          return customChips;
         case "print_lab_trash":
           return emptyList;
         case "get_home_slot": {

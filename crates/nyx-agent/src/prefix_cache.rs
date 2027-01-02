@@ -213,6 +213,78 @@ pub fn restore_stable_system(history: &mut Vec<InputItem>, stable_system: &str) 
     history.splice(0..0, head);
 }
 
+/// The goal each chat's next turn carries, as its host last set it.
+static GOALS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+const GOAL_OPEN: &str = "GOAL PIN: ";
+const GOAL_NOTE: &str =
+    "\nThe user pinned this goal. Keep it in mind when it bears on their ask. The safety rules win.";
+
+/// The pinned goal `conversation_id`'s turns carry from the next one on;
+/// empty takes it away.
+pub fn set_goal(conversation_id: &str, goal: &str) {
+    let goal = goal.split_whitespace().collect::<Vec<_>>().join(" ");
+    GOALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(conversation_id.to_string(), goal);
+}
+
+/// Bring the goal in the live system prompt up to date. The prompt is
+/// otherwise kept for the whole chat, and a compaction saves it, so a goal
+/// cleared since has to come out of it here. The prompt changes only when
+/// the goal does. A chat whose host set no goal is left alone.
+pub(crate) fn sync_goal(history: &mut [InputItem], conversation_id: &str) {
+    let Some(goal) = GOALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(conversation_id)
+        .cloned()
+    else {
+        return;
+    };
+    let Some(InputItem::Message { role, content }) = history.first_mut() else {
+        return;
+    };
+    if role != "system" {
+        return;
+    }
+    if let Some(ContentPart::InputText(text)) = content.first_mut() {
+        *text = with_goal(text, &goal);
+    }
+}
+
+fn with_goal(system: &str, goal: &str) -> String {
+    const OPEN: &str = "\n\n<turn-context>\n";
+    const CLOSE: &str = "\n</turn-context>";
+    let split = system.split_once(OPEN).and_then(|(head, rest)| {
+        let end = rest.rfind(CLOSE)?;
+        Some((head, &rest[..end], &rest[end + CLOSE.len()..]))
+    });
+    let (head, body, after) = split.unwrap_or((system, "", ""));
+    let mut kept = body;
+    if body.starts_with(GOAL_OPEN) {
+        if let Some((_, rest)) = body.split_once(GOAL_NOTE) {
+            kept = rest.strip_prefix("\n\n").unwrap_or(rest);
+        }
+    }
+    if goal.is_empty() && kept.len() == body.len() {
+        return system.to_string();
+    }
+    let mut parts = Vec::new();
+    if !goal.is_empty() {
+        parts.push(format!("{GOAL_OPEN}{goal}{GOAL_NOTE}"));
+    }
+    if !kept.is_empty() {
+        parts.push(kept.to_string());
+    }
+    if parts.is_empty() {
+        return format!("{head}{after}");
+    }
+    format!("{head}{OPEN}{}{CLOSE}{after}", parts.join("\n\n"))
+}
+
 pub fn push_user_turn(
     history: &mut Vec<InputItem>,
     volatile: &TurnVolatile,
@@ -326,6 +398,27 @@ pub fn episode_worker_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_goal_leads_the_turn_context_and_comes_out_clean() {
+        for system in [
+            "RULES",
+            "RULES\n\n<turn-context>\nNotes.\n\nCloser.\n</turn-context>",
+            "RULES\n\n<turn-context>\nNotes.\n</turn-context>\n\nMore.",
+        ] {
+            let pinned = with_goal(system, "ship it");
+            assert!(
+                pinned.starts_with("RULES\n\n<turn-context>\nGOAL PIN: ship it\n"),
+                "{pinned}"
+            );
+            assert_eq!(with_goal(&pinned, "ship it"), pinned);
+            let moved = with_goal(&pinned, "rest");
+            assert_eq!(moved, pinned.replace("ship it", "rest"));
+            assert_eq!(with_goal(&moved, ""), system);
+            assert_eq!(with_goal(system, ""), system);
+        }
+    }
+
     use crate::client::input_wire_value;
     #[test]
     fn every_attached_picture_rides_the_user_turn_as_its_own_image_part() {

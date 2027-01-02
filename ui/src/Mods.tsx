@@ -28,6 +28,8 @@ import {
 import { errorText } from "./errorText";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead } from "./ui";
+import { ModKeyPanel } from "./features/mod-keys/ModKeyPanel";
+import { useModKeys } from "./features/mod-keys/useModKeys";
 import "./features/mods/Mods.css";
 
 export type ModsTab = ModList | "newFinds" | "installed";
@@ -277,6 +279,15 @@ export function Mods() {
   // A source that fails still answers, with a note over what the cache holds.
   // Offline only looks the same, but asking again can't help there.
   const failed = answer !== null && (answer.rejected || (answer.page.cached && !view?.offline));
+  const modKeys = useModKeys(() => {
+    setPageNo(0);
+    setRetry((n) => n + 1);
+    // Reading the rail again starts discovery for newly searchable games.
+    void loadRail();
+    loadForYou();
+  });
+  // The key panel already says why this list is missing.
+  const needsKey = src === "workshop" && modKeys.keys?.workshop === false && failed && !answer.rejected;
   useEffect(() => {
     if (!gameId || !src || (tab === "installed" && !asked)) return;
     const n = ++ask.current;
@@ -480,6 +491,7 @@ export function Mods() {
                     onChange={(e) => setQuery(e.target.value)}
                   />
                 </div>
+                {(tab !== "installed" || asked) && <ModKeyPanel state={modKeys} game={game.id} source={src} />}
                 {tab === "installed" && !asked ? (
                   <InstalledTab game={game} install={install} offline={view.offline} />
                 ) : (
@@ -492,7 +504,7 @@ export function Mods() {
                   >
                     <div>
                     {page === null && <p className="empty">Looking…</p>}
-                    {page?.note && (
+                    {page?.note && !needsKey && (
                       <p className="note" role="status">
                         {page.note}
                         {failed && (

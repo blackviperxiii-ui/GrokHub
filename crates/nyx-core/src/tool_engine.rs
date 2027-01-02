@@ -52,6 +52,26 @@ pub fn engine_for(kind: crate::local_setup::ModelKind) -> Option<&'static Tool> 
     }
 }
 
+/// Whether a model of `kind` has an engine on platform `key`. The picture
+/// guard is of no use without the picture engine.
+pub fn runs_on(kind: crate::local_setup::ModelKind, key: Option<&str>) -> bool {
+    use crate::local_setup::ModelKind as K;
+    let tool = match kind {
+        K::ImageGuard => Some(&crate::image_engine::SD_CPP),
+        other => engine_for(other),
+    };
+    tool.is_none_or(|t| key.is_some_and(|k| t.builds.iter().any(|b| b.key == k)))
+}
+
+/// The engine a model of `kind` needs when it is missing here and can be
+/// downloaded.
+pub fn missing_engine(
+    config_dir: &Path,
+    kind: crate::local_setup::ModelKind,
+) -> Option<&'static Tool> {
+    engine_for(kind).filter(|t| t.host_asset().is_some() && !t.installed(config_dir))
+}
+
 /// The managed out-of-process OrcaSlicer CLI helper tool.
 pub fn orca_slicer() -> &'static Tool {
     &crate::print3d::slicer::ORCA_SLICER
@@ -124,6 +144,10 @@ impl Tool {
     ) -> Result<PathBuf, Outcome> {
         if self.installed(config_dir) {
             return Ok(self.program_path(config_dir));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(fake) = fake::current() {
+            return self.install(config_dir, &fake.asset, &*fake, ctl, on);
         }
         let Some(asset) = self.asset_for(key) else {
             return Err(Outcome::Failed(format!(
@@ -344,7 +368,7 @@ pub mod fake {
         CURRENT.with(|c| c.borrow().clone())
     }
 
-    /// First-use installs on this thread get `program` as a one-file AppImage,
+    /// Downloads and first-use installs on this thread get `program` as a one-file AppImage,
     /// until dropped.
     pub struct Serve(Rc<Served>);
 
