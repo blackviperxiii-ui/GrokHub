@@ -78,6 +78,9 @@ pub struct Selection {
     pub preset: Option<String>,
     /// What that preset sets on top of the process.
     pub preset_settings: Overrides,
+    /// Cap outer wall speed at 80 mm/s without raising slower profiles (Quality chip).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quality_speed_cap: bool,
     pub purpose: Purpose,
     pub supports: bool,
     pub brim: bool,
@@ -404,6 +407,9 @@ impl Session {
             &self.ledger,
         )?;
         safety::correct_presets(&mut base);
+        if s.quality_speed_cap {
+            base.apply_quality_speed_cap();
+        }
         base.override_settings(&s.preset_settings)?;
         Ok((base, recall))
     }

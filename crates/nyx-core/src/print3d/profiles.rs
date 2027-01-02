@@ -30,7 +30,9 @@ pub use settings::{
     catalog as settings_catalog, ColorChange, SettingGroup, SettingKey, SettingKind, SettingSpec,
     SettingValue, SETTINGS,
 };
-pub use tuning::{brim_by_default, FilamentChoice, Purpose, Tuning, WasteReduction};
+pub use tuning::{
+    brim_by_default, FilamentChoice, Purpose, Tuning, WasteReduction, QUALITY_OUTER_WALL_SPEED_CAP,
+};
 
 /// The printer to show before the person saved or picked one. Nothing else
 /// may depend on it.
