@@ -1,0 +1,3 @@
+.chat-frame.chat-first .log .reply-quote-text {
+  max-width: min(56ch, 100%);
+}

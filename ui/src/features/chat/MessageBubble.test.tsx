@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { MESSAGE_MENU_LABEL } from "../../DeleteMessage";
 import { AssistantBubble, UserBubble, sentPictureAlt } from "./MessageBubble";
@@ -114,5 +115,50 @@ describe("MessageBubble", () => {
   it("offers no expansion for a short reply", () => {
     render(<AssistantBubble text="Short." streaming={false} />);
     expect(screen.queryByRole("button", { name: "Show full reply" })).toBeNull();
+  });
+
+  it("jumps to a quoted message by mouse and by keyboard", async () => {
+    const user = userEvent.setup();
+    const onJumpReply = vi.fn();
+    const quoted = "Raise the first two points of the fan curve and keep the idle floor where it is.";
+    render(
+      <UserBubble text="Thanks" replyTo={{ id: "a1", role: "assistant", text: quoted }} onJumpReply={onJumpReply} />,
+    );
+    const quote = screen.getByRole("button", { name: `Jump to quoted message: ${quoted}` });
+    await user.click(quote);
+    quote.blur();
+    await user.tab();
+    expect(quote).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(onJumpReply.mock.calls).toEqual([["a1"], ["a1"]]);
+  });
+
+  it("opens the bubble menu and the emoji picker from the keyboard", async () => {
+    const user = userEvent.setup();
+    const onMenu = vi.fn();
+    const onToggleReaction = vi.fn();
+    render(
+      <UserBubble
+        text="Look at this"
+        msgId="u1"
+        onMenu={onMenu}
+        onReply={() => {}}
+        onToggleReaction={onToggleReaction}
+      />,
+    );
+    const more = await screen.findByRole("button", { name: "More emojis" });
+    await user.tab();
+    expect(screen.getByRole("button", { name: MESSAGE_MENU_LABEL })).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(onMenu).toHaveBeenCalledTimes(1);
+
+    more.focus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("dialog", { name: "Searchable emoji picker" })).toBeVisible();
+    await user.keyboard("rocket");
+    await user.tab();
+    await user.keyboard("{Enter}");
+    expect(onToggleReaction.mock.calls).toEqual([["u1", "🚀"]]);
+    expect(screen.queryByRole("dialog", { name: "Searchable emoji picker" })).toBeNull();
   });
 });
