@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+mod project_ask;
+pub(crate) use project_ask::project_style;
+
 /// The router class the fallback call goes through.
 pub const BRIEF_CLASS: &str = "background:classify";
 
@@ -2162,6 +2165,15 @@ fn go_ahead(ws: &[&str]) -> bool {
 
 /// The rules' Brief, or `None` when they can't tell what the ask is.
 pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
+    let ruled = general_rules(input);
+    if input.code_project {
+        project_ask::read(input, ruled)
+    } else {
+        ruled
+    }
+}
+
+fn general_rules(input: &BriefInput<'_>) -> Option<Brief> {
     let t = input.text.trim().to_lowercase();
     let ws = words(&t);
     let project = project_work(&t, &ws, input);
@@ -4356,3 +4368,6 @@ mod pc_health_tests {
         assert_eq!(after_pc.care, Care::Critical);
     }
 }
+
+#[cfg(test)]
+mod project_ask_tests;

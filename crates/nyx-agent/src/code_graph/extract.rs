@@ -1821,3 +1821,259 @@ fn import_edge(
         import_orig: Some(orig),
     }
 }
+
+const DOC_CHARS: usize = 600;
+const DOC_LINES: usize = 40;
+
+fn hash_comments(lang: Lang) -> bool {
+    matches!(lang, Lang::Python | Lang::Ruby | Lang::Bash)
+}
+
+fn clean_doc(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        let word = word
+            .trim_start_matches("<summary>")
+            .trim_end_matches("</summary>");
+        if word.is_empty() || !word.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        if out.len() + word.len() > DOC_CHARS {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn is_directive(text: &str) -> bool {
+    let t = text.trim_start();
+    [
+        "eslint",
+        "prettier",
+        "@ts-",
+        "nolint",
+        "go:",
+        "noqa",
+        "type:",
+        "pylint",
+        "rubocop",
+        "frozen_string_literal",
+        "shellcheck",
+        "region",
+        "endregion",
+        "SAFETY",
+        "Copyright",
+        "SPDX",
+        "istanbul",
+        "c8 ",
+        "biome-ignore",
+        "@flow",
+        "jshint",
+    ]
+    .iter()
+    .any(|d| t.starts_with(d))
+}
+
+/// The text of a one-line comment.
+fn line_comment(line: &str, lang: Lang) -> Option<&str> {
+    let t = line.trim();
+    if hash_comments(lang) || (lang == Lang::Php && t.starts_with('#') && !t.starts_with("#[")) {
+        return t
+            .strip_prefix('#')
+            .filter(|r| !r.starts_with('!'))
+            .map(|r| r.trim_start_matches('#'));
+    }
+    let rest = t.strip_prefix("//")?;
+    if lang == Lang::Rust && rest.starts_with('!') {
+        return None;
+    }
+    Some(rest.trim_start_matches(['/', '!']))
+}
+
+/// A line that may sit between a doc comment and its definition.
+fn is_attribute(line: &str, lang: Lang) -> bool {
+    let t = line.trim();
+    match lang {
+        Lang::Rust | Lang::Php => t.starts_with("#["),
+        Lang::CSharp => t.starts_with('[') && t.ends_with(']'),
+        Lang::Go => t == "type (",
+        Lang::Cpp | Lang::C => t.starts_with("template") || t.starts_with("[["),
+        Lang::Python | Lang::Java | Lang::TypeScript | Lang::Tsx | Lang::JavaScript => {
+            t.starts_with('@')
+        }
+        _ => false,
+    }
+}
+
+/// The comment block that ends right above line index `above`.
+fn comment_above(lines: &[&str], lang: Lang, above: usize) -> String {
+    let mut i = above.min(lines.len());
+    let mut skipped = 0;
+    while i > 0 && skipped < 6 {
+        let t = lines[i - 1].trim();
+        if is_attribute(t, lang) {
+            i -= 1;
+            skipped += 1;
+            continue;
+        }
+        // An attribute spread over several lines.
+        if matches!(lang, Lang::Rust | Lang::Php) && t.ends_with(']') && !t.starts_with("//") {
+            let open = (i.saturating_sub(8)..i)
+                .rev()
+                .find(|&j| lines[j].trim().starts_with("#["));
+            if let Some(j) = open
+                && lines[j..i - 1].iter().all(|l| !l.trim().ends_with(']'))
+            {
+                i = j;
+                skipped += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    while i > 0 && parts.len() < DOC_LINES {
+        let t = lines[i - 1].trim();
+        if let Some(text) = line_comment(t, lang) {
+            if !is_directive(text) {
+                parts.push(text);
+            }
+            i -= 1;
+            continue;
+        }
+        if !hash_comments(lang) && t.ends_with("*/") && parts.is_empty() {
+            let Some(open) = (i.saturating_sub(DOC_LINES * 2)..i)
+                .rev()
+                .find(|&j| lines[j].contains("/*"))
+            else {
+                break;
+            };
+            if !lines[open].trim().starts_with("/*") || lines[open].trim().starts_with("/*!") {
+                break;
+            }
+            let text: Vec<&str> = lines[open..i]
+                .iter()
+                .map(|l| {
+                    l.trim()
+                        .trim_start_matches("/*")
+                        .trim_end_matches("*/")
+                        .trim_start_matches(['*', '!'])
+                })
+                .collect();
+            let joined = text.join(" ");
+            return if is_directive(&joined) {
+                String::new()
+            } else {
+                clean_doc(&joined)
+            };
+        }
+        break;
+    }
+    parts.reverse();
+    clean_doc(&parts.join(" "))
+}
+
+/// A Python string literal opening at line index `at`.
+fn docstring(lines: &[&str], at: usize) -> Option<String> {
+    let first = lines.get(at)?.trim();
+    let first = first.trim_start_matches(['r', 'u', 'R', 'U']);
+    let quote = ["\"\"\"", "'''"].into_iter().find(|q| first.starts_with(q));
+    let Some(quote) = quote else {
+        let q = first.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let inner = first[1..].strip_suffix(q)?;
+        return Some(clean_doc(inner));
+    };
+    let rest = &first[3..];
+    if let Some((text, _)) = rest.split_once(quote) {
+        return Some(clean_doc(text));
+    }
+    let mut text = rest.to_string();
+    for line in lines.iter().skip(at + 1).take(DOC_LINES) {
+        text.push(' ');
+        if let Some((last, _)) = line.split_once(quote) {
+            text.push_str(last);
+            break;
+        }
+        text.push_str(line);
+    }
+    Some(clean_doc(&text))
+}
+
+/// The doc comment of the symbol on lines `start..=end` (from 1).
+pub fn doc_comment(lines: &[&str], lang: Lang, kind: &str, start: usize, end: usize) -> String {
+    let at = start.saturating_sub(1);
+    if at >= lines.len() {
+        return String::new();
+    }
+    if lang == Lang::Python && matches!(kind, "function" | "method" | "class") {
+        let last = end.min(lines.len()).min(at + 20);
+        let head = (at..last).find(|&i| {
+            let code = lines[i].split('#').next().unwrap_or("").trim_end();
+            code.ends_with(':')
+        });
+        if let Some(head) = head {
+            let body = (head + 1..end.min(lines.len()))
+                .find(|&i| !lines[i].trim().is_empty() && !lines[i].trim().starts_with('#'));
+            if let Some(doc) = body.and_then(|i| docstring(lines, i)) {
+                return doc;
+            }
+        }
+    }
+    comment_above(lines, lang, at)
+}
+
+/// What the comment at the top of a file says about the whole file.
+pub fn file_doc(lines: &[&str], lang: Lang) -> String {
+    let mut i = lines
+        .iter()
+        .position(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with("#!") && !(lang == Lang::Python && t.starts_with('#'))
+        })
+        .unwrap_or(lines.len());
+    match lang {
+        Lang::Rust => {
+            let text: Vec<&str> = lines[i..]
+                .iter()
+                .map_while(|l| l.trim().strip_prefix("//!"))
+                .take(DOC_LINES)
+                .collect();
+            clean_doc(&text.join(" "))
+        }
+        Lang::Python => docstring(lines, i).unwrap_or_default(),
+        _ => {
+            let from = i;
+            while i < lines.len() && i - from < DOC_LINES {
+                let t = lines[i].trim();
+                if line_comment(t, lang).is_some() {
+                    i += 1;
+                } else if t.starts_with("/*") && !hash_comments(lang) {
+                    match (i..lines.len().min(from + DOC_LINES)).find(|&j| lines[j].contains("*/"))
+                    {
+                        Some(j) => i = j + 1,
+                        None => break,
+                    }
+                } else {
+                    break;
+                }
+            }
+            // Only a block set apart from the code below is about the file.
+            let apart = lines.get(i).is_some_and(|l| {
+                let t = l.trim();
+                t.is_empty() || t.starts_with("package ")
+            });
+            if i == from || !apart {
+                return String::new();
+            }
+            let text = lines[from..i].join(" ").to_ascii_lowercase();
+            if text.contains("copyright") || text.contains("license") || text.contains("spdx") {
+                return String::new();
+            }
+            comment_above(lines, lang, i)
+        }
+    }
+}

@@ -1,0 +1,91 @@
+lang: rust
+kind: fix
+ask: Fix the config crate so it matches its documentation: `url = http://x/?a=b` loses part of the value and keeps stray spaces, and a repeated key returns the first value when the last should win.
+
+=== repo Cargo.toml
+[package]
+name = "config"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+=== repo README.md
+# config
+
+A tiny key=value config reader.
+
+Run the tests with `cargo test`.
+
+=== repo .gitignore
+target/
+
+=== repo src/lib.rs
+pub mod parse;
+pub mod lookup;
+
+=== repo tests/basic.rs
+#[test]
+fn plain() {
+    assert_eq!(config::lookup::get("a=1", "a").as_deref(), Some("1"));
+}
+
+=== repo src/parse.rs
+/// Parses "key=value" lines. Blank lines and lines starting with # are skipped.
+/// Keys and values are trimmed. Only the first `=` separates them.
+pub fn parse(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('=').collect();
+        if parts.len() >= 2 {
+            out.push((parts[0].to_string(), parts[1].to_string()));
+        }
+    }
+    out
+}
+
+=== repo src/lookup.rs
+use crate::parse::parse;
+
+/// The value for `key`. When a key repeats, the last one wins.
+pub fn get(text: &str, key: &str) -> Option<String> {
+    parse(text).into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+=== hidden tests/hidden.rs
+use config::lookup::get;
+
+#[test]
+fn documented() {
+    let text = "# c\nurl = http://x/?a=b\n\nn=1\nn = 2 ";
+    assert_eq!(get(text, "url").as_deref(), Some("http://x/?a=b"));
+    assert_eq!(get(text, "n").as_deref(), Some("2"));
+    assert_eq!(get(text, "missing"), None);
+}
+
+=== solution src/parse.rs
+/// Parses "key=value" lines. Blank lines and lines starting with # are skipped.
+/// Keys and values are trimmed. Only the first `=` separates them.
+pub fn parse(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            out.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    out
+}
+
+=== solution src/lookup.rs
+use crate::parse::parse;
+
+/// The value for `key`. When a key repeats, the last one wins.
+pub fn get(text: &str, key: &str) -> Option<String> {
+    parse(text).into_iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+}

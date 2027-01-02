@@ -1,0 +1,77 @@
+lang: rust
+kind: fix
+ask: Fix the seating crate: the last seat is rejected as invalid and capacity comes out one row short. The range helpers document inclusive bounds.
+
+=== repo Cargo.toml
+[package]
+name = "seating"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+=== repo README.md
+# seating
+
+Seat numbers and capacity.
+
+Run the tests with `cargo test`.
+
+=== repo .gitignore
+target/
+
+=== repo src/lib.rs
+pub mod range;
+pub mod seats;
+
+=== repo tests/basic.rs
+#[test]
+fn first_seat() {
+    assert!(seating::seats::valid(1, 10));
+}
+
+=== repo src/range.rs
+/// True when `x` lies in `lo..=hi`.
+pub fn within(x: i32, lo: i32, hi: i32) -> bool {
+    x >= lo && x < hi
+}
+
+/// The number of integers in `lo..=hi`.
+pub fn span(lo: i32, hi: i32) -> i32 {
+    hi - lo
+}
+
+=== repo src/seats.rs
+use crate::range::{span, within};
+
+/// Seats are numbered 1 through `last`.
+pub fn valid(seat: i32, last: i32) -> bool {
+    within(seat, 1, last)
+}
+
+/// How many seats rows `first` through `end` hold.
+pub fn capacity(first: i32, end: i32, per_row: i32) -> i32 {
+    span(first, end) * per_row
+}
+
+=== hidden tests/hidden.rs
+use seating::{range, seats};
+
+#[test]
+fn inclusive() {
+    assert!(range::within(5, 1, 5) && !range::within(6, 1, 5));
+    assert_eq!(range::span(3, 3), 1);
+    assert!(seats::valid(10, 10) && !seats::valid(0, 10));
+    assert_eq!(seats::capacity(2, 4, 10), 30);
+}
+
+=== solution src/range.rs
+/// True when `x` lies in `lo..=hi`.
+pub fn within(x: i32, lo: i32, hi: i32) -> bool {
+    x >= lo && x <= hi
+}
+
+/// The number of integers in `lo..=hi`.
+pub fn span(lo: i32, hi: i32) -> i32 {
+    hi - lo + 1
+}

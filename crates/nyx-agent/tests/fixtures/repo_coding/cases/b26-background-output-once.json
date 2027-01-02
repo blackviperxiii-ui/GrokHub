@@ -3,7 +3,7 @@
   "area": "helpers",
   "finding": "B26",
   "fix": "F16",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go",
   "turns": [
     {

@@ -310,7 +310,7 @@ fn asking_for_the_best_and_risky_tasks_take_the_strongest() {
         assert_eq!(got(&first(&w, &t)), ("writer", Some(Why::Strongest)));
     }
     // The normal fallback rules still apply.
-    let mut t = code(Level::Heavy);
+    let mut t = code(Level::Extreme);
     t.profile.risk = Some(Risk::Money);
     let weak = world(vec![model("m", 50, 50.0)]);
     assert_eq!(first(&weak, &t).fallback(), Some(Code::BeyondLocal));
@@ -368,17 +368,56 @@ fn a_decision_holds_for_the_whole_turn() {
 
 #[test]
 fn moving_up_needs_a_miss_of_more_than_five() {
-    for (skill, want) in [(70, "small"), (69, "big")] {
+    for (skill, want) in [(55, "small"), (54, "big")] {
         let mut chat = Chat::new(world(vec![
-            model("small", skill, 100.0),
+            with(model("small", 65, 100.0), Domain::Writing, skill),
             model("big", 90, 30.0),
         ]));
         assert_eq!(chat.say(code(Level::Standard)).model(), Some("small"));
-        let d = chat.say(code(Level::Heavy));
+        let d = chat.say(turn(Domain::Writing, Level::Standard));
         assert_eq!(d.model(), Some(want));
         let swap = (want == "big").then_some(Swap::Discretionary);
         assert_eq!(d.swap, swap);
     }
+}
+
+#[test]
+fn heavy_work_always_moves_up_to_a_qualifying_model() {
+    let start = |small, big| {
+        let mut chat = Chat::new(world(vec![
+            model("small", small, 100.0),
+            model("big", big, 30.0),
+        ]));
+        let mut t = code(Level::Light);
+        t.choice = Some(Choice::Local("small".into()));
+        chat.say(t);
+        chat
+    };
+    for (small, big, level) in [(74, 75, Level::Heavy), (84, 85, Level::Extreme)] {
+        for risk in [None, Some(Risk::Money)] {
+            let mut t = code(level);
+            t.profile.risk = risk;
+            let d = start(small, big).say(t);
+            assert_eq!(
+                (got(&d), d.swap),
+                (("big", Some(Why::Upgrade)), Some(Swap::Required))
+            );
+        }
+    }
+    // A qualifying resident stays, and so does one with nothing qualifying.
+    let d = start(75, 90).say(code(Level::Heavy));
+    assert_eq!(got(&d), ("small", Some(Why::Settled)));
+    let d = start(70, 74).say(code(Level::Heavy));
+    assert_eq!(got(&d), ("small", Some(Why::Settled)));
+    let d = start(60, 74).say(code(Level::Heavy));
+    assert_eq!(
+        (d.model(), d.swap),
+        (Some("big"), Some(Swap::Discretionary))
+    );
+
+    let mut chat = start(74, 80);
+    chat.w.quiet = true;
+    assert_eq!(chat.say(code(Level::Heavy)).why, Some(Why::OverBudget));
 }
 
 #[test]
@@ -606,6 +645,31 @@ fn hard_overrides_pass_an_exhausted_budget() {
 }
 
 #[test]
+fn heavy_work_passes_an_exhausted_budget_only_for_a_qualifying_model() {
+    let over = |skill| {
+        let mut w = specialists();
+        w.candidates[0] = with(w.candidates[0].clone(), Domain::Writing, skill);
+        let mut chat = Chat::new(w);
+        alternate(&mut chat);
+        assert_eq!(chat.conv.resident(), Some("coder"));
+        chat
+    };
+    let mut chat = over(80);
+    let d = chat.say(turn(Domain::Writing, Level::Standard));
+    assert_eq!(got(&d), ("coder", Some(Why::OverBudget)));
+    let d = chat.say(turn(Domain::Writing, Level::Heavy));
+    assert_eq!(
+        (got(&d), d.swap),
+        (("writer", Some(Why::Upgrade)), Some(Swap::Required))
+    );
+    let b = chat.conv.budget();
+    assert_eq!((b.swap_ms, b.discretionary), (12_000, 1));
+
+    let d = over(74).say(turn(Domain::Writing, Level::Heavy));
+    assert_eq!(got(&d), ("coder", Some(Why::OverBudget)));
+}
+
+#[test]
 fn only_completed_swaps_count_once() {
     let mut conv = Conversation::default();
     let load = |id, from: Option<&str>, ok| Load {
@@ -713,18 +777,32 @@ fn f1_missing_capability() {
 #[test]
 fn f2_beyond_local() {
     let one = |s| world(vec![model("m", s, 50.0)]);
-    assert_eq!(first(&one(90), &code(Level::Heavy)).model(), Some("m"));
+    // Heavy work tries the strongest model first, however weak.
+    let mut chat = Chat::new(world(vec![model("a", 30, 80.0), model("b", 40, 50.0)]));
     assert_eq!(
-        first(&one(50), &code(Level::Heavy)).fallback(),
+        got(&chat.say(code(Level::Heavy))),
+        ("b", Some(Why::BestAvailable))
+    );
+    assert_eq!(
+        chat.fail(Failure::StruckOut).fallback(),
+        Some(Code::LocalExhausted)
+    );
+    assert_eq!(first(&one(60), &code(Level::Extreme)).model(), Some("m"));
+    assert_eq!(
+        first(&one(59), &code(Level::Extreme)).fallback(),
         Some(Code::BeyondLocal)
     );
-    assert_eq!(first(&one(65), &code(Level::Heavy)).model(), Some("m"));
-    assert_eq!(
-        first(&one(64), &code(Level::Heavy)).fallback(),
-        Some(Code::BeyondLocal)
-    );
-    assert_eq!(first(&one(75), &code(Level::Extreme)).model(), Some("m"));
     assert_eq!(first(&one(30), &code(Level::Standard)).model(), Some("m"));
+
+    let gap = |gap| {
+        let text = format!(r#"{{"schema":1,"thresholds":{{"beyond_gap":{gap}}}}}"#);
+        let mut w = one(59);
+        w.thresholds = routing::RoutingFacts::parse(&text).unwrap().thresholds();
+        first(&w, &code(Level::Extreme)).fallback()
+    };
+    assert_eq!(gap(26), None);
+    assert_eq!(gap(25), Some(Code::BeyondLocal));
+    assert_eq!(routing::current().thresholds(), Thresholds::default());
 
     let record = |passed, tries, level| {
         let mut c = model("m", 90, 50.0);
@@ -747,6 +825,8 @@ fn a_mid_sized_coder_keeps_heavy_work_local() {
     w.thresholds = routing::current().thresholds();
     let mut t = code(Level::Heavy);
     t.profile.needs.tools = true;
+    assert_eq!(first(&w, &t).model(), Some(m.id));
+    t.profile.level = Level::Extreme;
     assert_eq!(first(&w, &t).model(), Some(m.id));
 }
 
@@ -792,9 +872,87 @@ fn a_correction_is_judged_on_the_corrected_profile() {
     chat.say(turn(Domain::Chat, Level::Light));
     assert_eq!(chat.next(Relation::Correction).model(), Some("m"));
     assert_eq!(chat.next(Relation::Correction).model(), Some("m"));
-    let mut t = code(Level::Standard);
+    assert_eq!(
+        chat.say(fix(Domain::Code, Level::Standard)).model(),
+        Some("m")
+    );
+    // The same two corrections now count against a task that may go online.
+    assert_eq!(chat.next(Relation::Correction).model(), Some("m"));
+    assert_eq!(
+        chat.next(Relation::Correction).fallback(),
+        Some(Code::LocalExhausted)
+    );
+}
+
+fn fix(domain: Domain, level: Level) -> Turn {
+    let mut t = turn(domain, level);
     t.profile.relation = Relation::Correction;
-    assert_eq!(chat.say(t).fallback(), Some(Code::LocalExhausted));
+    t
+}
+
+#[test]
+fn a_correction_that_reidentifies_the_task_is_not_counted() {
+    let one = || Chat::new(world(vec![model("m", 90, 50.0)]));
+    let mut sure = fix(Domain::Code, Level::Standard);
+    sure.profile.confidence = 80;
+    for (before, after) in [
+        (
+            code(Level::Standard),
+            fix(Domain::Reasoning, Level::Standard),
+        ),
+        (code(Level::Standard), fix(Domain::Code, Level::Heavy)),
+        (code(Level::Heavy), fix(Domain::Code, Level::Standard)),
+        (
+            {
+                let mut t = code(Level::Standard);
+                t.profile.confidence = 30;
+                t
+            },
+            sure,
+        ),
+    ] {
+        let mut chat = one();
+        chat.say(before);
+        chat.next(Relation::Correction);
+        assert_eq!(got(&chat.say(after)), ("m", Some(Why::Settled)));
+        assert_eq!(chat.next(Relation::Correction).model(), Some("m"));
+        assert_eq!(
+            chat.next(Relation::Correction).fallback(),
+            Some(Code::LocalExhausted)
+        );
+    }
+
+    // The floor every correction outside chat gets is no change.
+    let mut chat = one();
+    chat.say(code(Level::Light));
+    assert_eq!(
+        chat.say(fix(Domain::Code, Level::Standard)).model(),
+        Some("m")
+    );
+    assert_eq!(
+        chat.next(Relation::Correction).fallback(),
+        Some(Code::LocalExhausted)
+    );
+
+    // A failed verification still counts.
+    let mut chat = one();
+    chat.say(code(Level::Standard));
+    chat.fail(Failure::Verify);
+    assert_eq!(
+        chat.say(fix(Domain::Code, Level::Heavy)).fallback(),
+        Some(Code::LocalExhausted)
+    );
+
+    // Heavy work found this way reaches a qualifying model even in a tie.
+    let mut chat = Chat::new(world(vec![
+        with(model("a", 65, 100.0), Domain::Reasoning, 74),
+        with(model("b", 90, 30.0), Domain::Reasoning, 75),
+    ]));
+    assert_eq!(chat.say(code(Level::Standard)).model(), Some("a"));
+    assert_eq!(
+        got(&chat.say(fix(Domain::Reasoning, Level::Heavy))),
+        ("b", Some(Why::Upgrade))
+    );
 }
 
 #[test]
@@ -879,7 +1037,7 @@ fn f6_hardware_busy() {
 #[test]
 fn casual_and_local_only_turns_never_fall_back() {
     let weak = world(vec![model("m", 40, 5.0)]);
-    let mut t = code(Level::Heavy);
+    let mut t = code(Level::Extreme);
     t.scope = Scope::LocalOnly;
     assert_eq!(first(&weak, &t).model(), Some("m"));
     let mut long = t.clone();
@@ -918,9 +1076,9 @@ fn casual_and_local_only_turns_never_fall_back() {
 
 #[test]
 fn the_rest_of_a_fallen_back_task_stays_online() {
-    let mut chat = Chat::new(world(vec![model("m", 60, 50.0)]));
+    let mut chat = Chat::new(world(vec![model("m", 55, 50.0)]));
     assert_eq!(
-        chat.say(code(Level::Heavy)).fallback(),
+        chat.say(code(Level::Extreme)).fallback(),
         Some(Code::BeyondLocal)
     );
     for r in [

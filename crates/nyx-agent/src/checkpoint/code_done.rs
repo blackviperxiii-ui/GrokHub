@@ -97,3 +97,8 @@ fn names_card_work(ask: &str) -> bool {
                 || ws[i.saturating_sub(6)..i].iter().any(|w| VERBS.contains(w)))
     })
 }
+
+/// `git add` and `git commit` record work already done.
+pub(super) fn bookkeeping(cmd: &super::Command) -> bool {
+    cmd.program == "git" && matches!(cmd.sub.as_deref(), Some("add" | "commit"))
+}

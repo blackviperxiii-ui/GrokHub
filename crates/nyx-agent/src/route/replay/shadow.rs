@@ -8,12 +8,12 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use nyx_core::local_facts::routing;
-use nyx_core::local_skills::record::{Measured, Memory, for_catalog};
+use nyx_core::local_skills::record::{for_catalog, Measured, Memory};
 
-use super::report::{self, MachineReport, Metrics, Pick, SessionReport, Turn};
+use super::report::{self, MachineReport, Metrics, Pick, Rate, SessionReport, Side, Turn};
 use super::sessions::{self, Fault, Gpu, Level, Machine, Relation, Scripted, Session};
 use super::{
-    ASK_MODEL, BASE_TOKENS, NOW, ONLINE_MS, catalog, decode_tok_s, free_ram, load_ms, skill,
+    catalog, decode_tok_s, free_ram, load_ms, skill, ASK_MODEL, BASE_TOKENS, NOW, ONLINE_MS,
 };
 use crate::route::local_policy::{
     self as policy, Candidate, Choice, Conversation, Decision, Failure, Load, Placement, Swap,
@@ -271,6 +271,49 @@ fn shadow(
     )
 }
 
+/// Most switches, bounces and fallbacks a weaker machine may have in healthy
+/// sessions: the lower of the routed and served counts the router had before
+/// this policy, out of 303 turns (302 for fallbacks).
+const BEFORE: [(&str, [u64; 3]); 4] = [
+    ("tier0", [65, 33, 46]),
+    ("tier1", [66, 31, 45]),
+    ("cpu_only", [72, 32, 46]),
+    ("unified", [48, 21, 40]),
+];
+
+/// The targets `side` misses on `machine`.
+fn missed(machine: &str, side: &Side) -> Vec<String> {
+    let rate = |count, of| Rate { count, of };
+    let limits = match BEFORE.iter().find(|(m, _)| *m == machine) {
+        Some((_, [switch, bounce, fallback])) => vec![
+            ("switch", side.switch_rate, rate(*switch, 303)),
+            ("bounce", side.bounce_rate, rate(*bounce, 303)),
+            ("fallback", side.fallback_rate, rate(*fallback, 302)),
+        ],
+        None => {
+            assert!(["tier2", "tier3"].contains(&machine), "{machine}");
+            assert!(side.under_powered_rate.of > 0, "{machine}");
+            vec![
+                ("switch", side.switch_rate, rate(8, 100)),
+                ("bounce", side.bounce_rate, rate(2, 100)),
+                ("fallback", side.fallback_rate, rate(0, 100)),
+                ("under-powered", side.under_powered_rate, rate(5, 100)),
+            ]
+        }
+    };
+    limits
+        .into_iter()
+        .filter(|(_, got, max)| got.percent() > max.percent())
+        .map(|(name, got, max)| {
+            format!(
+                "{machine} {name}: {:.1}% over {:.1}%",
+                got.percent(),
+                max.percent()
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn route_replay_shadow() {
     let (asks, sessions) = (sessions::asks(), sessions::sessions());
@@ -304,6 +347,15 @@ fn route_replay_shadow() {
     )
     .unwrap();
     println!("Shadow {}\n{notes}", report::render(&reports));
+    let over: Vec<String> = reports
+        .iter()
+        .flat_map(|r| {
+            [&r.healthy.routed, &r.healthy.served]
+                .into_iter()
+                .flat_map(|side| missed(&r.machine, side))
+        })
+        .collect();
+    assert!(over.is_empty(), "{over:?}");
 }
 
 #[test]
@@ -315,11 +367,11 @@ fn route_replay_shadow_repeats_exactly() {
         .filter(|s| ["failures", "pressure"].contains(&s.name.as_str()))
         .collect();
     let a = shadow(&m, &asks, &some);
-    assert!(
-        a.0.all
-            .served
-            .fallback_reasons
-            .contains_key("local_unavailable")
-    );
+    assert!(a
+        .0
+        .all
+        .served
+        .fallback_reasons
+        .contains_key("local_unavailable"));
     assert_eq!(a, shadow(&m, &asks, &some));
 }
