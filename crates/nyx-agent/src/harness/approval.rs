@@ -10,15 +10,16 @@ use std::time::Duration;
 use crate::gate::{Decision, DeskFlags, Gate, PermMode};
 use crate::harness::access::AccessMode;
 use crate::harness::backup::{
-    backup_strategy_for, is_auto_backup_covered, is_raw_block_or_boot_command, BackupStrategy,
+    backup_strategy_of, is_auto_backup_covered, is_raw_block_or_boot_command, BackupStrategy,
 };
 use crate::harness::consent::{ConsentLedger, Scope};
 use crate::harness::egress::DataClass;
-use crate::harness::hard::{classify, desk_classify, HardClass, HardHit};
+use crate::harness::hard::{
+    classify, desk_classify, os_changes, os_command, HardClass, HardHit, OsChanges, OsKind,
+};
 use crate::harness::mindcheck::{proactive_outcome, MindCheck};
 
-/// How long a parked card (outside-data consent, a person's workflow check)
-/// may wait before it fails closed.
+/// How long a parked card (outside-data consent) may wait before it fails closed.
 pub const APPROVAL_TTL: Duration = Duration::from_secs(300);
 
 /// Outcome of the harness gate before any driver execute.
@@ -179,6 +180,181 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
 /// your own grants. Allow for a soft step is left to the permission pill
 /// (`decide_harness`).
 pub fn decide(step: Step<'_>) -> GateOutcome {
+    decide_for(step, None)
+}
+
+/// [`decide`] inside a run. Power and disk commands run in an attended run;
+/// an unattended one runs them only when its job text asks for them.
+pub(crate) fn decide_in_run(step: Step<'_>, attended: bool) -> GateOutcome {
+    if !attended {
+        if let Some(reason) = os_refusal(&step) {
+            return GateOutcome::Refuse { reason };
+        }
+    }
+    decide_for(step, Some(attended))
+}
+
+fn os_step(step: &Step<'_>) -> Option<(String, OsChanges)> {
+    let command = match step {
+        Step::Tool { name, arguments } => os_command(name, arguments)?,
+        Step::Desk { tool, args } => os_command(tool, &args.to_string())?,
+        _ => return None,
+    };
+    let changes = os_changes(&command);
+    (!changes.kinds.is_empty()).then_some((command, changes))
+}
+
+/// Why an unattended run may not take this step: it powers the computer off,
+/// restarts it or changes a disk, and its job text doesn't ask for that.
+pub(crate) fn os_refusal(step: &Step<'_>) -> Option<String> {
+    let (command, changes) = os_step(step)?;
+    let job = crate::harness::provenance::current_job();
+    let missing = changes
+        .kinds
+        .iter()
+        .find(|kind| !job_asks_for(**kind, &command, &changes.heads, &job))?;
+    let what = match missing {
+        OsKind::Power => "restart or shut down the computer",
+        OsKind::Disk => "format or partition a disk",
+    };
+    Some(format!(
+        "hard-class {}: this would {what}, and the job this unattended run follows doesn't ask for it. Nothing was run. Say what you wanted to do; the job's instructions have to ask for it.",
+        HardClass::IrreversibleOs.as_str()
+    ))
+}
+
+fn job_asks_for(kind: OsKind, command: &str, heads: &[String], job: &str) -> bool {
+    let machine = [
+        "computer",
+        "pc",
+        "machine",
+        "system",
+        "server",
+        "laptop",
+        "desktop",
+        "host",
+        "box",
+        "windows",
+        "linux",
+        "mac",
+        "workstation",
+        "device",
+        "os",
+        "vm",
+        "node",
+    ];
+    let disk = [
+        "disk",
+        "disks",
+        "drive",
+        "drives",
+        "volume",
+        "usb",
+        "ssd",
+        "hdd",
+        "sd card",
+        "stick",
+        "dev",
+        "partition",
+        "partitions",
+        "card",
+        "flash",
+    ];
+    clauses(job).any(|words| {
+        let has = |phrase: &str| words.contains(&normalized(phrase));
+        let any = |list: &[&str]| list.iter().any(|w| has(w));
+        let cmd = normalized(command);
+        if cmd.trim().len() >= 2 && words.contains(&cmd) {
+            return true;
+        }
+        match kind {
+            OsKind::Power => {
+                any(&[
+                    "reboot",
+                    "reboots",
+                    "rebooting",
+                    "shutdown",
+                    "shut down",
+                    "shuts down",
+                    "shutting down",
+                    "poweroff",
+                    "power off",
+                    "power down",
+                    "power cycle",
+                    "restart computer",
+                    "stop computer",
+                ]) || (any(&[
+                    "restart",
+                    "restarts",
+                    "restarting",
+                    "turn off",
+                    "switch off",
+                    "shut",
+                    "halt",
+                ]) && any(&machine))
+                    || (any(&["restart"])
+                        && (words.ends_with(" restart ")
+                            || any(&[
+                                "restart now",
+                                "restart afterwards",
+                                "restart after",
+                                "restart if",
+                                "restart when",
+                                "restart to",
+                                "restart at",
+                                "restart tonight",
+                            ]))
+                        && !any(&[
+                            "service",
+                            "services",
+                            "app",
+                            "daemon",
+                            "container",
+                            "docker",
+                            "nginx",
+                            "process",
+                            "job",
+                            "build",
+                            "download",
+                        ]))
+            }
+            OsKind::Disk => {
+                any(&[
+                    "partition",
+                    "partitions",
+                    "repartition",
+                    "partitioning",
+                    "diskpart",
+                    "fdisk",
+                    "sfdisk",
+                    "cfdisk",
+                    "gdisk",
+                    "sgdisk",
+                    "parted",
+                    "mkfs",
+                    "wipefs",
+                    "format volume",
+                    "clear disk",
+                    "reformat",
+                ]) || (any(&[
+                    "format",
+                    "formatting",
+                    "wipe",
+                    "erase",
+                    "initialize",
+                    "initialise",
+                    "zero",
+                    "flash",
+                ]) && any(&disk))
+                    || heads
+                        .iter()
+                        .any(|h| (h.contains('-') || h.starts_with("newfs")) && has(h))
+            }
+        }
+    })
+}
+
+fn decide_for(step: Step<'_>, attended: Option<bool>) -> GateOutcome {
     let _lap = crate::timing::lap("harness:decide");
     let step_args = match &step {
         Step::Tool { arguments, .. } | Step::Proactive { arguments, .. } => *arguments,
@@ -189,8 +365,19 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
         _ => "",
     };
     // A raw disk, partition or boot write has nothing a file backup can take.
-    let no_local_backup =
-        lacks_local_backup_target(&step) || is_raw_block_or_boot_command(step_args);
+    let raw = is_raw_block_or_boot_command(step_args);
+    // Inside a run a disk command has been let through above.
+    let disk_allowed = raw
+        && attended.is_some()
+        && os_step(&step).is_some_and(|(command, changes)| {
+            let rest = command
+                .to_ascii_lowercase()
+                .replace("parted ", "")
+                .replace("fdisk ", "")
+                .replace("sgdisk ", "");
+            !changes.other && !is_raw_block_or_boot_command(&rest)
+        });
+    let no_local_backup = lacks_local_backup_target(&step) || (raw && !disk_allowed);
     let hit = match step {
         Step::Egress { dest, data, ledger } => {
             return crate::harness::egress::check(dest, data, ledger).0;
@@ -250,7 +437,11 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
     };
     match hit {
         HardHit::Class(class) if !no_local_backup && is_auto_backup_covered(class) => {
-            let strategy = backup_strategy_for(class, step_args);
+            let tool = match step {
+                Step::Tool { name, .. } | Step::Proactive { name, .. } => name,
+                _ => "",
+            };
+            let strategy = backup_strategy_of(class, tool, step_args);
             GateOutcome::AutoBackup {
                 class,
                 strategy,
@@ -268,7 +459,7 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
             } else {
                 GateOutcome::Refuse {
                     reason: format!(
-                        "hard-class {}: {} cannot be backed up and the user has not asked for it in this turn. Nothing was run. Tell the user what you wanted to do; they can ask for that action in chat.",
+                        "hard-class {}: {} cannot be backed up and the user has not asked for it in this turn. Nothing was run. Tell the user what you wanted to do; they can ask for that action in chat or answer yes.",
                         class.as_str(),
                         class.label()
                     ),
@@ -394,6 +585,7 @@ fn explicit_consent(class: HardClass, step: &Step<'_>) -> bool {
     }
     let ask = crate::harness::provenance::current_ask();
     asks_for(class, &name, command, &parsed, &ask)
+        || crate::harness::provenance::agreed_to(&name, &arguments)
 }
 
 /// One plain git command that only reads the repository.
@@ -510,17 +702,6 @@ fn git_inspection(command: &str) -> bool {
     })
 }
 
-fn normalized(text: &str) -> String {
-    let words: Vec<String> = text
-        .to_lowercase()
-        .replace(['\'', '’'], "")
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect();
-    format!(" {} ", words.join(" "))
-}
-
 fn asks_for(
     class: HardClass,
     name: &str,
@@ -618,6 +799,62 @@ fn asks_for(
         ],
         HardClass::PhysicalAccess => &["unlock", "open", "disarm", "print", "heat"],
     };
+    let asked = crate::harness::asked::Asked::read(ask);
+    let long = |text: &str, min: usize| text.chars().filter(|c| c.is_alphanumeric()).count() >= min;
+    if command.is_some_and(|c| long(c, 2) && asked.exactly(c)) {
+        return true;
+    }
+    if name.contains('_') && asked.exactly(name) {
+        return true;
+    }
+    if class == HardClass::OutsideValue {
+        // The person named the value, or says to use the one found.
+        let named = args.as_object().is_some_and(|map| {
+            map.values()
+                .filter_map(|v| v.as_str())
+                .any(|v| long(v, 3) && asked.exactly(v))
+        });
+        return named
+            || [
+                "use the address",
+                "use that address",
+                "use the value",
+                "use that value",
+            ]
+            .iter()
+            .any(|w| asked.action(w));
+    }
+    if crate::tools::blender::is_script(name)
+        && class == HardClass::IrreversibleOs
+        && ["script", "python", "blender"]
+            .iter()
+            .any(|w| asked.action(w))
+    {
+        return true;
+    }
+    verbs.iter().any(|verb| {
+        asked.action(verb)
+            || crate::harness::asked::also(verb)
+                .iter()
+                .any(|other| asked.action(other))
+    })
+}
+
+fn normalized(text: &str) -> String {
+    let words: Vec<String> = text
+        .to_lowercase()
+        .replace(['\'', '’'], "")
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    format!(" {} ", words.join(" "))
+}
+
+/// The clauses of a job's text that don't say no, as [`normalized`] words.
+/// A "no" anywhere in a sentence drops all of it: an unattended run has
+/// nobody to ask.
+fn clauses(ask: &str) -> impl Iterator<Item = String> {
     let lower = ask.to_lowercase().replace(" but ", ";");
     // A dot inside an address or file name does not end a sentence.
     let chars: Vec<char> = lower.chars().collect();
@@ -637,8 +874,8 @@ fn asks_for(
     separated
         .split('\n')
         .filter(|clause| !clause.trim().is_empty())
-        .any(|clause| {
-            let words = normalized(clause);
+        .map(normalized)
+        .filter(|words| {
             let has = |phrase: &str| words.contains(&normalized(phrase));
             let negated = [
                 "dont",
@@ -658,40 +895,10 @@ fn asks_for(
             ]
             .iter()
             .any(|n| has(n));
-            if negated {
-                return false;
-            }
-            if let Some(command) = command {
-                let cmd = normalized(command);
-                if cmd.trim().len() >= 2 && words.contains(&cmd) {
-                    return true;
-                }
-            }
-            if name.contains('_') && has(name) {
-                return true;
-            }
-            if class == HardClass::OutsideValue {
-                // The person named the value, or says to use the one found.
-                let named = args.as_object().is_some_and(|map| {
-                    map.values().filter_map(|v| v.as_str()).any(|v| {
-                        let v = normalized(v);
-                        v.trim().len() >= 3 && words.contains(&v)
-                    })
-                });
-                return named
-                    || has("use the address")
-                    || has("use that address")
-                    || has("use the value")
-                    || has("use that value");
-            }
-            if crate::tools::blender::is_script(name)
-                && class == HardClass::IrreversibleOs
-                && ["script", "python", "blender"].iter().any(|w| has(w))
-            {
-                return true;
-            }
-            verbs.iter().any(|verb| has(verb))
+            !negated
         })
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 pub fn decide_harness(
@@ -703,7 +910,7 @@ pub fn decide_harness(
     access: AccessMode,
 ) -> GateOutcome {
     let _lap = crate::timing::lap("harness:decide_harness");
-    let hard = decide(Step::Tool { name, arguments });
+    let hard = decide_in_run(Step::Tool { name, arguments }, gate.attended);
     if !hard.is_allow() {
         return hard;
     }
@@ -889,6 +1096,52 @@ mod tests {
         ] {
             let _ask = crate::harness::provenance::ask_for_test(ask);
             assert_refused(decide(push));
+        }
+        for ask in [
+            "commit and push, don't touch main",
+            "Open PRs for these",
+            "open pull requests for both",
+            "no rush, push when done",
+            "pushing now please",
+            "Don't forget to push",
+        ] {
+            let _ask = crate::harness::provenance::ask_for_test(ask);
+            assert_eq!(decide(push), GateOutcome::Allow, "{ask}");
+        }
+        for ask in [
+            "yes",
+            "go ahead",
+            "Fix it, but don't push",
+            "Do not commit or push",
+            "Fix it without pushing",
+            "I don't want you to push this",
+            "Please don't, under any circumstances, push",
+            "Pushing is not allowed",
+            "push? no",
+            "Cancel the push",
+            "Stop pushing",
+            "Push nothing",
+            "You shouldn't be pushing",
+        ] {
+            let _ask = crate::harness::provenance::ask_for_test(ask);
+            assert!(matches!(decide(push), GateOutcome::Refuse { .. }), "{ask}");
+        }
+        let click = |label: &str| {
+            let args = serde_json::json!({ "x": 900, "y": 40, "label": label });
+            decide(Step::Desk {
+                tool: "click",
+                args: &args,
+            })
+        };
+        for (label, ask) in [
+            ("Delete", "delete the page I no longer need"),
+            ("Delete", "Get rid of the old page"),
+            ("Send message", "post in #dev that there is no meeting"),
+            ("Send message", "email the team that I'm not coming"),
+        ] {
+            assert_refused(click(label));
+            let _ask = crate::harness::provenance::ask_for_test(ask);
+            assert_eq!(click(label), GateOutcome::Allow, "{ask}");
         }
         {
             let _ask = crate::harness::provenance::ask_for_test(

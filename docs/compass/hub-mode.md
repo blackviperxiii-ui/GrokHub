@@ -11,7 +11,7 @@
 - `cd ui && npm test -- --run src/features/hub-mode`
 
 ## Key files
-- `crates/nyx-core/src/hub_mode.rs` (`HUB_NOTICE`, `default_offer`).
+- `crates/nyx-core/src/hub_mode.rs` (`HUB_NOTICE`, `HUB_NOTICE_NO_MATTER`, `default_offer`).
 - `crates/nyx-agent/src/tools/home_assistant.rs` (unattended disarm).
 - `docs/research/smart-home-scout.md` section 7 and step 12.
 

@@ -18,6 +18,8 @@ pub use crate::skill::{
     SKILL_LOCK_FILE,
 };
 
+pub mod record;
+
 /// A model's scores, 0 to 100. A 0 means "not set": [`resolved`] fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default)]

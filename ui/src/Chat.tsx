@@ -260,6 +260,7 @@ import {
   visibleReplyText,
 } from "./features/chat/visibleReply";
 import { projectRunRows } from "./features/chat/runGroups";
+import { scrubToolIds } from "./features/chat/scrubToolIds";
 import { applyDoneReply } from "./features/chat/doneReply";
 import { loadPrefillHistory, mayHaveHistory, withHistory } from "./features/chat/prefillHistory";
 import { resendFor, withHint } from "./features/chat/resend";
@@ -574,19 +575,7 @@ function scrubAssistantText(text: string): string {
       .trim();
     return kept || FRIENDLY_BLOCKED;
   }
-  return next.replace(
-    /\b([a-z][a-z0-9_-]*__[a-z][a-z0-9_-]*)\b/g,
-    (id) => {
-      const parts = id.split("__");
-      const rest = parts.slice(1).join("__");
-      const server = parts[0] ?? "";
-      let body = rest;
-      if (server && rest.startsWith(`${server}-`)) body = rest.slice(server.length + 1);
-      else if (server && rest.startsWith(`${server}_`)) body = rest.slice(server.length + 1);
-      const words = body.replace(/[_-]+/g, " ").trim();
-      return words ? words.charAt(0).toUpperCase() + words.slice(1) : id;
-    },
-  );
+  return scrubToolIds(next);
 }
 
 function lastUserAsk(items: Item[]): string {
@@ -2012,7 +2001,7 @@ function ChatInner({
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const attach = useAttachments(conversationId, { remote });
   const hasProject = !remote && !embedded && Boolean(bound && !bound.missing);
-  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, Boolean(embedded || actionsIn));
+  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, Boolean(embedded || actionsIn), actionsIn);
   const [slashAt, setSlashAt] = useState(0);
   // Escape hides the list until the draft changes.
   const [slashShut, setSlashShut] = useState<string | null>(null);
@@ -4069,6 +4058,7 @@ function ChatInner({
       return;
     }
     slashing.current.delete(line);
+    if (effect.kind === "notice" && /^\s*\/(project|room)\b/i.test(line)) noteProjectBound(targetConv);
     if (openNow.current !== targetConv) return;
     onRan?.();
     setAck((now) => (now === SLASH_RUNNING ? null : now));

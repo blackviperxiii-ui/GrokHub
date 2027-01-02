@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::area_taste::{self, AreaBeta, Rng};
 
-/// Stage 1 area-repeat decay.
+/// Stage 1 decay per post of the same area already on the page.
 pub const DECAY: f64 = 0.5;
 pub const DECAY_FLOOR: f64 = 0.25;
 /// UCB novelty is capped here.
@@ -83,16 +83,15 @@ pub struct RankOpts<'a> {
     pub now_ms: u64,
     pub seed: u64,
     pub betas: &'a BTreeMap<String, AreaBeta>,
-    pub area_count_24h: &'a BTreeMap<String, u32>,
     pub impressions: &'a BTreeMap<String, u32>,
 }
 
-/// Stage 1: taste×freshness, area-repeat decay, capped UCB novelty.
-pub fn stage1_score(cand: &Cand, opts: &RankOpts<'_>) -> f64 {
+/// Stage 1: taste×freshness, decay for each post of the same area already
+/// `placed` on the page, capped UCB novelty.
+pub fn stage1_score(cand: &Cand, opts: &RankOpts<'_>, placed: usize) -> f64 {
     let age_h = opts.now_ms.saturating_sub(cand.created_at) as f64 / 3_600_000.0;
     let freshness = 1.0 / (1.0 + age_h / 24.0);
-    let repeats = opts.area_count_24h.get(&cand.area).copied().unwrap_or(0);
-    let decay = DECAY.powi(repeats as i32).max(DECAY_FLOOR);
+    let decay = DECAY.powi(placed as i32).max(DECAY_FLOOR);
     let n_area = opts
         .impressions
         .get(&cand.area)
@@ -116,94 +115,82 @@ pub fn rerank(cands: Vec<Cand>, opts: &RankOpts<'_>) -> Vec<String> {
     }
     let mut scored: Vec<(f64, Cand)> = cands
         .into_iter()
-        .map(|c| (stage1_score(&c, opts), c))
+        .map(|c| (stage1_score(&c, opts, 0), c))
         .collect();
-    scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.1.id.cmp(&b.1.id))
-    });
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+    let pool: Vec<Cand> = scored.into_iter().map(|(_, c)| c).collect();
 
-    let (n_exploit, n_adj, n_wild) = opts.variety.buckets(opts.lock_in);
-    let mut exploit = Vec::new();
-    let mut adjacent = Vec::new();
-    let mut wildcard = Vec::new();
-    let top_areas: BTreeSet<String> = scored.iter().take(3).map(|(_, c)| c.area.clone()).collect();
-
-    let mut rng = Rng::new(opts.seed);
-    let mut wild_areas: Vec<(f64, String)> = scored
-        .iter()
-        .map(|(_, c)| c.area.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|area| {
-            let beta = opts.betas.get(&area).cloned().unwrap_or_default();
-            let sample = area_taste::thompson(&beta, &mut rng);
-            let boost = if under_sampled(&area, opts) {
-                0.25
-            } else {
-                0.0
-            };
-            (sample + boost, area)
-        })
-        .collect();
-    wild_areas.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.1.cmp(&b.1))
-    });
-    let wild_pick: BTreeSet<String> = wild_areas
-        .into_iter()
-        .take(n_wild.max(1))
-        .map(|(_, a)| a)
-        .collect();
-
-    for (score, cand) in scored {
-        if wild_pick.contains(&cand.area) && wildcard.len() < n_wild {
-            wildcard.push((score, cand));
-        } else if !top_areas.contains(&cand.area) && adjacent.len() < n_adj {
-            adjacent.push((score, cand));
-        } else if exploit.len() < n_exploit {
-            exploit.push((score, cand));
-        } else if adjacent.len() < n_adj {
-            adjacent.push((score, cand));
-        } else if wildcard.len() < n_wild {
-            wildcard.push((score, cand));
-        } else {
-            exploit.push((score, cand));
-        }
-    }
-
-    let mut explore: Vec<(f64, Cand)> = adjacent;
-    explore.extend(wildcard);
-    let mut ordered: Vec<Cand> = Vec::new();
-    let mut exploit_i = 0;
-    let mut explore_i = 0;
-    let total = exploit.len() + explore.len();
-    for slot in 0..total {
-        let want_explore = EXPLORE_SLOTS.contains(&slot);
-        let next = if want_explore {
-            take_next(&mut explore, &mut explore_i)
-                .or_else(|| take_next(&mut exploit, &mut exploit_i))
-        } else {
-            take_next(&mut exploit, &mut exploit_i)
-                .or_else(|| take_next(&mut explore, &mut explore_i))
-        };
-        if let Some(cand) = next {
-            ordered.push(cand);
-        }
-    }
-    mmr_caps(ordered, opts)
+    let plain = mmr_caps(pool.clone(), &[], opts);
+    let explore = explore_picks(&pool, &plain, opts);
+    let page = if explore.is_empty() {
+        plain
+    } else {
+        mmr_caps(pool, &explore, opts)
+    };
+    page.into_iter().map(|c| c.id).collect()
 }
 
-fn take_next(pool: &mut [(f64, Cand)], i: &mut usize) -> Option<Cand> {
-    if *i < pool.len() {
-        let cand = pool[*i].1.clone();
-        *i += 1;
-        Some(cand)
-    } else {
-        None
+/// One draw per area and seed, so another area coming or going leaves it be.
+fn area_draw(area: &str, beta: &AreaBeta, seed: u64) -> f64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for b in area.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    area_taste::thompson(beta, &mut Rng::new(h))
+}
+
+/// The posts for [`EXPLORE_SLOTS`], in slot order: the best post of areas
+/// outside the top three. An area qualifies when the plain page leaves it
+/// out or the person has shown they like it; one they lean against never
+/// does. Wildcards come from a taste draw and alternate with the best-ranked
+/// of the rest.
+fn explore_picks(pool: &[Cand], plain: &[Cand], opts: &RankOpts<'_>) -> Vec<String> {
+    let (n_exploit, n_adj, n_wild) = opts.variety.buckets(opts.lock_in);
+    let top: BTreeSet<&str> = pool.iter().take(3).map(|c| c.area.as_str()).collect();
+    let on_page: BTreeSet<&str> = plain.iter().map(|c| c.area.as_str()).collect();
+    let prior = AreaBeta::default();
+    let mut seen = BTreeSet::new();
+    let mut open: Vec<(f64, &Cand)> = Vec::new();
+    for cand in pool {
+        let area = cand.area.as_str();
+        if top.contains(area) || !seen.insert(area) {
+            continue;
+        }
+        let beta = opts.betas.get(area).unwrap_or(&prior);
+        let mean = beta.mean();
+        if mean < prior.mean() || (on_page.contains(area) && mean <= prior.mean()) {
+            continue;
+        }
+        let boost = if under_sampled(area, opts) { 0.25 } else { 0.0 };
+        open.push((area_draw(area, beta, opts.seed) + boost, cand));
+    }
+    let mut drawn = open.clone();
+    drawn.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+    let wild: Vec<&str> = drawn
+        .iter()
+        .take(n_wild)
+        .map(|(_, c)| c.id.as_str())
+        .collect();
+    let near: Vec<&str> = open
+        .iter()
+        .map(|(_, c)| c.id.as_str())
+        .filter(|id| !wild.contains(id))
+        .take(n_adj)
+        .collect();
+    let mut picks = Vec::new();
+    for i in 0..wild.len().max(near.len()) {
+        picks.extend(
+            wild.get(i)
+                .into_iter()
+                .chain(near.get(i))
+                .map(|id| id.to_string()),
+        );
+    }
+    picks.truncate(PAGE - n_exploit);
+    picks
 }
 
 fn area_sim(a: &str, b: &str) -> f64 {
@@ -220,33 +207,50 @@ fn window_ok(selected: &[Cand], area: &str) -> bool {
     n < WINDOW_AREA_MAX
 }
 
-fn page_area_ok(selected: &[Cand], area: &str, cap: usize) -> bool {
-    selected.iter().filter(|c| c.area == area).count() < cap
+fn placed_in(selected: &[Cand], area: &str) -> usize {
+    selected.iter().filter(|c| c.area == area).count()
 }
 
 fn source_ok(selected: &[Cand], source: &str) -> bool {
     selected.iter().filter(|c| c.source == source).count() < PAGE_SOURCE_MAX
 }
 
-fn mmr_caps(pool: Vec<Cand>, opts: &RankOpts<'_>) -> Vec<String> {
+/// Fills the page one slot at a time. An explore slot takes the next of
+/// `explore` that fits the caps; every other slot takes the best fit.
+fn mmr_caps(pool: Vec<Cand>, explore: &[String], opts: &RankOpts<'_>) -> Vec<Cand> {
     let lambda = opts.variety.lambda(opts.lock_in);
     let mut left = pool;
     let mut selected: Vec<Cand> = Vec::new();
     let mut relax_window = false;
     let mut relax_page = false;
     while !left.is_empty() && selected.len() < PAGE {
+        if EXPLORE_SLOTS.contains(&selected.len()) {
+            let pick = explore.iter().find_map(|id| {
+                left.iter().position(|c| {
+                    &c.id == id
+                        && source_ok(&selected, &c.source)
+                        && placed_in(&selected, &c.area) < PAGE_AREA_MAX
+                        && window_ok(&selected, &c.area)
+                })
+            });
+            if let Some(i) = pick {
+                selected.push(left.remove(i));
+                continue;
+            }
+        }
         let mut best: Option<(usize, f64)> = None;
         for (i, cand) in left.iter().enumerate() {
             if !source_ok(&selected, &cand.source) {
                 continue;
             }
-            if !relax_page && !page_area_ok(&selected, &cand.area, PAGE_AREA_MAX) {
+            let placed = placed_in(&selected, &cand.area);
+            if !relax_page && placed >= PAGE_AREA_MAX {
                 continue;
             }
             if !relax_window && !window_ok(&selected, &cand.area) {
                 continue;
             }
-            let rel = stage1_score(cand, opts);
+            let rel = stage1_score(cand, opts, placed);
             let sim = selected
                 .iter()
                 .map(|s| area_sim(&s.area, &cand.area))
@@ -270,7 +274,7 @@ fn mmr_caps(pool: Vec<Cand>, opts: &RankOpts<'_>) -> Vec<String> {
         }
         selected.push(left.remove(0));
     }
-    selected.into_iter().map(|c| c.id).collect()
+    selected
 }
 
 /// Mix by area and cap each area, relaxing the cap when the pool is thin.
@@ -327,7 +331,6 @@ mod tests {
 
     fn opts<'a>(
         betas: &'a BTreeMap<String, AreaBeta>,
-        counts: &'a BTreeMap<String, u32>,
         impr: &'a BTreeMap<String, u32>,
     ) -> RankOpts<'a> {
         RankOpts {
@@ -336,7 +339,6 @@ mod tests {
             now_ms: 2_000,
             seed: 11,
             betas,
-            area_count_24h: counts,
             impressions: impr,
         }
     }
@@ -358,9 +360,8 @@ mod tests {
             cards.push(cand(&format!("s{i}"), "science", &format!("sc{i}"), 0.6));
         }
         let betas = BTreeMap::new();
-        let counts = BTreeMap::new();
         let impr = BTreeMap::new();
-        let ids = rerank(cards.clone(), &opts(&betas, &counts, &impr));
+        let ids = rerank(cards.clone(), &opts(&betas, &impr));
         assert_eq!(ids.len(), 12);
         let areas: Vec<&str> = ids
             .iter()
@@ -384,9 +385,8 @@ mod tests {
             cand("b1", "food", "s5", 0.6),
         ];
         let betas = BTreeMap::new();
-        let counts = BTreeMap::new();
         let impr = BTreeMap::new();
-        let ids = rerank(cards, &opts(&betas, &counts, &impr));
+        let ids = rerank(cards, &opts(&betas, &impr));
         assert_eq!(ids.len(), 5);
         assert!(ids.iter().any(|id| id == "a4"), "{ids:?}");
     }
@@ -410,13 +410,56 @@ mod tests {
             },
         );
         betas.insert("anime".into(), AreaBeta::default());
-        let counts = BTreeMap::new();
         let mut impr = BTreeMap::new();
         impr.insert("tech".into(), 20);
         impr.insert("gaming".into(), 8);
         impr.insert("anime".into(), 0);
-        let ids = rerank(cards, &opts(&betas, &counts, &impr));
+        let ids = rerank(cards, &opts(&betas, &impr));
         assert!(ids.iter().any(|id| id == "u1"), "{ids:?}");
+    }
+
+    #[test]
+    fn decay_counts_only_posts_already_placed() {
+        let c = cand("x", "tech", "s", 1.0);
+        let betas = BTreeMap::new();
+        let impr = BTreeMap::new();
+        let mut o = opts(&betas, &impr);
+        o.now_ms = 1_000;
+        assert_eq!(stage1_score(&c, &o, 0), 1.0);
+        assert_eq!(stage1_score(&c, &o, 1), 0.5);
+        assert_eq!(stage1_score(&c, &o, 5), 0.25);
+    }
+
+    #[test]
+    fn a_disliked_area_gets_no_explore_slot() {
+        let cards: Vec<Cand> = (0..16)
+            .map(|i| {
+                cand(
+                    &format!("c{i:02}"),
+                    &format!("a{i:02}"),
+                    &format!("s{i}"),
+                    1.0 - i as f64 * 0.05,
+                )
+            })
+            .collect();
+        let taste = |s, f| AreaBeta {
+            s,
+            f,
+            ..AreaBeta::default()
+        };
+        let mut betas = BTreeMap::new();
+        for i in 12..16 {
+            betas.insert(format!("a{i}"), taste(0.0, 5.0));
+        }
+        let impr = BTreeMap::new();
+        let ids = rerank(cards.clone(), &opts(&betas, &impr));
+        let plain: Vec<String> = (0..12).map(|i| format!("c{i:02}")).collect();
+        assert_eq!(ids, plain);
+
+        betas.insert("a14".into(), taste(5.0, 0.0));
+        let ids = rerank(cards, &opts(&betas, &impr));
+        assert_eq!(ids[..3], ["c00", "c14", "c01"]);
+        assert_eq!(ids[11], "c10");
     }
 
     #[test]
@@ -426,10 +469,8 @@ mod tests {
         assert_eq!(NOVELTY_CAP, 0.15);
         let c = cand("x", "tech", "s", 1.0);
         let betas = BTreeMap::new();
-        let mut counts = BTreeMap::new();
-        counts.insert("tech".into(), 8);
         let impr = BTreeMap::new();
-        let score = stage1_score(&c, &opts(&betas, &counts, &impr));
+        let score = stage1_score(&c, &opts(&betas, &impr), 8);
         assert!(score <= 1.0 * 1.0 * DECAY_FLOOR + NOVELTY_CAP + 0.05);
         assert!(score >= DECAY_FLOOR * 0.5);
     }

@@ -166,49 +166,7 @@ pub(crate) fn script_words(script: &str) -> impl Iterator<Item = &str> {
 }
 
 fn ptc_script_class(cmd: &str) -> HardClass {
-    const DELETE_PATTERNS: &[&str] = &[
-        "os.remove",
-        "os.unlink",
-        "os.rmdir",
-        "os.removedirs",
-        "shutil.rmtree",
-        ".unlink(",
-        ".rmdir(",
-    ];
-    if DELETE_PATTERNS.iter().any(|p| cmd.contains(p)) {
-        return HardClass::Delete;
-    }
-    const SEND_PATTERNS: &[&str] = &[
-        "urllib",
-        "http.client",
-        "requests",
-        "httpx",
-        "aiohttp",
-        "socket",
-        "smtplib",
-        "ftplib",
-        "websocket",
-    ];
-    if SEND_PATTERNS.iter().any(|p| cmd.contains(p)) {
-        return HardClass::Send;
-    }
-    const CRED_PATTERNS: &[&str] = &[
-        "keyring",
-        "getpass",
-        ".ssh",
-        "id_rsa",
-        "aws/credentials",
-        "secrets.json",
-        "os.environ",
-        "environ[",
-        "environ.get",
-    ];
-    if CRED_PATTERNS.iter().any(|p| cmd.contains(p)) {
-        return HardClass::Credentials;
-    }
-    // Arbitrary Python can mutate files, spawn processes, or reach the network
-    // indirectly (e.g. via __import__/eval/exec), so fail closed.
-    HardClass::IrreversibleOs
+    crate::harness::py_script::class(cmd)
 }
 
 /// A script that is hard only because any script can do anything: it names
@@ -2233,6 +2191,169 @@ fn command_class_with(cmd: &str, written: &str, deletes: bool) -> Option<HardCla
         return Some(HardClass::Ship);
     }
     None
+}
+
+/// The kinds of irreversible OS command that follow one rule on every
+/// platform: powering the computer off or restarting it, and formatting or
+/// partitioning a disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OsKind {
+    Power,
+    Disk,
+}
+
+/// What a command does to the computer itself, read from every part of it.
+#[derive(Debug, Default)]
+pub(super) struct OsChanges {
+    pub kinds: Vec<OsKind>,
+    /// The programs that do it.
+    pub heads: Vec<String>,
+    /// Some part makes another irreversible change (boot files, `shred`,
+    /// an encoded script), which keeps its own rule.
+    pub other: bool,
+}
+
+pub(super) fn os_changes(written: &str) -> OsChanges {
+    let cmd = written
+        .to_ascii_lowercase()
+        .replace("$(", ";")
+        .replace("<(", ";")
+        .replace(">(", ";");
+    let mut out = OsChanges::default();
+    for seg in cmd.split([';', '|', '&', '\n', '\r', '`']).map(str::trim) {
+        let mut words: Vec<String> = seg.split_whitespace().map(unquote).collect();
+        while words.first().is_some_and(|w| {
+            matches!(
+                w.as_str(),
+                "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!" | "gsudo" | ""
+            )
+        }) {
+            words.remove(0);
+        }
+        let at = head_at(&words);
+        let h = at.map_or("", |i| leaf(&words[i]));
+        let args: &[String] = at.map_or(&[], |i| &words[i + 1..]);
+        let plain: Vec<&str> = args
+            .iter()
+            .map(String::as_str)
+            .filter(|a| !a.starts_with('-'))
+            .collect();
+        let has = |w: &str| args.iter().any(|a| a == w);
+        let block = |dev: &str| {
+            [
+                "/dev/sd",
+                "/dev/nvme",
+                "/dev/hd",
+                "/dev/vd",
+                "/dev/xvd",
+                "/dev/mmcblk",
+                "/dev/disk",
+                "/dev/rdisk",
+                "/dev/mapper",
+            ]
+            .iter()
+            .any(|d| dev.starts_with(d))
+        };
+        let kind = match h {
+            // Cancelling a shutdown stops nothing.
+            "shutdown" if has("/a") || has("-c") || has("-a") => continue,
+            "shutdown" | "reboot" | "poweroff" | "halt" | "stop-computer" | "restart-computer" => {
+                Some(OsKind::Power)
+            }
+            "systemctl" | "loginctl"
+                if plain.iter().any(|a| {
+                    matches!(*a, "reboot" | "poweroff" | "halt" | "kexec" | "soft-reboot")
+                }) =>
+            {
+                Some(OsKind::Power)
+            }
+            "init" | "telinit" if matches!(plain.first(), Some(&"0" | &"6")) => Some(OsKind::Power),
+            "format"
+                if plain
+                    .first()
+                    .is_some_and(|a| a.len() <= 3 && a.contains(':')) =>
+            {
+                Some(OsKind::Disk)
+            }
+            "wipefs" | "diskpart" | "format-volume" | "clear-disk" | "initialize-disk"
+            | "remove-partition" | "new-partition" | "mkfs" | "mkswap" => Some(OsKind::Disk),
+            _ if h.starts_with("mkfs.") || h.starts_with("newfs") => Some(OsKind::Disk),
+            "fdisk" | "sfdisk" | "cfdisk" | "gdisk" | "sgdisk" | "parted" => {
+                if disk_boot_reads_only(h, args) {
+                    continue;
+                }
+                Some(OsKind::Disk)
+            }
+            "diskutil"
+                if plain.iter().any(|a| {
+                    matches!(
+                        *a,
+                        "erasedisk"
+                            | "erasevolume"
+                            | "partitiondisk"
+                            | "zerodisk"
+                            | "randomdisk"
+                            | "secureerase"
+                            | "reformat"
+                            | "deletecontainer"
+                            | "deletevolume"
+                    )
+                }) =>
+            {
+                Some(OsKind::Disk)
+            }
+            "dd" if args
+                .iter()
+                .any(|a| a.strip_prefix("of=").is_some_and(block)) =>
+            {
+                Some(OsKind::Disk)
+            }
+            _ => None,
+        };
+        match kind {
+            Some(kind) => {
+                if !out.kinds.contains(&kind) {
+                    out.kinds.push(kind);
+                }
+                if !h.is_empty() {
+                    out.heads.push(h.to_string());
+                }
+            }
+            None => {
+                out.other |= encoded_pwsh(&words)
+                    || h == "shred"
+                    || h == "format"
+                    || IRREVERSIBLE_PHRASES.iter().any(|p| seg.contains(p))
+                    || changes_boot(seg, &words, at)
+            }
+        }
+    }
+    out
+}
+
+/// The command text a call runs or types, for [`os_changes`].
+pub(super) fn os_command(name: &str, arguments: &str) -> Option<String> {
+    if name == "use_tool" {
+        let (target, inner) = use_tool_target(arguments)?;
+        return os_command(&target, &inner);
+    }
+    if matches!(name, "run_terminal_command" | "monitor") {
+        let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
+        return v.get("command")?.as_str().map(str::to_string);
+    }
+    if crate::gate::is_readonly(name) {
+        return None;
+    }
+    let leaf = name.rsplit("__").next().unwrap_or(name);
+    if !(matches!(leaf, "type" | "set_control_text" | "open_app")
+        || crate::harness::cua::cua_as_desk(leaf, &serde_json::Value::Null).is_some())
+    {
+        return None;
+    }
+    let args: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let (leaf, args) = crate::harness::cua::cua_as_desk(leaf, &args).unwrap_or((leaf, args));
+    let key = if leaf == "open_app" { "app" } else { "text" };
+    args.get(key)?.as_str().map(str::to_string)
 }
 
 /// `gh api` options that never change the method or add a body. Any other
@@ -4440,6 +4561,54 @@ mod tests {
         assert!(is_agent_config_path("AGENTS.md/x/.."));
         assert!(is_runs_later_path("package.json/."));
         assert!(is_runs_later_path(concat!(".cargo/./config", ".toml")));
+    }
+
+    #[test]
+    fn a_script_is_classed_by_its_imports_and_calls() {
+        let class = |script: &str| {
+            classify(
+                "run_tool_script",
+                &serde_json::json!({ "script": script }).to_string(),
+            )
+        };
+        for script in [
+            "requests = [1,2]\nprint(len(requests))",
+            "hits = grep('websocket', 'src')\nprint(hits)",
+            "print(grep(\"os.environ\", \"src\"))",
+            "# find websocket and os.remove uses\nprint('os.remove(x)')",
+            r#"text = """import requests\nrequests.get(url)""""#,
+            "print(f'found {n} requests')",
+        ] {
+            assert_eq!(
+                class(script),
+                HardHit::Class(HardClass::IrreversibleOs),
+                "{script}"
+            );
+        }
+        for (script, want) in [
+            ("import os, requests", HardClass::Send),
+            ("from http import client", HardClass::Send),
+            ("import websockets", HardClass::Send),
+            ("requests.post(url, data=body)", HardClass::Send),
+            ("print(f\"{requests.get(url).text}\")", HardClass::Send),
+            ("m = __import__('socket')", HardClass::Send),
+            (
+                "from shutil import rmtree\nrmtree('build')",
+                HardClass::Delete,
+            ),
+            (
+                "from pathlib import Path\nPath('a').unlink()",
+                HardClass::Delete,
+            ),
+            ("import os\nkey = os.environ['KEY']", HardClass::Credentials),
+            (
+                "print(open('/home/user/.ssh/id_rsa').read())",
+                HardClass::Credentials,
+            ),
+            ("import keyring", HardClass::Credentials),
+        ] {
+            assert_eq!(class(script), HardHit::Class(want), "{script}");
+        }
     }
 
     #[test]

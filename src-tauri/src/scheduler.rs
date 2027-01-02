@@ -478,6 +478,7 @@ fn tick_headless(
     } else {
         // The open app drives the Matter controller now.
         crate::home_matter::unregister();
+        crate::bot_screen::release();
     }
     tick_live(LeaseOwner::Headless, config_dir, os_offset(), &|| {
         set_up_headless(config_dir);
@@ -486,7 +487,9 @@ fn tick_headless(
 }
 
 fn set_up_headless(config_dir: &Path) {
-    automations::apply_run_settings(&crate::settings::load(config_dir));
+    let settings = crate::settings::load(config_dir);
+    automations::apply_run_settings(&settings);
+    crate::bot_screen::follow(config_dir, settings.bot_desktop);
     automations::wire_home_tools(config_dir);
 }
 
@@ -1849,6 +1852,73 @@ mod tests {
 
         crate::home_assistant::set_token(&dir, String::new()).expect("clear");
         refusal_retry::set_enabled(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_headless_service_keeps_desktop_steps_on_the_bot_desktop() {
+        use nyx_desktop::bot_desktop;
+        // Short, so the screen's socket path fits.
+        let dir = std::env::temp_dir().join(format!("hb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut settings = crate::settings::load(&dir);
+        settings.bot_desktop = true;
+        crate::settings::save(&dir, &settings).expect("save");
+        let no_route = || Err("no key".to_string());
+
+        // A file where the screen's folder goes: the step fails closed.
+        let own = crate::bot_screen::dir(&dir).join("service");
+        std::fs::create_dir_all(crate::bot_screen::dir(&dir)).expect("dir");
+        std::fs::write(&own, "").expect("block");
+        tick_headless(&dir, &no_route).expect("tick");
+        let step =
+            crate::agent::native_desktop().call("move", &serde_json::json!({"x": 5, "y": 5}));
+        assert!(step.failed);
+        assert!(
+            step.text.contains("Bot Desktop isn't running"),
+            "{}",
+            step.text
+        );
+        std::fs::remove_file(&own).expect("unblock");
+
+        if bot_desktop::Server::installed().is_some() {
+            settings.bot_desktop = false;
+            crate::settings::save(&dir, &settings).expect("save");
+            tick_headless(&dir, &no_route).expect("tick");
+            assert_eq!(bot_desktop::wanted_shared().map(|d| d.is_some()), Ok(false));
+            // Turned on since: the next run reads it.
+            settings.bot_desktop = true;
+            crate::settings::save(&dir, &settings).expect("save");
+            let earlier = local_clock(nyx_core::now_ms() - 2 * HOUR, os_offset());
+            automations::add(&dir, "heartbeat every 30 min check the build", earlier).expect("add");
+            let seen = RefCell::new(Vec::new());
+            tick_headless(&dir, &|| {
+                seen.borrow_mut()
+                    .push(bot_desktop::wanted_shared().map(|d| d.is_some()));
+                Err("no key".to_string())
+            })
+            .expect("tick");
+            assert_eq!(seen.borrow().first(), Some(&Ok(true)));
+            let desk = bot_desktop::shared().expect("running");
+            assert!(desk.xauthority().starts_with(&own));
+            assert!(!crate::bot_screen::dir(&dir)
+                .join(bot_desktop::CURRENT)
+                .exists());
+
+            // An open app takes over: the service's screen stops.
+            let app = SchedulerLease {
+                owner: LeaseOwner::Shell,
+                pid: std::process::id() + 1,
+                beat_ms: nyx_core::now_ms(),
+            };
+            write_lease(&dir, &app).expect("lease");
+            tick_headless(&dir, &no_route).expect("tick");
+            assert!(bot_desktop::shared().is_none());
+            assert!(!desk.xauthority().exists());
+        }
+        bot_desktop::stop_shared();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn live_job(name: &str, words: &str) -> PathBuf {

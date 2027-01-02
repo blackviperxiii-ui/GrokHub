@@ -299,6 +299,7 @@ struct Direct<'a> {
     fail_after_pulls: Option<usize>,
     fail_after_blob_pulls: Option<usize>,
     fail_push: bool,
+    peer_caps: PeerCapabilities,
 }
 
 impl<'a> Direct<'a> {
@@ -319,6 +320,7 @@ impl<'a> Direct<'a> {
             fail_after_pulls: None,
             fail_after_blob_pulls: None,
             fail_push: false,
+            peer_caps: PeerCapabilities::default(),
         }
     }
 }
@@ -330,6 +332,10 @@ impl PeerLink for Direct<'_> {
 
     fn receiver_caps(&self) -> crate::hub_sync::SyncCaps {
         crate::app_json::local_sync_caps(&self.peer.dir)
+    }
+
+    fn peer_capabilities(&self) -> PeerCapabilities {
+        self.peer_caps
     }
 
     fn pull(
@@ -354,30 +360,19 @@ impl PeerLink for Direct<'_> {
         } else {
             None
         };
-        let page = if let Some(exp) = exp {
-            export_page_with_expected(
-                &self.peer.store,
-                &self.peer.dir,
-                since,
-                Some(exp),
-                &self.peer.id,
-                self.now,
-                max_bytes,
-                for_peer,
-                &self.caps,
-            )?
-        } else {
-            export_page_for(
-                &self.peer.store,
-                &self.peer.dir,
-                since,
-                &self.peer.id,
-                self.now,
-                max_bytes,
-                for_peer,
-                &self.caps,
-            )?
-        };
+        let page = export_page_with_expected_peer(
+            &self.peer.store,
+            &self.peer.dir,
+            since,
+            exp,
+            &self.peer.id,
+            self.now,
+            max_bytes,
+            for_peer,
+            &self.caps,
+            self.peer_caps,
+            false,
+        )?;
         note_served_page(&self.peer.dir, &self.from_id, since, &page);
         self.pulled.push(page.delta.clone());
         Ok(PulledPage {
@@ -3844,4 +3839,253 @@ fn sync_rewound_pull_cursor_keeps_unsent_local_changes() {
         assert_eq!(dev.skill_text("alpha"), None);
         assert!(dev.skill_text("beta").unwrap().contains("Edited on b."));
     }
+}
+
+const CUSTOM_SOUL: &str = "Be a witty pirate captain.\n";
+const DEFAULT_SOUL: &str = "Tone: direct. Short answers, the point first, no filler.\n";
+
+impl Device {
+    fn write_doc(&self, name: &str, body: &str, age_secs: u64) {
+        let dir = self.dir.join("memory");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    fn doc(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.join("memory").join(name)).unwrap_or_default()
+    }
+
+    fn conflicts(&self) -> Vec<SyncConflictCopy> {
+        crate::sync_conflicts::list_unresolved_conflicts(&self.dir)
+    }
+
+    fn doc_page(&self, since: SyncCursor, now: u64) -> SyncPage {
+        export_page_for_peer(
+            &self.store,
+            &self.dir,
+            since,
+            &self.id,
+            now,
+            PAGE_BYTES,
+            None,
+            &crate::app_json::local_sync_caps(&self.dir),
+            PeerCapabilities::local(),
+            false,
+        )
+        .unwrap()
+    }
+}
+
+impl Cursors {
+    /// Syncs like the desktop link, with memory documents on. Returns every
+    /// page that crossed, as JSON.
+    fn sync_docs(&mut self, me: &Device, peer: &Device, now: u64) -> String {
+        let mut link = Direct::to(peer, now);
+        link.peer_caps = PeerCapabilities::local();
+        self.sync_over(me, peer, &mut link, PAGE_BYTES).unwrap();
+        serde_json::to_string(&(link.pulled, link.pushed)).unwrap()
+    }
+}
+
+#[test]
+fn custom_soul_beats_a_newer_default_without_conflict() {
+    let now = crate::now_ms();
+    for a_drives in [true, false] {
+        let (a, b) = (Device::new("a"), Device::new("b"));
+        a.write_doc("SOUL.md", CUSTOM_SOUL, 600);
+        b.write_doc("SOUL.md", DEFAULT_SOUL, 0);
+        refresh_items(&a.dir, &a.id, now - 600_000).unwrap();
+        refresh_items(&b.dir, &b.id, now).unwrap();
+        let (me, peer) = if a_drives { (&a, &b) } else { (&b, &a) };
+        let mut cur = Cursors::default();
+        cur.sync_docs(me, peer, now + 1);
+        cur.sync_docs(me, peer, now + 2);
+        assert_eq!(a.doc("SOUL.md"), CUSTOM_SOUL);
+        assert_eq!(b.doc("SOUL.md"), CUSTOM_SOUL);
+        assert_eq!((a.conflicts().len(), b.conflicts().len()), (0, 0));
+    }
+}
+
+#[test]
+fn memory_doc_secrets_stay_home_on_every_path() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_doc("SOUL.md", &format!("Be calm. Key {SECRET}\n"), 60);
+    b.write_doc("SOUL.md", &format!("Be loud. Key {SECRET}\n"), 0);
+    refresh_items(&a.dir, &a.id, now - 60_000).unwrap();
+    let mut cur = Cursors::default();
+    let wire = cur.sync_docs(&a, &b, now) + &cur.sync_docs(&a, &b, now + 1);
+    assert!(wire.contains("Be calm."), "{wire}");
+    assert!(!wire.contains(SECRET), "{wire}");
+    assert_eq!(a.conflicts().len(), 1);
+    assert!(!a.conflicts()[0].other_body.contains(SECRET));
+    assert!(a.doc("SOUL.md").starts_with("Be loud."));
+    assert!(b.doc("SOUL.md").starts_with("Be loud."));
+}
+
+#[test]
+fn memory_docs_wait_while_writes_or_memory_sync_are_off() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_doc("SOUL.md", CUSTOM_SOUL, 0);
+    b.write_app_json(serde_json::json!({ "memory_writes": false }));
+    let mut cur = Cursors::default();
+    cur.sync_docs(&a, &b, now);
+    assert_eq!(b.doc("SOUL.md"), "");
+    assert!(mesh_docs::has_deferred_memory_doc(&b.dir, "SOUL.md"));
+    b.write_app_json(serde_json::json!({ "memory_writes": true }));
+    cur.sync_docs(&a, &b, now + 1);
+    assert_eq!(b.doc("SOUL.md"), CUSTOM_SOUL);
+
+    let c = Device::new("c");
+    set_sync(&c, SyncCat::Memory, false);
+    let page = a.doc_page(SyncCursor::default(), now + 2);
+    apply_page_from(&c.store, &c.dir, &page.delta, now + 2, "a").unwrap();
+    assert_eq!(c.doc("SOUL.md"), "");
+}
+
+#[test]
+fn raw_routine_files_never_cross_to_a_peer() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("dev-a"), Device::new("dev-b"));
+    for dev in [&a, &b] {
+        set_sync(dev, SyncCat::Routines, true);
+    }
+    write_routine(&a, "morning");
+    let mut cur = Cursors::default();
+    cur.sync_docs(&a, &b, now);
+    assert_eq!(routine_owner(&b, "morning").as_deref(), Some("dev-a"));
+    assert!(!b.dir.join("routines/morning/routine.json").exists());
+
+    // An older peer still sends the raw copies.
+    let raw = fs::read_to_string(a.dir.join("routines/morning/routine.json")).unwrap();
+    let item = |kind: &str, id: &str, body: &str| crate::hub_sync::EditableItemRecord {
+        kind: kind.into(),
+        item_id: id.into(),
+        title: id.into(),
+        body: body.into(),
+        content_hash: crate::sync_conflicts::body_hash(body),
+        updated_ms: now,
+        ..Default::default()
+    };
+    let copy = |kind: &str, id: &str, body: &str| SyncConflictCopy {
+        conflict_id: format!("cid-{kind}"),
+        kind: kind.into(),
+        item_id: id.into(),
+        other_body: body.into(),
+        other_hash: crate::sync_conflicts::body_hash(body),
+        other_device: "dev-a".into(),
+        other_updated_ms: now,
+        ..Default::default()
+    };
+    let delta = AmrDelta {
+        version: crate::hub_sync::AMR_DELTA_VERSION,
+        source_device_id: "dev-a".into(),
+        editable_items: vec![
+            item("routine", "morning", &raw),
+            item("memory_doc", "SOUL.md", CUSTOM_SOUL),
+        ],
+        conflict_copies: vec![
+            copy("routine", "morning", &raw),
+            copy("memory_doc", "SOUL.md", &format!("Other voice {SECRET}")),
+        ],
+        ..AmrDelta::default()
+    };
+    apply_page_from(&b.store, &b.dir, &delta, now + 1, "dev-a").unwrap();
+    assert!(!b.dir.join("routines/morning/routine.json").exists());
+    assert_eq!(b.doc("SOUL.md"), "");
+    let kept = b.conflicts();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].kind, "memory_doc");
+    assert!(!kept[0].other_body.contains(SECRET));
+}
+
+#[test]
+fn concurrent_custom_soul_edits_make_one_reviewable_conflict() {
+    let now = crate::now_ms();
+    for a_drives in [true, false] {
+        let (a, b) = (Device::new("a"), Device::new("b"));
+        let mut cur = Cursors::default();
+        let (me, peer) = if a_drives { (&a, &b) } else { (&b, &a) };
+        a.write_doc("SOUL.md", CUSTOM_SOUL, 600);
+        cur.sync_docs(me, peer, now);
+        a.write_doc("SOUL.md", "Voice from A.\n", 300);
+        b.write_doc("SOUL.md", "Voice from B.\n", 0);
+        refresh_items(&a.dir, &a.id, now + 10).unwrap();
+        refresh_items(&b.dir, &b.id, now + 20).unwrap();
+        cur.sync_docs(me, peer, now + 30);
+        cur.sync_docs(me, peer, now + 40);
+        for dev in [&a, &b] {
+            assert_eq!(dev.doc("SOUL.md"), "Voice from B.\n");
+            let open = dev.conflicts();
+            assert_eq!(open.len(), 1);
+            assert_eq!(open[0].other_body, "Voice from A.\n");
+        }
+
+        crate::sync_conflicts::resolve_conflict(
+            &a.dir,
+            &a.store,
+            &a.conflicts()[0].conflict_id,
+            crate::sync_conflicts::ConflictChoice::KeepOther,
+            "a",
+            now + 50,
+        )
+        .unwrap();
+        cur.sync_docs(me, peer, now + 60);
+        cur.sync_docs(me, peer, now + 70);
+        for dev in [&a, &b] {
+            assert_eq!(dev.doc("SOUL.md"), "Voice from A.\n");
+            assert_eq!(dev.conflicts().len(), 0);
+        }
+    }
+}
+
+#[test]
+fn generated_user_docs_and_defaults_raise_no_review() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let head = crate::amr::USER_MD_HEAD;
+    a.write_doc("USER.md", &format!("{head}\n\n- Likes tea\n"), 0);
+    b.write_doc("USER.md", &format!("{head}\n\n- Likes coffee\n"), 0);
+    a.write_doc("SOUL.md", DEFAULT_SOUL, 0);
+    b.write_doc("SOUL.md", "", 0);
+    let mut cur = Cursors::default();
+    cur.sync_docs(&a, &b, now);
+    cur.sync_docs(&a, &b, now + 1);
+    assert_eq!(a.doc("USER.md"), b.doc("USER.md"));
+    assert_eq!((a.conflicts().len(), b.conflicts().len()), (0, 0));
+}
+
+#[test]
+fn expired_snapshot_carries_memory_docs() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    a.write_skill("alpha", "Say alpha.");
+    a.doc_page(SyncCursor::default(), now);
+    fs::remove_dir_all(a.dir.join("skills/alpha")).unwrap();
+    a.write_doc("SOUL.md", CUSTOM_SOUL, 0);
+    a.doc_page(SyncCursor::default(), now + 1);
+    crate::sync_gc::note_peer(&a.dir, "b");
+    let meta = load_item_log(&a.dir).items["skill:alpha"].clone();
+    crate::sync_gc::record_ack(&a.dir, "b", meta.rev, 0, now);
+    let mut items = BTreeMap::from([("skill:alpha".to_string(), (meta.rev, meta.gone_at_ms))]);
+    let later = now + crate::sync_gc::GC_FALLBACK_MS + 5;
+    assert!(!crate::sync_gc::collect_tombstones(&a.dir, &mut items, later).is_empty());
+    let page = a.doc_page(SyncCursor { amr: 0, items: 1 }, later);
+    assert!(page.delta.cursor_expired);
+    let docs: Vec<&str> = page
+        .delta
+        .memory_docs
+        .iter()
+        .map(|d| d.content.as_str())
+        .collect();
+    assert_eq!(docs, vec![CUSTOM_SOUL]);
 }

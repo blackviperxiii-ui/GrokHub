@@ -1,0 +1,1 @@
+- Router: every local model, including GGUF files you add yourself, now has a capability record, and routing reads model abilities from that data and from measured speed.

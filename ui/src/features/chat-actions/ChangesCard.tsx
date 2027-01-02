@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type Ref } from "react";
 import type { CodeDiff, CodeRangeChanges } from "../../api";
 import { errorText } from "../../errorText";
 import { ConfirmRow } from "../../ui";
+import { revealInLog } from "../chat/revealInLog";
+import { reducedMotion } from "../count/useCountTo";
 import { DiffView, readDiffLayout, writeDiffLayout, type HunkChoice } from "../diff/DiffView";
 import { DIFF_RANGES, type DiffLayout } from "../diff/diffModel";
 import {
@@ -18,6 +20,7 @@ import {
   type RewindStep,
   type Undone,
 } from "./api";
+import "./ChangesCard.css";
 
 export const NO_CHANGES = "Nothing changed since the last reply started.";
 export const NO_STEPS = "No saved steps yet. They appear once a reply edits a file.";
@@ -30,13 +33,23 @@ const STATUS_WORDS: Record<string, string> = {
 };
 
 const LAYOUTS: readonly { id: DiffLayout; label: string }[] = [
-  { id: "unified", label: "Unified" },
-  { id: "split", label: "Split" },
+  { id: "unified", label: "One column" },
+  { id: "split", label: "Side by side" },
 ];
 
 /** Chat's Changes: what the last turn or the branch changed, reviewed file by
  * file or hunk by hunk, and the saved steps to go back to. */
-export function ChangesCard({ conversationId, busy }: { conversationId: string; busy: boolean }) {
+export function ChangesCard(props: { conversationId: string; busy: boolean }) {
+  return <ConversationChanges key={props.conversationId} {...props} />;
+}
+
+/** One click on a file's Step button. `done` keeps the highlight without jumping again. */
+interface StepJump {
+  step: number;
+  done: boolean;
+}
+
+function ConversationChanges({ conversationId, busy }: { conversationId: string; busy: boolean }) {
   const [range, setRange] = useState<ChangesRange>("turn");
   const [layout, setLayout] = useState<DiffLayout>(readDiffLayout);
   const [said, setSaid] = useState("");
@@ -47,7 +60,7 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
     setQuiet(onlyAloud);
   }
   const [showSteps, setShowSteps] = useState(false);
-  const [focusStep, setFocusStep] = useState<number | null>(null);
+  const [jump, setJump] = useState<StepJump | null>(null);
   // A new reply or a restore makes the lists, diffs and open questions stale,
   // so each one starts the parts that show them over.
   const [restores, setRestores] = useState(0);
@@ -80,7 +93,15 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
             say(next === "split" ? "Diffs show side by side." : "Diffs show in one column.", true);
           }}
         />
-        <button type="button" className="link" aria-expanded={showSteps} onClick={() => setShowSteps((on) => !on)}>
+        <button
+          type="button"
+          className="link"
+          aria-expanded={showSteps}
+          onClick={() => {
+            setShowSteps((on) => !on);
+            setJump((now) => now && { ...now, done: true });
+          }}
+        >
           Rewind steps
         </button>
       </div>
@@ -92,10 +113,11 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
           key={`${turns}-${restores}`}
           conversationId={conversationId}
           busy={busy}
-          focusStep={focusStep}
+          jump={jump}
+          onJumped={() => setJump((now) => now && { ...now, done: true })}
           onRestored={(message) => {
             say(message);
-            setFocusStep(null);
+            setJump(null);
             setRestores((n) => n + 1);
           }}
         />
@@ -109,7 +131,7 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
         onSaid={say}
         onJumpStep={(step) => {
           setShowSteps(true);
-          setFocusStep(step);
+          setJump({ step, done: false });
         }}
         onUndone={() => setRestores((n) => n + 1)}
       />
@@ -151,6 +173,31 @@ function Choice<T extends string>({
   );
 }
 
+function withReason(what: string, err: unknown): string {
+  return `${what} ${errorText(err, "")}`.trim();
+}
+
+function LoadFailed({ message, onRetry, ref }: { message: string; onRetry: () => void; ref?: Ref<HTMLDivElement> }) {
+  return (
+    <div ref={ref} className={ref ? "changes-failed changes-jump-target" : "changes-failed"}>
+      <p className="card-detail-line plain" role="alert">
+        {message}
+      </p>
+      <div className="card-buttons">
+        <button type="button" onClick={onRetry}>
+          Try again
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** What shows under an expanded file. A file with none is closed. */
+type FileDiff =
+  | { kind: "reading" }
+  | { kind: "shown"; diff: CodeDiff }
+  | { kind: "failed"; message: string; reload: boolean };
+
 /** The files a range changed. Keep, Undo and hunk review act on the last turn
  * only, so the branch range is there to read. */
 function RangeFiles({
@@ -172,7 +219,11 @@ function RangeFiles({
 }) {
   const [list, setList] = useState<CodeRangeChanges | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [diffs, setDiffs] = useState<Record<string, CodeDiff>>({});
+  const [diffs, setDiffs] = useState<ReadonlyMap<string, FileDiff>>(new Map());
+  // The read each file waits for. A read taken off this map is ignored.
+  const pending = useRef(new Map<string, object>());
+  const shown = useRef(true);
+  const id = useId();
   const [undoing, setUndoing] = useState<string | null>(null);
   const [undoingAll, setUndoingAll] = useState(false);
   const [working, setWorking] = useState(false);
@@ -197,6 +248,27 @@ function RangeFiles({
     };
   }, [conversationId, range, reads]);
 
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
+
+  function setDiff(path: string, next: FileDiff | null) {
+    setDiffs((now) => {
+      const after = new Map(now);
+      if (next) after.set(path, next);
+      else after.delete(path);
+      return after;
+    });
+  }
+
+  function closeDiff(path: string) {
+    pending.current.delete(path);
+    setDiff(path, null);
+  }
+
   /** Runs one step on the files, then drops the diffs it made stale: `path`'s,
    * or every one when it names none. */
   async function act(step: () => Promise<string | void>, done?: string, path?: string, refreshSteps = false) {
@@ -206,19 +278,40 @@ function RangeFiles({
     try {
       const said = await step();
       setError(null);
-      onSaid(said || done || "", !said);
+      if (shown.current) onSaid(said || done || "", !said);
       ok = true;
     } catch (err) {
       setError(errorText(err));
     }
-    setDiffs((now) => {
-      if (path === undefined) return {};
-      const { [path]: _, ...rest } = now;
-      return rest;
-    });
+    if (path === undefined) {
+      pending.current.clear();
+      setDiffs(new Map());
+    } else closeDiff(path);
     setReads((n) => n + 1);
     setWorking(false);
     if (ok && refreshSteps) onUndone();
+  }
+
+  /** Reads one file's diff. A reload closes the diff when nothing is left,
+   * and `keep` leaves the shown diff in place until the new one arrives. */
+  async function readDiff(path: string, reload: boolean, keep = false) {
+    if (pending.current.has(path)) return;
+    const ticket = {};
+    pending.current.set(path, ticket);
+    if (!keep) setDiff(path, { kind: "reading" });
+    let next: FileDiff | null;
+    try {
+      const diff = await chatRangeDiff(conversationId, path, range);
+      next = reload && !diff.text ? null : { kind: "shown", diff };
+    } catch (err) {
+      const message = reload
+        ? `Couldn't reload the changes to ${path}.`
+        : withReason(`Couldn't read the changes to ${path}.`, err);
+      next = { kind: "failed", message, reload };
+    }
+    if (pending.current.get(path) !== ticket) return;
+    pending.current.delete(path);
+    setDiff(path, next);
   }
 
   /** Accepts or rejects one hunk, then shows what is left of the file's diff. */
@@ -228,30 +321,68 @@ function RangeFiles({
     try {
       await chatTurnHunk(conversationId, path, hunk, choice);
       setError(null);
-      onSaid(choice === "accept" ? "Change accepted." : "Change rejected.", true);
+      if (shown.current) onSaid(choice === "accept" ? "Change accepted." : "Change rejected.", true);
     } catch (err) {
       setError(errorText(err));
     }
-    const left = await chatRangeDiff(conversationId, path, range).catch(() => null);
-    setDiffs(({ [path]: _, ...rest }) => (left?.text ? { ...rest, [path]: left } : rest));
+    // A read begun while the hunk was in flight may hold the old diff.
+    pending.current.delete(path);
+    await readDiff(path, true, true);
     setReads((n) => n + 1);
     setWorking(false);
   }
 
-  async function toggle(path: string) {
-    if (diffs[path]) {
-      setDiffs(({ [path]: _, ...rest }) => rest);
-      return;
-    }
-    try {
-      const diff = await chatRangeDiff(conversationId, path, range);
-      setDiffs((now) => ({ ...now, [path]: diff }));
-    } catch (err) {
-      setError(errorText(err));
+  function toggle(path: string) {
+    const now = diffs.get(path);
+    if (!now) void readDiff(path, false);
+    else if (now.kind !== "reading") closeDiff(path);
+  }
+
+  function diffBody(path: string, now: FileDiff, toggleId: string): ReactNode {
+    switch (now.kind) {
+      case "reading":
+        return (
+          <p className="card-detail-line plain changes-status" role="status">
+            Reading…
+          </p>
+        );
+      case "failed":
+        return (
+          <LoadFailed
+            message={now.message}
+            onRetry={() => {
+              document.getElementById(toggleId)?.focus();
+              void readDiff(path, now.reload);
+            }}
+          />
+        );
+      case "shown":
+        return (
+          <DiffView
+            diff={now.diff}
+            layout={layout}
+            busy={wait}
+            onHunk={review && !fromCheckpoints ? (hunk, choice) => void actOnHunk(path, hunk, choice) : undefined}
+          />
+        );
+      default: {
+        const unknown: never = now;
+        return unknown;
+      }
     }
   }
 
-  if (error && !list) return <p className="card-detail-line plain">{error}</p>;
+  if (error && !list) {
+    return (
+      <LoadFailed
+        message={withReason("Couldn't read the changes.", error)}
+        onRetry={() => {
+          setError(null);
+          setReads((n) => n + 1);
+        }}
+      />
+    );
+  }
   if (!list) return <p className="card-detail-line plain">Reading the changes…</p>;
   return (
     <>
@@ -264,74 +395,94 @@ function RangeFiles({
       {list.files.length === 0 ? (
         <p className="card-detail-line plain">{review ? NO_CHANGES : "This branch changed nothing."}</p>
       ) : (
-        <ul className="chat-action-files">
-          {list.files.map((f) => (
-            <li key={f.path}>
-              <div className="chat-action-file">
-                <code>{f.path}</code>
-                {STATUS_WORDS[f.status] && <span className="chat-action-tag">{STATUS_WORDS[f.status]}</span>}
-                <button type="button" className="link" onClick={() => void toggle(f.path)}>
-                  {diffs[f.path] ? "Hide" : "Show"}
-                </button>
-                {review && (
-                  <>
+        <ul className="chat-action-files changes-files">
+          {list.files.map((f, i) => {
+            const now = diffs.get(f.path);
+            const verb = now ? "Hide" : "Show";
+            const regionId = `${id}-diff-${i}`;
+            const toggleId = `${id}-toggle-${i}`;
+            return (
+              <li key={f.path}>
+                <div className="chat-action-file changes-file">
+                  <span className="changes-file-info">
+                    <code>{f.path}</code>
+                    {STATUS_WORDS[f.status] && <span className="chat-action-tag">{STATUS_WORDS[f.status]}</span>}
+                  </span>
+                  <span className="changes-file-actions">
                     <button
+                      id={toggleId}
                       type="button"
                       className="link"
-                      disabled={wait}
-                      onClick={() => void act(() => chatTurnKeep(conversationId, f.path), `Kept ${f.path}.`, f.path)}
+                      aria-label={`${verb} changes to ${f.path}`}
+                      aria-expanded={Boolean(now)}
+                      aria-controls={regionId}
+                      onClick={() => toggle(f.path)}
                     >
-                      Keep
+                      {verb}
                     </button>
-                    <button type="button" className="link" disabled={wait} onClick={() => setUndoing(f.path)}>
-                      Undo
-                    </button>
-                    {f.rewindStep !== undefined && (
-                      <button
-                        type="button"
-                        className="link"
-                        aria-label={`View rewind step ${f.rewindStep} for ${f.path}`}
-                        onClick={() => onJumpStep(f.rewindStep!)}
-                      >
-                        Step {f.rewindStep}
-                      </button>
+                    {review && (
+                      <>
+                        <button
+                          type="button"
+                          className="link"
+                          aria-label={`Keep changes to ${f.path}`}
+                          disabled={wait}
+                          onClick={() => void act(() => chatTurnKeep(conversationId, f.path), `Kept ${f.path}.`, f.path)}
+                        >
+                          Keep
+                        </button>
+                        <button
+                          type="button"
+                          className="link"
+                          aria-label={`Undo changes to ${f.path}`}
+                          disabled={wait}
+                          onClick={() => setUndoing(f.path)}
+                        >
+                          Undo
+                        </button>
+                        {f.rewindStep !== undefined && (
+                          <button
+                            type="button"
+                            className="link"
+                            aria-label={`View rewind step ${f.rewindStep} for ${f.path}`}
+                            onClick={() => onJumpStep(f.rewindStep!)}
+                          >
+                            Step {f.rewindStep}
+                          </button>
+                        )}
+                      </>
                     )}
-                  </>
+                  </span>
+                </div>
+                {undoing === f.path && (
+                  <ConfirmRow
+                    question={`Put ${f.path} back?`}
+                    detail={
+                      f.rewindStep !== undefined
+                        ? `The last reply's change to this file is undone (linked to /rewind step ${f.rewindStep}). A copy is saved before putting it back.`
+                        : "The last reply's change to this file is undone. A copy is kept in code-undone, in the app's data folder."
+                    }
+                    action="Undo"
+                    cancelLabel="Keep it"
+                    busy={wait}
+                    onConfirm={() => {
+                      setUndoing(null);
+                      void act(
+                        () => chatTurnUndo(conversationId, f.path),
+                        `Put ${f.path} back.`,
+                        f.path,
+                        fromCheckpoints || f.rewindStep !== undefined,
+                      );
+                    }}
+                    onCancel={() => setUndoing(null)}
+                  />
                 )}
-              </div>
-              {undoing === f.path && (
-                <ConfirmRow
-                  question={`Put ${f.path} back?`}
-                  detail={
-                    f.rewindStep !== undefined
-                      ? `The last reply's change to this file is undone (linked to /rewind step ${f.rewindStep}). A copy is saved before putting it back.`
-                      : "The last reply's change to this file is undone. A copy is kept in code-undone, in the app's data folder."
-                  }
-                  action="Undo"
-                  cancelLabel="Keep it"
-                  busy={wait}
-                  onConfirm={() => {
-                    setUndoing(null);
-                    void act(
-                      () => chatTurnUndo(conversationId, f.path),
-                      `Put ${f.path} back.`,
-                      f.path,
-                      fromCheckpoints || f.rewindStep !== undefined,
-                    );
-                  }}
-                  onCancel={() => setUndoing(null)}
-                />
-              )}
-              {diffs[f.path] && (
-                <DiffView
-                  diff={diffs[f.path]}
-                  layout={layout}
-                  busy={wait}
-                  onHunk={review && !fromCheckpoints ? (hunk, choice) => void actOnHunk(f.path, hunk, choice) : undefined}
-                />
-              )}
-            </li>
-          ))}
+                <div id={regionId} className="changes-diff" hidden={!now}>
+                  {now && diffBody(f.path, now, toggleId)}
+                </div>
+              </li>
+            );
+          })}
         </ul>
       )}
       {list.more && <p className="card-detail-line plain">More files changed than fit here.</p>}
@@ -377,12 +528,14 @@ function RangeFiles({
 function RewindSteps({
   conversationId,
   busy,
-  focusStep,
+  jump,
+  onJumped,
   onRestored,
 }: {
   conversationId: string;
   busy: boolean;
-  focusStep: number | null;
+  jump: StepJump | null;
+  onJumped: () => void;
   onRestored: (message: string) => void;
 }) {
   const [steps, setSteps] = useState<RewindStep[] | null>(null);
@@ -390,6 +543,9 @@ function RewindSteps({
   const [asking, setAsking] = useState<number | null>(null);
   const [working, setWorking] = useState(false);
   const [reads, setReads] = useState(0);
+  const row = useRef<HTMLLIElement>(null);
+  const failed = useRef<HTMLDivElement>(null);
+  const focusStep = jump?.step;
 
   useEffect(() => {
     let cancelled = false;
@@ -405,6 +561,24 @@ function RewindSteps({
       cancelled = true;
     };
   }, [conversationId, reads]);
+
+  useEffect(() => {
+    if (!jump || jump.done) return;
+    const view: ScrollIntoViewOptions = { block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" };
+    if (!steps) {
+      // The jump stays pending, so it finishes once Try again loads the steps.
+      if (error && failed.current) {
+        revealInLog(failed.current, view);
+        failed.current.querySelector("button")?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (row.current) {
+      revealInLog(row.current, view);
+      row.current.focus({ preventScroll: true });
+    }
+    onJumped();
+  }, [jump, steps, error, onJumped]);
 
   async function restore(step: number) {
     setWorking(true);
@@ -422,7 +596,17 @@ function RewindSteps({
 
   return (
     <>
-      {error && (
+      {error && !steps && (
+        <LoadFailed
+          ref={failed}
+          message={withReason("Couldn't read the saved steps.", error)}
+          onRetry={() => {
+            setError(null);
+            setReads((n) => n + 1);
+          }}
+        />
+      )}
+      {error && steps && (
         <p className="card-detail-line plain" role="alert">
           {error}
         </p>
@@ -430,10 +614,12 @@ function RewindSteps({
       {!steps && !error && <p className="card-detail-line plain">Reading the saved steps…</p>}
       {steps?.length === 0 && <p className="card-detail-line plain">{NO_STEPS}</p>}
       {steps && steps.length > 0 && (
-        <ul className="chat-action-steps" aria-label="Rewind steps">
+        <ul className="chat-action-steps changes-steps" aria-label="Rewind steps">
           {steps.map((s) => (
             <li
               key={s.step}
+              ref={focusStep === s.step ? row : undefined}
+              tabIndex={-1}
               data-focused={focusStep === s.step ? "true" : undefined}
               aria-current={focusStep === s.step ? "step" : undefined}
             >

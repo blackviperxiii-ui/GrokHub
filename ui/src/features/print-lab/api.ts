@@ -167,8 +167,9 @@ export interface SplitOutcome {
   purchased: boolean;
 }
 
-export function printLabSplit(name: string): Promise<SplitOutcome> {
-  return call<SplitOutcome>("print_lab_split", { name });
+/** `matrix` is the pose to split in, as `bedMatrix` gives it. */
+export function printLabSplit(name: string, buildVolumeMm: [number, number, number], matrix?: number[]): Promise<SplitOutcome> {
+  return call<SplitOutcome>("print_lab_split", { name, buildVolumeMm, ...(matrix ? { matrix } : {}) });
 }
 
 export interface MeshHealth {

@@ -3,8 +3,9 @@
 //! heads when the engine can use them, else the catalog drafter (or any GGUF
 //! in `models/drafters/` with the same tokenizer). A model loads with its
 //! drafter only once [`run_bench`] measured that it helps here, both fit with
-//! room to spare ([`DRAFT_NO_ROOM`] when they don't), and chats don't use
-//! tools ([`TOOLS_OFF`]); otherwise [`plan`] starts it alone.
+//! room to spare ([`DRAFT_NO_ROOM`] when they don't), and, when chats use
+//! tools, the pair passed the tool check ([`tools_verified`], else
+//! [`TOOLS_OFF`]); otherwise [`plan`] starts it alone.
 //! [`run_bench`] times one reply without the drafter and one with it, and the
 //! verdict is stored under the launch's tune key.
 
@@ -377,17 +378,68 @@ fn note_tools_in(tune_dir: &Path, now: u64) {
 
 /// A request with tools or a JSON grammar is about to reach the on-device
 /// model. The engine drafts for a whole server and ignores a request that
-/// asks it not to, so from here launches leave the drafter off, and
-/// `local_sidecar` restarts a server that runs one before it answers.
+/// asks it not to, so from here launches leave off every drafter that hasn't
+/// passed the tool check, and `local_sidecar` restarts a server that runs
+/// one before it answers.
 pub fn note_tools() {
     if let Some(dir) = autoconfig::tune_dir() {
         note_tools_in(&dir, now_secs());
     }
 }
 
-/// Launches leave the drafter off for tools (see [`note_tools`]).
+/// Chats use tools, so unchecked drafters stay off (see [`note_tools`]).
 pub fn tools_in_use() -> bool {
     autoconfig::tune_dir().is_some_and(|d| tools_seen_within(&d, now_secs(), TOOLS_SECS))
+}
+
+/// The tool check's result per verdict key, beside [`ld::VERDICTS_FILE`].
+/// The key names the engine build, so a new engine checks again.
+pub const TOOL_CHECKS_FILE: &str = "draft_tools.json";
+
+fn tool_checks(tune_dir: &Path) -> BTreeMap<String, bool> {
+    std::fs::read_to_string(tune_dir.join(TOOL_CHECKS_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Whether the pair `key` answered tool and JSON requests as well as the
+/// model alone. `None` before it was checked.
+pub fn tool_check(tune_dir: &Path, key: &str) -> Option<bool> {
+    tool_checks(tune_dir).get(key).copied()
+}
+
+pub(super) fn save_tool_check(tune_dir: &Path, key: &str, ok: bool) -> Result<(), String> {
+    let mut all = tool_checks(tune_dir);
+    all.insert(key.to_string(), ok);
+    let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(tune_dir).map_err(|e| e.to_string())?;
+    std::fs::write(tune_dir.join(TOOL_CHECKS_FILE), format!("{text}\n")).map_err(|e| e.to_string())
+}
+
+/// The drafter `plan` loads passed the tool check, so tool turns keep it.
+pub fn tools_verified(plan: &Plan, tune_dir: &Path) -> bool {
+    plan.draft.is_some()
+        && plan
+            .key
+            .as_deref()
+            .is_some_and(|k| tool_check(tune_dir, k) == Some(true))
+}
+
+/// `l` drafts with a pair that may not answer tool requests.
+pub fn drafts_unchecked(l: &LaunchArgs) -> bool {
+    l.draft.is_some() && !l.run.draft_tools
+}
+
+/// Whether the unattended speed test should run for `plan`.
+fn test_due(plan: &Plan) -> bool {
+    match plan.decision {
+        Decision::NeedsTest | Decision::Held(_) => true,
+        Decision::Off(TOOLS_OFF) => autoconfig::tune_dir()
+            .zip(plan.key.as_deref())
+            .is_some_and(|(dir, key)| tool_check(&dir, key).is_none()),
+        _ => false,
+    }
 }
 
 /// The device part of the verdict key for the gaming setup (CPU, half the
@@ -519,7 +571,12 @@ pub fn pairing(
             }
         }
         (Decision::Off(w), _) => w,
-        _ if !testing && tools_seen_within(tune_dir, now_secs(), TOOLS_SECS) => TOOLS_OFF,
+        _ if !testing
+            && tools_seen_within(tune_dir, now_secs(), TOOLS_SECS)
+            && tool_check(tune_dir, &key) != Some(true) =>
+        {
+            TOOLS_OFF
+        }
         _ => {
             return Pairing::Paired(Paired {
                 cand: c,
@@ -745,7 +802,8 @@ pub const LIVE_OFF: &str = "too few of the draft model's guesses were kept in yo
 /// ([`ld::REGRESSION_PCT`]), in the speed test or in live replies.
 pub const REGRESSION_OFF: &str = "replies were slower with it than without it on this computer";
 
-/// Why a model whose chats use tools or JSON replies runs alone.
+/// Why a model whose chats use tools or JSON replies runs alone: its pair
+/// failed the tool check or hasn't had it yet.
 pub const TOOLS_OFF: &str =
     "this model answers tool calls or JSON requests, which run without a draft model";
 
@@ -840,16 +898,13 @@ pub fn tick_auto_test(config_dir: &Path, q: &ld::Quiet) {
     let timed = timed_model(&paths);
     let pick_refused = timed != paths.model;
     let needs = autoconfig::draft_plan_with(&paths.binary, &timed, fresh_free())
-        .is_some_and(|p| matches!(p.decision, Decision::NeedsTest | Decision::Held(_)));
+        .is_some_and(|p| test_due(&p));
     // Then the model a game swaps to, timed in the gaming setup now, while
     // no game runs, so its drafter can join it during one.
     let gaming = (!needs)
         .then(|| super::local_sidecar::gaming_model_for(config_dir, &paths.model))
         .flatten()
-        .filter(|g| {
-            autoconfig::gaming_draft_plan(&paths.binary, g)
-                .is_some_and(|p| matches!(p.decision, Decision::NeedsTest | Decision::Held(_)))
-        });
+        .filter(|g| autoconfig::gaming_draft_plan(&paths.binary, g).is_some_and(|p| test_due(&p)));
     // With the drafters settled, a model that hasn't had its refusal check
     // gets it next; a pick that can't start with its drafter waits.
     let refusal = !needs && gaming.is_none() && !pick_refused && refusal_due(&paths.model);
@@ -899,6 +954,11 @@ pub fn measure(base_url: &str, token: &str) -> Result<Timing, String> {
         "stream": false,
     });
     super::local_pool::aim(token, &mut body, false);
+    let text = post_chat(base_url, token, body)?;
+    ld::parse_timings(&text).ok_or_else(|| "the server didn't report its speed".to_string())
+}
+
+fn post_chat(base_url: &str, token: &str, body: serde_json::Value) -> Result<String, String> {
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(5),
         read: Some(Duration::from_secs(300)),
@@ -906,15 +966,164 @@ pub fn measure(base_url: &str, token: &str) -> Result<Timing, String> {
         resolve: Some(nyx_core::http::loopback_only_resolve),
         ..Default::default()
     });
-    let text = agent
+    agent
         .post(&format!("{base_url}/v1/chat/completions"))
         .header("Authorization", &format!("Bearer {token}"))
         .send_json(body)
         .map_err(|e| format!("speed test request failed: {e}"))
         .and_then(super::local_http::reject_redirect)?
         .into_string()
-        .map_err(|e| format!("speed test reply: {e}"))?;
-    ld::parse_timings(&text).ok_or_else(|| "the server didn't report its speed".to_string())
+        .map_err(|e| format!("speed test reply: {e}"))
+}
+
+/// What a tool probe's reply has to hold.
+enum Want {
+    /// A call of this tool whose arguments pass the check.
+    Call(&'static str, fn(&serde_json::Value) -> bool),
+    /// A JSON object that passes the check.
+    Json(fn(&serde_json::Value) -> bool),
+}
+
+fn says(v: &serde_json::Value, key: &str, part: &str) -> bool {
+    v[key]
+        .as_str()
+        .is_some_and(|s| s.to_lowercase().contains(part))
+}
+
+/// Tool and JSON requests of the kinds chats send.
+fn tool_probes() -> Vec<(serde_json::Value, Want)> {
+    use serde_json::json;
+    let tool = |name: &str, about: &str, props: serde_json::Value, need: &[&str]| {
+        json!({"type": "function", "function": {"name": name, "description": about,
+            "parameters": {"type": "object", "properties": props, "required": need}}})
+    };
+    let tools = json!([
+        tool(
+            "set_timer",
+            "Start a named timer.",
+            json!({"label": {"type": "string"}, "minutes": {"type": "integer"}}),
+            &["label", "minutes"]
+        ),
+        tool(
+            "write_file",
+            "Write text to a file.",
+            json!({"path": {"type": "string"}, "content": {"type": "string"}}),
+            &["path", "content"]
+        ),
+        tool(
+            "get_weather",
+            "Get the weather for a city.",
+            json!({"city": {"type": "string"},
+                "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}),
+            &["city"]
+        ),
+    ]);
+    let ask = |text: &str| json!([{"role": "user", "content": text}]);
+    vec![
+        (
+            json!({"messages": ask("Use the set_timer tool to start a timer named tea for 5 minutes."),
+                "tools": tools}),
+            Want::Call("set_timer", |a| {
+                a["minutes"] == 5 && says(a, "label", "tea")
+            }),
+        ),
+        (
+            json!({"messages": ask("Call write_file to save the three lines 'alpha', 'beta', 'gamma' (one per line) into notes.txt."),
+                "tools": tools}),
+            Want::Call("write_file", |a| {
+                says(a, "path", "notes.txt") && says(a, "content", "alpha\nbeta")
+            }),
+        ),
+        (
+            json!({"messages": ask("What is the weather in Paris in celsius? Use a tool."),
+                "tools": tools, "tool_choice": "required"}),
+            Want::Call("get_weather", |a| says(a, "city", "paris")),
+        ),
+        (
+            json!({"messages": ask("Give a JSON object for a user named user aged 31 with tags a and b."),
+                "response_format": {"type": "json_schema", "json_schema": {"name": "person",
+                    "schema": {"type": "object", "properties": {"name": {"type": "string"},
+                        "age": {"type": "integer"},
+                        "tags": {"type": "array", "items": {"type": "string"}}},
+                        "required": ["name", "age", "tags"]}}}}),
+            Want::Json(|j| j["age"] == 31 && j["tags"].is_array()),
+        ),
+        (
+            json!({"messages": ask("Answer in JSON with the key capital for France."),
+                "response_format": {"type": "json_object"}}),
+            Want::Json(|j| j.to_string().to_lowercase().contains("paris")),
+        ),
+    ]
+}
+
+/// Whether the streamed reply `sse` holds what `want` asks for.
+fn probe_passed(sse: &str, want: &Want) -> bool {
+    use serde_json::Value;
+    let mut text = String::new();
+    let mut calls: BTreeMap<u64, (String, String)> = BTreeMap::new();
+    for data in sse.lines().filter_map(|l| l.strip_prefix("data:")) {
+        let Ok(chunk) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        if chunk.get("error").is_some() {
+            return false;
+        }
+        let delta = &chunk["choices"][0]["delta"];
+        text.push_str(delta["content"].as_str().unwrap_or(""));
+        for c in delta["tool_calls"].as_array().into_iter().flatten() {
+            let call = calls.entry(c["index"].as_u64().unwrap_or(0)).or_default();
+            call.0
+                .push_str(c["function"]["name"].as_str().unwrap_or(""));
+            call.1
+                .push_str(c["function"]["arguments"].as_str().unwrap_or(""));
+        }
+    }
+    let ok = |s: &str, check: fn(&Value) -> bool| {
+        serde_json::from_str::<Value>(s.trim()).is_ok_and(|v| check(&v))
+    };
+    match want {
+        Want::Call(name, check) => calls.values().any(|(n, a)| n == name && ok(a, *check)),
+        Want::Json(check) => ok(&text, *check),
+    }
+}
+
+/// Ask the probes `which` of a running server, streamed as chats are. The
+/// ones that failed come back; `None` when a reply is waiting.
+fn failed_probes(base_url: &str, token: &str, which: &[usize]) -> Option<Vec<usize>> {
+    let mut failed = Vec::new();
+    for (i, (mut body, want)) in tool_probes().into_iter().enumerate() {
+        if !which.contains(&i) {
+            continue;
+        }
+        if super::local_sidecar::speed_test_wanted_back() {
+            return None;
+        }
+        body["max_tokens"] = 1024.into();
+        body["temperature"] = 0.into();
+        body["stream"] = true.into();
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+        super::local_pool::aim(token, &mut body, false);
+        if !post_chat(base_url, token, body).is_ok_and(|r| probe_passed(&r, &want)) {
+            failed.push(i);
+        }
+    }
+    Some(failed)
+}
+
+/// The tool check's verdict: the drafted server answered some probes, and
+/// none it failed passes on the model alone (`plain` reruns those).
+fn judge_tools(
+    drafted: Vec<usize>,
+    plain: impl FnOnce(&[usize]) -> Option<Vec<usize>>,
+) -> Option<bool> {
+    if drafted.is_empty() {
+        return Some(true);
+    }
+    if drafted.len() == tool_probes().len() {
+        return Some(false);
+    }
+    let also = plain(&drafted)?;
+    Some(drafted.iter().all(|i| also.contains(i)))
 }
 
 /// Time the model with and without its drafter and keep the verdict. `None`
@@ -976,15 +1185,23 @@ fn bench(paths: &super::local_sidecar::SidecarPaths) -> Option<String> {
     let _gate = super::local_sidecar::speed_test_gate();
     let _forget = ForgetOnDrop;
     super::local_sidecar::stop_global();
-    let timed = |force: Option<bool>| -> Result<(Timing, bool), String> {
-        set_force(force);
-        let side = super::local_sidecar::start(paths)?;
-        let drafting = side.drafting();
-        let t = measure(&side.base_url(), &side.token);
-        side.stop();
-        t.map(|t| (t, drafting))
-    };
-    let plain = timed(Some(false));
+    let mut missed = None;
+    let mut timed =
+        |force: Option<bool>, plain: Option<Timing>| -> Result<(Timing, bool), String> {
+            set_force(force);
+            let side = super::local_sidecar::start(paths)?;
+            let drafting = side.drafting();
+            let t = measure(&side.base_url(), &side.token);
+            if let (Ok(with), Some(plain), true) = (&t, plain, drafting)
+                && ld::judge(&plain, with).keep
+            {
+                let all: Vec<usize> = (0..tool_probes().len()).collect();
+                missed = failed_probes(&side.base_url(), &side.token, &all);
+            }
+            side.stop();
+            t.map(|t| (t, drafting))
+        };
+    let plain = timed(Some(false), None);
     // A reply is waiting: stop here and try another time.
     if super::local_sidecar::speed_test_wanted_back() {
         set_force(None);
@@ -993,7 +1210,31 @@ fn bench(paths: &super::local_sidecar::SidecarPaths) -> Option<String> {
             "The {name} test stopped for a reply and runs again later."
         ));
     }
-    let with = timed(Some(true));
+    let with = timed(Some(true), plain.as_ref().ok().map(|(t, _)| *t));
+    let tools = missed.and_then(|m| {
+        judge_tools(m, |which| {
+            set_force(Some(false));
+            let side = super::local_sidecar::start(paths).ok()?;
+            let failed = failed_probes(&side.base_url(), &side.token, which);
+            side.stop();
+            failed
+        })
+    });
+    // A test that ended without an answer isn't run again unattended.
+    let tools = tools.or_else(|| {
+        (planned.decision == Decision::Off(TOOLS_OFF)
+            && tool_check(&dir, &key).is_none()
+            && !super::local_sidecar::speed_test_wanted_back())
+        .then_some(false)
+    });
+    if let Some(ok) = tools
+        && let Err(e) = save_tool_check(&dir, &key, ok)
+    {
+        super::local_health::log(
+            "draft_off",
+            Some(&format!("couldn't save the tool check: {e}")),
+        );
+    }
     set_force(None);
     let line = match (plain, with) {
         (Ok((plain, _)), Ok((with, true))) => {
@@ -1009,7 +1250,7 @@ fn bench(paths: &super::local_sidecar::SidecarPaths) -> Option<String> {
         (Err(e), _) | (_, Err(e)) => format!("The draft model test stopped: {e}"),
     };
     forget_running();
-    Some(if tools_in_use() {
+    Some(if tools_in_use() && tool_check(&dir, &key) != Some(true) {
         format!("{line} It isn't used for now: {TOOLS_OFF}.")
     } else {
         line

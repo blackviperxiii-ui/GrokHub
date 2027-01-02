@@ -245,6 +245,36 @@ fn lists_library_models_and_split_parts() {
 }
 
 #[test]
+fn the_model_list_leaves_out_working_files_of_older_splits() {
+    let lab = Lab::new("list-work");
+    for name in [
+        "splits/bar/manifold/part_00.stl",
+        "splits/bar/manifold/_work/cut_00/part_a.stl",
+        "splits/bar/_work/part_01.stl",
+        "splits/_work/manifold/part_00.stl",
+    ] {
+        let path = lab.lib(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "a").unwrap();
+    }
+    let all = lab.ok(MODELS, json!({}));
+    let names: Vec<&str> = all["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "part.stl",
+            "splits/_work/manifold/part_00.stl",
+            "splits/bar/manifold/part_00.stl"
+        ]
+    );
+}
+
+#[test]
 fn inspection_uses_the_k2_plus_build_volume_and_writes_nothing() {
     let lab = Lab::new("inspect");
     fs::write(lab.lib("splits/bar/bar_1.stl"), ORIGINAL).unwrap();

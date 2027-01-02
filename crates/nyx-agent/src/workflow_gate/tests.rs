@@ -296,42 +296,24 @@ fn a_review_needs_a_verdict_line() {
 
 #[test]
 fn a_human_gate_parks_and_never_passes_alone() {
-    let ttl = APPROVAL_TTL.as_millis() as u64;
-    for now in [1_000, 1_000 + ttl - 1] {
-        let out = resolve_human("Did it ship?", 1_000, now, None);
-        assert_eq!(
-            out,
-            GateOutcome::Park {
-                reason: "Did it ship?".into(),
-                hard: None,
-                needs_user: true
-            }
-        );
-        assert!(out.needs_user());
-        assert_eq!(human_proof(&out), None);
-    }
-    let expired = resolve_human("Did it ship?", 1_000, 1_000 + ttl, None);
+    let out = resolve_human("Did it ship?", None);
     assert_eq!(
-        expired,
-        GateOutcome::Refuse {
-            reason: "no answer within 300s, so it failed closed".into()
+        out,
+        GateOutcome::Park {
+            reason: "Did it ship?".into(),
+            hard: None,
+            needs_user: true
         }
     );
-    assert_eq!(
-        resolve_human("Did it ship?", 1_000, 1_000 + ttl, Some(true)),
-        expired,
-        "a late yes still fails closed"
-    );
-    let p = human_proof(&expired).unwrap();
-    assert_eq!((p.kind, p.verdict), (GateKind::Human, Verdict::Fail));
-    let yes = resolve_human("Did it ship?", 1_000, 2_000, Some(true));
+    assert!(out.needs_user());
+    assert_eq!(human_proof(&out), None);
+    let yes = resolve_human("Did it ship?", Some(true));
     assert_eq!(yes, GateOutcome::Allow);
     assert_eq!(human_proof(&yes).unwrap().reason, "you said yes");
+    let no = human_proof(&resolve_human("Did it ship?", Some(false))).unwrap();
     assert_eq!(
-        human_proof(&resolve_human("Did it ship?", 1_000, 2_000, Some(false)))
-            .unwrap()
-            .verdict,
-        Verdict::Fail
+        (no.kind, no.verdict, no.reason.as_str()),
+        (GateKind::Human, Verdict::Fail, "you said no")
     );
 }
 

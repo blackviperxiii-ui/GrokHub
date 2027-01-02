@@ -1,0 +1,657 @@
+{
+  "schema": 1,
+  "thresholds": {"light": 40, "standard": 60, "heavy": 75, "extreme": 85, "tool_reliability": 75, "tie_points": 3},
+  "profiles": {
+    "qwen3-coder-next": {
+      "family": "qwen3-coder",
+      "source": "https://huggingface.co/Qwen/Qwen3-Coder-Next",
+      "thinking": {"mode": "none"},
+      "sampling": {"non_thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 40}},
+      "output_tokens": 65536,
+      "tool_syntax": "xml_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["multiline_arguments"],
+      "edit_format": "hashline"
+    },
+    "qwen3-coder": {
+      "family": "qwen3-coder",
+      "source": "https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct",
+      "thinking": {"mode": "none"},
+      "sampling": {"non_thinking": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "repeat_penalty": 1.05}},
+      "output_tokens": 65536,
+      "tool_syntax": "xml_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["multiline_arguments"],
+      "edit_format": "hashline"
+    },
+    "qwen4": {
+      "family": "qwen4",
+      "source": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+      "thinking": {
+        "mode": "switch",
+        "switch": "enable_thinking",
+        "default_on": true,
+        "levels": ["low", "high", "xhigh"],
+        "default_level": "high",
+        "keep_thinking": {"kwarg": "preserve_thinking", "value": true}
+      },
+      "sampling": {
+        "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0, "presence_penalty": 0.0},
+        "non_thinking": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0, "presence_penalty": 1.5}
+      },
+      "output_tokens": 131072,
+      "tool_syntax": "xml_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["multiline_arguments", "arguments_as_object", "effort_conflicts_with_switch", "developer_role"],
+      "edit_format": "hashline"
+    },
+    "nemotron-cascade3": {
+      "family": "nemotron",
+      "source": "https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+      "thinking": {"mode": "switch", "switch": "enable_thinking", "default_on": true, "keep_thinking": {"kwarg": "truncate_history_thinking", "value": false}},
+      "sampling": {"thinking": {"temperature": 1.0, "top_p": 0.95}, "non_thinking": {"temperature": 1.0, "top_p": 0.95}},
+      "output_tokens": 32768,
+      "tool_syntax": "xml_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["multiline_arguments"],
+      "edit_format": "hashline"
+    },
+    "nemotron3.5": {
+      "family": "nemotron",
+      "source": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+      "thinking": {"mode": "switch", "switch": "enable_thinking", "default_on": true, "keep_thinking": {"kwarg": "truncate_history_thinking", "value": false}},
+      "sampling": {"thinking": {"temperature": 1.0, "top_p": 0.95}, "non_thinking": {"temperature": 1.0, "top_p": 0.95}},
+      "output_tokens": 16384,
+      "tool_syntax": "xml_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["multiline_arguments"],
+      "edit_format": "search_replace"
+    },
+    "qwen3.6": {
+      "family": "qwen3.5",
+      "source": "https://huggingface.co/Qwen/Qwen3.6-35B-A3B",
+      "thinking": {"mode": "switch", "switch": "enable_thinking", "default_on": true, "keep_thinking": {"kwarg": "preserve_thinking", "value": true}},
+      "sampling": {
+        "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0, "presence_penalty": 1.5},
+        "thinking_code": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0, "presence_penalty": 0.0},
+        "non_thinking": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0, "presence_penalty": 1.5}
+      },
+      "output_tokens": 32768,
+      "tool_syntax": "xml_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["multiline_arguments", "developer_role", "trailing_user_is_new_query"],
+      "edit_format": "hashline"
+    },
+    "qwen3.5": {
+      "family": "qwen3.5",
+      "source": "https://huggingface.co/Qwen/Qwen3.5-9B",
+      "thinking": {"mode": "switch", "switch": "enable_thinking", "default_on": false},
+      "sampling": {
+        "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0, "presence_penalty": 1.5},
+        "thinking_code": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0, "presence_penalty": 0.0},
+        "non_thinking": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0, "presence_penalty": 1.5}
+      },
+      "output_tokens": 32768,
+      "tool_syntax": "xml_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["multiline_arguments", "system_first_only", "trailing_user_is_new_query"],
+      "edit_format": "search_replace"
+    },
+    "qwen3": {
+      "family": "qwen3",
+      "source": "https://huggingface.co/Qwen/Qwen3-4B",
+      "thinking": {"mode": "switch", "switch": "enable_thinking", "default_on": true},
+      "sampling": {
+        "thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+        "non_thinking": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0}
+      },
+      "output_tokens": 32768,
+      "tool_syntax": "json_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["trailing_user_is_new_query"],
+      "edit_format": "search_replace"
+    },
+    "qwen3-vl": {
+      "family": "qwen3-vl",
+      "source": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct",
+      "thinking": {"mode": "none"},
+      "sampling": {"non_thinking": {"temperature": 1.0, "top_p": 1.0, "top_k": 40, "repeat_penalty": 1.0, "presence_penalty": 2.0}},
+      "output_tokens": 32768,
+      "tool_syntax": "json_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": [],
+      "edit_format": "search_replace"
+    },
+    "qwen2.5-coder": {
+      "family": "qwen2.5-coder",
+      "source": "https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct",
+      "thinking": {"mode": "none"},
+      "sampling": {"non_thinking": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "repeat_penalty": 1.1}},
+      "output_tokens": 8192,
+      "tool_syntax": "json_tags",
+      "supported_tools": ["function_calling"],
+      "system_prompt": "native",
+      "quirks": [],
+      "edit_format": "search_replace"
+    },
+    "nanbeige": {
+      "family": "nanbeige",
+      "source": "https://huggingface.co/Nanbeige/Nanbeige4.3-33B",
+      "thinking": {"mode": "switch", "switch": "enable_thinking", "default_on": true, "keep_thinking": {"kwarg": "preserve_thinking", "value": true}},
+      "sampling": {
+        "thinking": {"temperature": 0.6, "top_p": 0.95},
+        "thinking_code": {"temperature": 1.0, "top_p": 0.95},
+        "non_thinking": {"temperature": 0.6, "top_p": 0.95}
+      },
+      "output_tokens": 65536,
+      "tool_syntax": "xml_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["multiline_arguments", "system_first_only", "trailing_user_is_new_query"],
+      "edit_format": "hashline"
+    },
+    "hermes4": {
+      "family": "hermes4",
+      "source": "https://huggingface.co/NousResearch/Hermes-4-14B",
+      "thinking": {"mode": "switch", "switch": "thinking", "default_on": false, "keep_thinking": {"kwarg": "keep_cots", "value": true}},
+      "sampling": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}, "non_thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
+      "output_tokens": 16384,
+      "tool_syntax": "json_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "replaces_thinking_prompt",
+      "quirks": [],
+      "edit_format": "search_replace"
+    },
+    "hermes4.3": {
+      "family": "hermes4",
+      "source": "https://huggingface.co/NousResearch/Hermes-4.3-36B",
+      "thinking": {"mode": "switch", "switch": "thinking", "default_on": false, "keep_thinking": {"kwarg": "keep_cots", "value": true}},
+      "sampling": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}, "non_thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
+      "output_tokens": 16384,
+      "tool_syntax": "json_tags",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "replaces_thinking_prompt",
+      "quirks": [],
+      "edit_format": "search_replace"
+    },
+    "gemma4": {
+      "family": "gemma4",
+      "source": "https://huggingface.co/google/gemma-4-26B-A4B-it",
+      "thinking": {"mode": "switch", "switch": "enable_thinking", "default_on": false},
+      "sampling": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "non_thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64}},
+      "output_tokens": 16384,
+      "tool_syntax": "gemma",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["developer_role", "open_turn_after_calls"],
+      "edit_format": "search_replace"
+    },
+    "muse-glimmer": {
+      "family": "muse-glimmer",
+      "source": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B",
+      "thinking": {"mode": "levels", "levels": ["low", "medium", "high", "xhigh"], "default_level": "xhigh"},
+      "sampling": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64}},
+      "output_tokens": 65536,
+      "tool_syntax": "muse",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["arguments_as_object", "tool_result_needs_name", "developer_role"],
+      "edit_format": "hashline"
+    },
+    "devstral": {
+      "family": "mistral",
+      "source": "https://huggingface.co/mistralai/Devstral-Small-2-24B-Instruct-2512",
+      "thinking": {"mode": "none"},
+      "sampling": {"non_thinking": {"temperature": 0.15}},
+      "output_tokens": 32768,
+      "tool_syntax": "mistral",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "native",
+      "quirks": ["alternating_roles"],
+      "edit_format": "hashline"
+    },
+    "ministral3-reasoning": {
+      "family": "mistral",
+      "source": "https://huggingface.co/mistralai/Ministral-3-14B-Reasoning-2512",
+      "thinking": {"mode": "always"},
+      "sampling": {"thinking": {"temperature": 1.0, "top_p": 0.95}},
+      "output_tokens": 32768,
+      "tool_syntax": "mistral",
+      "supported_tools": ["function_calling", "parallel_calls"],
+      "system_prompt": "append_to_vendor",
+      "quirks": ["alternating_roles"],
+      "edit_format": "search_replace"
+    }
+  },
+  "models": {
+    "qwen3-coder-next-80b-a3b-q4_k_m": {
+      "profile": "qwen3-coder-next",
+      "arch": "qwen3next",
+      "tool_reliability": 85,
+      "skills": {
+        "chat": {"score": 60, "source": "estimated"},
+        "writing": {"score": 54, "source": "estimated"},
+        "agentic": {"score": 80, "source": "estimated"},
+        "code": {"score": 82, "source": "estimated"},
+        "reasoning": {"score": 68, "source": "estimated"},
+        "long_context": {"score": 84, "source": "estimated"}
+      }
+    },
+    "qwen3-coder-next-80b-a3b-iq4_xs": {
+      "profile": "qwen3-coder-next",
+      "arch": "qwen3next",
+      "tool_reliability": 85,
+      "skills": {
+        "chat": {"score": 60, "source": "estimated"},
+        "writing": {"score": 54, "source": "estimated"},
+        "agentic": {"score": 79, "source": "estimated"},
+        "code": {"score": 81, "source": "estimated"},
+        "reasoning": {"score": 67, "source": "estimated"},
+        "long_context": {"score": 84, "source": "estimated"}
+      }
+    },
+    "qwen3-coder-next-80b-a3b-ud-iq4_xs": {
+      "profile": "qwen3-coder-next",
+      "arch": "qwen3next",
+      "tool_reliability": 85,
+      "skills": {
+        "chat": {"score": 60, "source": "estimated"},
+        "writing": {"score": 54, "source": "estimated"},
+        "agentic": {"score": 78, "source": "estimated"},
+        "code": {"score": 80, "source": "estimated"},
+        "reasoning": {"score": 66, "source": "estimated"},
+        "long_context": {"score": 84, "source": "estimated"}
+      }
+    },
+    "qwen4-35b-a3b-uncensored-q4_k_m": {
+      "profile": "qwen4",
+      "arch": "qwen4exp",
+      "tool_reliability": 88,
+      "skills": {
+        "chat": {"score": 80, "source": "estimated"},
+        "writing": {"score": 76, "source": "estimated"},
+        "agentic": {"score": 88, "source": "published"},
+        "code": {"score": 88, "source": "published"},
+        "reasoning": {"score": 85, "source": "estimated"},
+        "long_context": {"score": 84, "source": "estimated"}
+      },
+      "benchmarks": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B"
+    },
+    "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m": {
+      "profile": "nemotron-cascade3",
+      "arch": "nemotron_h_moe",
+      "tool_reliability": 85,
+      "skills": {
+        "chat": {"score": 64, "source": "estimated"},
+        "writing": {"score": 58, "source": "estimated"},
+        "agentic": {"score": 84, "source": "published"},
+        "code": {"score": 86, "source": "published"},
+        "reasoning": {"score": 80, "source": "published"},
+        "long_context": {"score": 80, "source": "estimated"}
+      }
+    },
+    "qwen3.6-35b-a3b-cad-ud-q4_k_m": {
+      "profile": "qwen3.6",
+      "arch": "qwen35moe",
+      "tool_reliability": 86,
+      "skills": {
+        "chat": {"score": 76, "source": "estimated"},
+        "writing": {"score": 72, "source": "estimated"},
+        "agentic": {"score": 80, "source": "published"},
+        "code": {"score": 80, "source": "published"},
+        "reasoning": {"score": 80, "source": "published"},
+        "long_context": {"score": 78, "source": "published"}
+      },
+      "benchmarks": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
+    },
+    "nanbeige4.3-33b-q4_k_m": {
+      "profile": "nanbeige",
+      "arch": "llama",
+      "tool_reliability": 86,
+      "skills": {
+        "chat": {"score": 70, "source": "estimated"},
+        "writing": {"score": 64, "source": "estimated"},
+        "agentic": {"score": 87, "source": "published"},
+        "code": {"score": 88, "source": "published"},
+        "reasoning": {"score": 86, "source": "published"},
+        "long_context": {"score": 86, "source": "published"}
+      }
+    },
+    "hermes-4.3-36b-heretic-i1-iq4_xs": {
+      "profile": "hermes4.3",
+      "arch": "seed_oss",
+      "tool_reliability": 86,
+      "skills": {
+        "chat": {"score": 74, "source": "estimated"},
+        "writing": {"score": 78, "source": "estimated"},
+        "agentic": {"score": 64, "source": "estimated"},
+        "code": {"score": 64, "source": "estimated"},
+        "reasoning": {"score": 68, "source": "published"},
+        "long_context": {"score": 68, "source": "estimated"}
+      }
+    },
+    "nanbeige4.3-33b-iq4_xs": {
+      "profile": "nanbeige",
+      "arch": "llama",
+      "tool_reliability": 86,
+      "skills": {
+        "chat": {"score": 70, "source": "estimated"},
+        "writing": {"score": 64, "source": "estimated"},
+        "agentic": {"score": 86, "source": "published"},
+        "code": {"score": 87, "source": "published"},
+        "reasoning": {"score": 85, "source": "published"},
+        "long_context": {"score": 86, "source": "published"}
+      }
+    },
+    "qwen3-coder-30b-a3b-instruct-q4_k_m": {
+      "profile": "qwen3-coder",
+      "arch": "qwen3moe",
+      "tool_reliability": 86,
+      "skills": {
+        "chat": {"score": 58, "source": "estimated"},
+        "writing": {"score": 52, "source": "estimated"},
+        "agentic": {"score": 70, "source": "estimated"},
+        "code": {"score": 72, "source": "estimated"},
+        "reasoning": {"score": 60, "source": "estimated"},
+        "long_context": {"score": 78, "source": "estimated"}
+      }
+    },
+    "nvidia-nemotron3.5-lightning-30b-a3b-q4_0": {
+      "profile": "nemotron3.5",
+      "arch": "nemotron_h_moe",
+      "tool_reliability": 85,
+      "skills": {
+        "chat": {"score": 72, "source": "estimated"},
+        "writing": {"score": 68, "source": "estimated"},
+        "agentic": {"score": 74, "source": "published"},
+        "code": {"score": 70, "source": "published"},
+        "reasoning": {"score": 72, "source": "published"},
+        "long_context": {"score": 72, "source": "published"}
+      }
+    },
+    "gemma-4-26b-a4b-it-abliterated-q4_k": {
+      "profile": "gemma4",
+      "arch": "gemma4",
+      "tool_reliability": 80,
+      "skills": {
+        "chat": {"score": 78, "source": "estimated"},
+        "writing": {"score": 80, "source": "estimated"},
+        "agentic": {"score": 70, "source": "published"},
+        "code": {"score": 66, "source": "published"},
+        "reasoning": {"score": 77, "source": "published"},
+        "long_context": {"score": 72, "source": "published"}
+      }
+    },
+    "muse-glimmer-1.5-30b-q4_k": {
+      "profile": "muse-glimmer",
+      "arch": "muse-glimmer",
+      "tool_reliability": 90,
+      "skills": {
+        "chat": {"score": 78, "source": "estimated"},
+        "writing": {"score": 76, "source": "estimated"},
+        "agentic": {"score": 91, "source": "published"},
+        "code": {"score": 91, "source": "published"},
+        "reasoning": {"score": 88, "source": "estimated"},
+        "long_context": {"score": 90, "source": "estimated"}
+      }
+    },
+    "devstral-small2-24b-q4_k_m": {
+      "profile": "devstral",
+      "arch": "mistral3",
+      "tool_reliability": 88,
+      "skills": {
+        "chat": {"score": 52, "source": "estimated"},
+        "writing": {"score": 48, "source": "estimated"},
+        "agentic": {"score": 72, "source": "estimated"},
+        "code": {"score": 76, "source": "published"},
+        "reasoning": {"score": 60, "source": "estimated"},
+        "long_context": {"score": 64, "source": "estimated"}
+      }
+    },
+    "qwen3.6-35b-a3b-cad-ud-iq3_s": {
+      "profile": "qwen3.6",
+      "arch": "qwen35moe",
+      "tool_reliability": 82,
+      "skills": {
+        "chat": {"score": 73, "source": "estimated"},
+        "writing": {"score": 69, "source": "estimated"},
+        "agentic": {"score": 76, "source": "estimated"},
+        "code": {"score": 77, "source": "estimated"},
+        "reasoning": {"score": 77, "source": "estimated"},
+        "long_context": {"score": 75, "source": "estimated"}
+      }
+    },
+    "qwen2.5-coder-14b-instruct-q4_k_m": {
+      "profile": "qwen2.5-coder",
+      "arch": "qwen2",
+      "tool_reliability": 78,
+      "skills": {
+        "chat": {"score": 52, "source": "estimated"},
+        "writing": {"score": 46, "source": "estimated"},
+        "agentic": {"score": 48, "source": "estimated"},
+        "code": {"score": 62, "source": "estimated"},
+        "reasoning": {"score": 52, "source": "estimated"},
+        "long_context": {"score": 46, "source": "estimated"}
+      }
+    },
+    "nous-hermes4-14b-abliterated-q4_k_m": {
+      "profile": "hermes4",
+      "arch": "qwen3",
+      "tool_reliability": 84,
+      "skills": {
+        "chat": {"score": 66, "source": "estimated"},
+        "writing": {"score": 72, "source": "estimated"},
+        "agentic": {"score": 58, "source": "estimated"},
+        "code": {"score": 56, "source": "estimated"},
+        "reasoning": {"score": 62, "source": "estimated"},
+        "long_context": {"score": 50, "source": "estimated"}
+      }
+    },
+    "mistral-ministral3-14b-reasoning-q4_k_m": {
+      "profile": "ministral3-reasoning",
+      "arch": "mistral3",
+      "tool_reliability": 82,
+      "skills": {
+        "chat": {"score": 62, "source": "estimated"},
+        "writing": {"score": 62, "source": "estimated"},
+        "agentic": {"score": 58, "source": "estimated"},
+        "code": {"score": 62, "source": "published"},
+        "reasoning": {"score": 70, "source": "published"},
+        "long_context": {"score": 56, "source": "estimated"}
+      }
+    },
+    "qwen3.5-9b-cad-q4_k_m": {
+      "profile": "qwen3.5",
+      "arch": "qwen35",
+      "tool_reliability": 82,
+      "skills": {
+        "chat": {"score": 70, "source": "estimated"},
+        "writing": {"score": 66, "source": "estimated"},
+        "agentic": {"score": 72, "source": "published"},
+        "code": {"score": 68, "source": "published"},
+        "reasoning": {"score": 75, "source": "published"},
+        "long_context": {"score": 74, "source": "published"}
+      }
+    },
+    "mistral-ministral3-8b-reasoning-q4_k_m": {
+      "profile": "ministral3-reasoning",
+      "arch": "mistral3",
+      "tool_reliability": 80,
+      "skills": {
+        "chat": {"score": 56, "source": "estimated"},
+        "writing": {"score": 56, "source": "estimated"},
+        "agentic": {"score": 52, "source": "estimated"},
+        "code": {"score": 58, "source": "published"},
+        "reasoning": {"score": 65, "source": "published"},
+        "long_context": {"score": 52, "source": "estimated"}
+      }
+    },
+    "qwen3-vl-8b-instruct-cad-q4_k_m": {
+      "profile": "qwen3-vl",
+      "arch": "qwen3vl",
+      "tool_reliability": 78,
+      "skills": {
+        "chat": {"score": 62, "source": "estimated"},
+        "writing": {"score": 60, "source": "estimated"},
+        "agentic": {"score": 58, "source": "estimated"},
+        "code": {"score": 56, "source": "estimated"},
+        "reasoning": {"score": 60, "source": "estimated"},
+        "long_context": {"score": 64, "source": "estimated"}
+      }
+    },
+    "gemma-4-e4b-it-abliterated-q4_k": {
+      "profile": "gemma4",
+      "arch": "gemma4",
+      "tool_reliability": 80,
+      "skills": {
+        "chat": {"score": 60, "source": "estimated"},
+        "writing": {"score": 60, "source": "estimated"},
+        "agentic": {"score": 52, "source": "published"},
+        "code": {"score": 52, "source": "published"},
+        "reasoning": {"score": 54, "source": "published"},
+        "long_context": {"score": 46, "source": "published"}
+      }
+    },
+    "qwen2.5-coder-7b-instruct-q4_k_m": {
+      "profile": "qwen2.5-coder",
+      "arch": "qwen2",
+      "tool_reliability": 76,
+      "skills": {
+        "chat": {"score": 48, "source": "estimated"},
+        "writing": {"score": 42, "source": "estimated"},
+        "agentic": {"score": 42, "source": "estimated"},
+        "code": {"score": 55, "source": "estimated"},
+        "reasoning": {"score": 46, "source": "estimated"},
+        "long_context": {"score": 40, "source": "estimated"}
+      }
+    },
+    "gemma-4-e2b-it-abliterated-q4_k": {
+      "profile": "gemma4",
+      "arch": "gemma4",
+      "tool_reliability": 75,
+      "skills": {
+        "chat": {"score": 48, "source": "estimated"},
+        "writing": {"score": 48, "source": "estimated"},
+        "agentic": {"score": 40, "source": "published"},
+        "code": {"score": 40, "source": "published"},
+        "reasoning": {"score": 42, "source": "published"},
+        "long_context": {"score": 34, "source": "published"}
+      }
+    },
+    "qwen3-4b-q4_k_m": {
+      "profile": "qwen3",
+      "arch": "qwen3",
+      "tool_reliability": 75,
+      "skills": {
+        "chat": {"score": 50, "source": "estimated"},
+        "writing": {"score": 46, "source": "estimated"},
+        "agentic": {"score": 50, "source": "estimated"},
+        "code": {"score": 52, "source": "estimated"},
+        "reasoning": {"score": 54, "source": "estimated"},
+        "long_context": {"score": 44, "source": "estimated"}
+      }
+    },
+    "qwen2.5-coder-3b-instruct-q4_k_m": {
+      "profile": "qwen2.5-coder",
+      "arch": "qwen2",
+      "tool_reliability": 70,
+      "skills": {
+        "chat": {"score": 38, "source": "estimated"},
+        "writing": {"score": 34, "source": "estimated"},
+        "agentic": {"score": 30, "source": "estimated"},
+        "code": {"score": 44, "source": "estimated"},
+        "reasoning": {"score": 36, "source": "estimated"},
+        "long_context": {"score": 32, "source": "estimated"}
+      }
+    }
+  },
+  "legacy": {
+    "qwen4-35b-a3b-q4_k_m": {
+      "aliases": ["qwen4-35b-a3b-q8_0", "qwen4-35b-a3b-miniplus-abliterated"],
+      "arch": "qwen4exp",
+      "engine_issues": [
+        {
+          "issue": "ggml-org/llama.cpp#34529",
+          "effect": "hold-tool-turns",
+          "what": "With --jinja, a tool with two or more parameters gets empty arguments."
+        },
+        {"issue": "ggml-org/llama.cpp#36078", "effect": "hold-tool-turns", "what": "A streamed tool call can end in a 500 error."}
+      ],
+      "supported_tools": ["function_calling"]
+    },
+    "gemma-4-12b-it-abliterated-q4_k": {
+      "aliases": ["gemma-4-31b-it-abliterated-q4_k"],
+      "arch": "gemma4",
+      "engine_issues": [
+        {"issue": "ggml-org/llama.cpp#35022", "effect": "not-coding-default", "what": "Tool calls can be dropped or repeat in a loop."},
+        {"issue": "ggml-org/llama.cpp#32561", "effect": "not-coding-default", "what": "Tool calls can be dropped or repeat in a loop."},
+        {"issue": "ggml-org/llama.cpp#32362", "effect": "not-coding-default", "what": "Tool calls can be dropped or repeat in a loop."}
+      ],
+      "supported_tools": ["function_calling"]
+    },
+    "small": {"aliases": ["tiny", "fleet_gpu"], "tool_standing": "clear", "supported_tools": ["function_calling"]}
+  },
+  "architectures": {
+    "qwen2": {"profile": "qwen2.5-coder", "skill_bonus": -6},
+    "qwen3": {"profile": "qwen3", "skill_bonus": 0, "tool_standing": "clear", "match": [{"name": "hermes", "profile": "hermes4"}]},
+    "qwen3moe": {"profile": "qwen3", "skill_bonus": 2, "tool_standing": "clear", "match": [{"name": "coder", "profile": "qwen3-coder"}]},
+    "qwen3next": {"profile": "qwen3", "skill_bonus": 4, "tool_standing": "clear", "match": [{"name": "coder", "profile": "qwen3-coder-next"}]},
+    "qwen3vl": {"profile": "qwen3-vl", "skill_bonus": 2, "tool_standing": "clear"},
+    "qwen3vlmoe": {"profile": "qwen3-vl", "skill_bonus": 2, "tool_standing": "clear"},
+    "qwen35": {"profile": "qwen3.5", "skill_bonus": 12, "tool_standing": "clear"},
+    "qwen35moe": {"profile": "qwen3.6", "skill_bonus": 10, "tool_standing": "clear"},
+    "qwen4exp": {
+      "profile": "qwen4",
+      "skill_bonus": 14,
+      "engine_issues": [
+        {
+          "issue": "ggml-org/llama.cpp#34529",
+          "effect": "hold-tool-turns",
+          "what": "With --jinja, a tool with two or more parameters gets empty arguments."
+        },
+        {"issue": "ggml-org/llama.cpp#36078", "effect": "hold-tool-turns", "what": "A streamed tool call can end in a 500 error."}
+      ]
+    },
+    "qwen4moe": {
+      "profile": "qwen4",
+      "skill_bonus": 14,
+      "engine_issues": [
+        {
+          "issue": "ggml-org/llama.cpp#34529",
+          "effect": "hold-tool-turns",
+          "what": "With --jinja, a tool with two or more parameters gets empty arguments."
+        },
+        {"issue": "ggml-org/llama.cpp#36078", "effect": "hold-tool-turns", "what": "A streamed tool call can end in a 500 error."}
+      ]
+    },
+    "nemotron_h_moe": {"profile": "nemotron3.5", "skill_bonus": 4, "tool_standing": "clear", "match": [{"name": "cascade", "profile": "nemotron-cascade3"}]},
+    "gemma4": {
+      "profile": "gemma4",
+      "skill_bonus": 4,
+      "engine_issues": [
+        {"issue": "ggml-org/llama.cpp#35022", "effect": "not-coding-default", "what": "Tool calls can be dropped or repeat in a loop."},
+        {"issue": "ggml-org/llama.cpp#32561", "effect": "not-coding-default", "what": "Tool calls can be dropped or repeat in a loop."},
+        {"issue": "ggml-org/llama.cpp#32362", "effect": "not-coding-default", "what": "Tool calls can be dropped or repeat in a loop."}
+      ]
+    },
+    "muse-glimmer": {"profile": "muse-glimmer", "skill_bonus": 16, "tool_standing": "clear"},
+    "mistral3": {"profile": "devstral", "skill_bonus": 2, "tool_standing": "clear", "match": [{"name": "ministral", "profile": "ministral3-reasoning"}]},
+    "seed_oss": {"profile": "hermes4.3", "skill_bonus": 0},
+    "llama": {"skill_bonus": -4, "match": [{"name": "nanbeige", "profile": "nanbeige", "skill_bonus": 14, "tool_standing": "clear"}]}
+  },
+  "multi_agent_roles": ["deep_research", "multi_agent"],
+  "cloud": {
+    "grok-4.8": {"covers_variants": true, "seed": {"reasoning": 98, "code": 81, "long_context": 88, "tools": 91}},
+    "grok-4.20-0309-reasoning": {"aliases": ["grok-4.20-reasoning"], "seed": {"reasoning": 74, "code": 68, "speed": 68, "cost_efficiency_floor": 78}},
+    "grok-4.20-multi-agent": {"aliases": ["grok-4.20-multi-agent-0309"], "covers_variants": true, "multi_agent": true, "named_by": "multi-agent"}
+  }
+}

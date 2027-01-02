@@ -86,12 +86,12 @@ fn the_installed_mesh_worker_is_the_one_that_runs() {
     let _ = fs::remove_dir_all(cfg);
 }
 
-const ALL_NODES: &str = r#"{"SaveMeshSTL":{},"Trellis2ModelLoader":{},"Trellis2GenerateMesh":{},"Hunyuan3D21ModelLoader":{},"Hunyuan3D21GenerateMesh":{}}"#;
+pub(super) const ALL_NODES: &str = r#"{"SaveMeshSTL":{},"Trellis2ModelLoader":{},"Trellis2GenerateMesh":{},"Hunyuan3D21ModelLoader":{},"Hunyuan3D21GenerateMesh":{}}"#;
 const TRIPO_NODES: &str = r#"{"SaveMeshSTL":{},"TripoSGModelLoader":{},"TripoSGGenerateMesh":{}}"#;
 const PLAIN_NODES: &str = r#"{"KSampler":{},"LoadImage":{}}"#;
 
 /// A ComfyUI that lists `nodes` and answers until the test ends.
-fn spawn_fake_comfyui(nodes: &'static str) -> String {
+pub(super) fn spawn_fake_comfyui(nodes: &'static str) -> String {
     let stl_bytes = cube_ascii_stl(20.0).into_bytes();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -727,4 +727,24 @@ fn build123d_is_offered_only_when_the_worker_has_it() {
     );
     assert!(properties().get("output_step").is_some());
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_offline_eval_measures_the_same_tools_on_every_computer() {
+    let mut tasks = crate::load_tasks().unwrap();
+    tasks.truncate(1);
+    let measured = || -> Vec<u64> {
+        let report = crate::run_technique_matrix(crate::DEFAULT_MODEL, &tasks).unwrap();
+        report.arms.iter().map(|a| a.metrics.schema_bytes).collect()
+    };
+    let bare = measured();
+    assert!(bare.iter().all(|&bytes| bytes > 0), "{bare:?}");
+
+    let _worker = measuring_worker("brep");
+    let _comfy = super::ForceComfy::set(&spawn_fake_comfyui(ALL_NODES));
+    assert_eq!(measured(), bare);
+
+    // Outside the eval the same backends are offered.
+    assert!(super::brep_offered());
+    assert!(super::gen3d_available());
 }

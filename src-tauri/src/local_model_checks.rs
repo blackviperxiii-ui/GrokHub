@@ -15,6 +15,8 @@ use nyx_core::local_picker::{BenchCache, Profile};
 use nyx_core::local_setup::{local_models, LocalModel};
 use nyx_core::pulse_sources as ps;
 
+use crate::pulse_feed;
+
 const TICK: Duration = Duration::from_secs(10 * 60);
 
 pub const CHECKING: &str = "Checking for new local models…";
@@ -154,7 +156,22 @@ fn this_machine(dir: &Path) -> Machine {
 
 /// One keyless GET through the Pulse fetcher (public pages, egress guard).
 fn get(url: &str) -> Result<String, String> {
-    crate::pulse_feed::net().page(url)
+    get_with(pulse_feed::net().as_ref(), url)
+}
+
+/// The API answers JSON, which `Net::page` refuses, so it is read as a source.
+fn get_with(net: &dyn pulse_feed::Net, url: &str) -> Result<String, String> {
+    let req = ps::SourceReq {
+        kind: ps::SourceKind::Rss,
+        url: url.to_string(),
+        name: lm::SOURCE_NAME.to_string(),
+        topic: None,
+    };
+    match net.source(&req, None) {
+        ps::Fetched::Body { body, .. } => Ok(body),
+        ps::Fetched::NotModified => Err("no reply".into()),
+        ps::Fetched::Failed(why) => Err(why),
+    }
 }
 
 /// How the person rated these posts (Not interested lowers it).

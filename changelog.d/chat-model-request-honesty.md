@@ -1,0 +1,1 @@
+- Route printable 3D model requests in Chat to a capable local model with CAD tools loaded up front, and catch all-failed tool turns, prompt paraphrases, and unbacked memory-save claims before replying.

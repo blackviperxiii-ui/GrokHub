@@ -1,0 +1,1 @@
+- Devices: QR pairing now works on desktop without a built-in barcode detector, Scan QR appears only when a camera is present and always turns it off afterward, a finished pairing refreshes once, and a failed verification action shows an error you can retry.

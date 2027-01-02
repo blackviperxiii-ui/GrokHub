@@ -3578,3 +3578,6 @@ fn the_hardware_tiers_context_ceiling_bounds_the_launch() {
     };
     assert_eq!(launch(Some(8_192), &user).ctx, 16_384);
 }
+
+#[path = "local_ceiling_tests.rs"]
+mod ceiling;

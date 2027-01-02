@@ -613,6 +613,73 @@ fn measured_cache(config_dir: &Path, machine: &str) -> BenchCache {
     BenchCache::load(config_dir).for_verified_engine(&engine.scope(machine), engine.build)
 }
 
+/// The decode speed measured earlier for `model_id` on this machine with the
+/// installed engine. `machine` is a [`machine_key`]. With nothing loaded the
+/// backend is unknown, so the fastest reading counts.
+fn earlier_speed(config_dir: &Path, machine: &str, model_id: &str) -> Option<f64> {
+    if super::local_sidecar::active_bench_engine().is_some() {
+        return measured_cache(config_dir, machine).get(model_id);
+    }
+    let scope = nyx_core::local_picker::LOADED_BACKEND_SCOPE;
+    let (hardware, _) = machine.split_once(scope)?;
+    let cache = BenchCache::load(config_dir);
+    [
+        config_dir.to_path_buf(),
+        nyx_core::rocm_engine::rocm_dir(config_dir),
+    ]
+    .iter()
+    .filter_map(|dir| ManagedBenchEngine::capture(&nyx_core::runtime_download::server_path(dir)))
+    .flat_map(|engine| {
+        let prefix = engine.scope(&format!("{hardware}{scope}"));
+        cache.entries().filter_map(move |(key, e)| {
+            let on = e.machine.as_deref()?;
+            (on.starts_with(&prefix)
+                && key == BenchCache::scoped_key(on, model_id, Some(engine.build)))
+            .then_some(e.decode_tok_s)
+        })
+    })
+    .reduce(f64::max)
+}
+
+/// "Switch to a faster model" was just turned on: act on what was measured
+/// before, since a measured model isn't measured again.
+pub fn switch_if_measured_slow(config_dir: &Path, machine: &str) -> bool {
+    use super::local_sidecar as side;
+    if !side::auto_switch_too_slow()
+        || side::home_forced(config_dir)
+        || side::in_flight() > side::background_in_flight()
+    {
+        return false;
+    }
+    let Some(model) = side::loaded()
+        .map(|l| l.model)
+        .or_else(|| side::find_model(config_dir))
+    else {
+        return false;
+    };
+    let Some(row) = super::local_autoconfig::catalog_model_for(&model) else {
+        return false;
+    };
+    earlier_speed(config_dir, machine, row.id)
+        .is_some_and(|t| side::maybe_auto_switch_too_slow(config_dir, &model, t).is_some())
+}
+
+/// Tests only: file a measurement as the installed engine's.
+#[cfg(test)]
+pub(crate) fn remember_speed(config_dir: &Path, machine: &str, model_id: &str, tok_s: f64) {
+    let binary = nyx_core::runtime_download::server_path(config_dir);
+    let engine = ManagedBenchEngine::capture(&binary).expect("a managed engine");
+    let mut cache = BenchCache::load(config_dir);
+    cache.insert_measured(
+        &engine.scope(machine),
+        model_id,
+        Some(engine.build),
+        tok_s,
+        None,
+    );
+    cache.save(config_dir).unwrap();
+}
+
 /// Parse llama.cpp `timings` JSON (`predicted_per_second` + `prompt_per_second`).
 pub fn parse_llama_timings(body: &str) -> Option<FirstLoadSpeed> {
     let v: Value = serde_json::from_str(body).ok()?;

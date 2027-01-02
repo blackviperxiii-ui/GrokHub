@@ -520,7 +520,13 @@ fn send_call(
                     || rule == "code:local_only:heavy_stand_in"
             });
             local_live::note_under_bar(&call.conversation_id, under_bar);
-            local::serve_model(&call.class, Some(&sent.model), &text, cancel)
+            local::serve_model(
+                &call.class,
+                Some(&sent.model),
+                &sent.request(),
+                &text,
+                cancel,
+            )
         } else if crate::chatgpt_plan::is_model(&sent.model) {
             crate::chatgpt_plan::stream_model(
                 &dir,
@@ -1209,20 +1215,17 @@ pub(crate) fn in_auto_pool(reg: &Registry, m: &str) -> bool {
             || providers::is_openrouter_router(split_provider_model(m).map_or("", |(_, id)| id)))
 }
 
-/// grok-4.20-multi-agent and its dated, prefixed, or `-latest` ids.
+/// A model whose profile role or routing facts say it runs several agents.
 pub(crate) fn is_multi_agent(model: &str) -> bool {
-    let trimmed = model.trim();
-    let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    tail.to_ascii_lowercase()
-        .strip_prefix("grok-4.20-multi-agent")
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    nyx_core::model_registry::builtin::is_multi_agent(model)
 }
 
 pub(crate) fn multi_agent_named(input: &RouteInput<'_>, id: &str) -> bool {
     is_multi_agent(id)
         && input.named_model.is_some_and(|name| {
             let norm = name.to_ascii_lowercase().replace([' ', '_'], "-");
-            norm.contains("multi-agent") && task_steer::names(id, name)
+            norm.contains(&nyx_core::model_registry::builtin::multi_agent_name(id))
+                && task_steer::names(id, name)
         })
 }
 
@@ -1311,7 +1314,7 @@ fn model_lane<'a>(
     )
 }
 
-/// grok-4.20-multi-agent reads `reasoning.effort` as how many agents run, not
+/// A multi-agent model reads `reasoning.effort` as how many agents run, not
 /// how deep one thinks: low and medium run 4 agents, high and xhigh run 16.
 /// Auto sends High on a Flagship lane whose ladder reached High; every other
 /// turn runs 4 agents at Low.
@@ -3521,6 +3524,8 @@ mod r2b_tests;
 mod local_first_tests;
 #[cfg(test)]
 mod swap_log_replay_tests;
+#[cfg(test)]
+mod replay;
 #[cfg(test)]
 mod specialist_override_tests;
 #[cfg(test)]

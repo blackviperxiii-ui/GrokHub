@@ -1,0 +1,5 @@
+- Smart home: scenes run with the `ha:` id the tool suggests, and thermostat targets are converted to the unit your Home Assistant uses.
+- Smart home: undo works again for color lights and restores a thermostat's mode, and devices with long names can be controlled.
+- Smart home: home tools only appear once Home Assistant or a Matter device is set up, and the device list includes Matter devices.
+- Smart home: Matter setup and the Matter bridge stay hidden while the Matter controller isn't available.
+- Thread border router: when OpenThread Border Router isn't installed, Settings links to its setup guide and no longer offers an install that fails.

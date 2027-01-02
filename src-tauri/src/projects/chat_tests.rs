@@ -188,6 +188,41 @@ fn an_attached_chat_never_pushes_main_or_forces() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn a_guarded_push_runs_unasked_and_is_logged_only_when_it_runs() {
+    let root = temp("push-log");
+    let config = root.join("config");
+    let work = cloned(&root, &config);
+    let id = "chat-project-push-log";
+    crate::code_agent::bind_project(&config, id);
+    let args = shell("git push origin feature-x");
+    let nyx_agent::GateOutcome::Refuse { reason } =
+        nyx_agent::harness::decide(nyx_agent::harness::Step::Tool {
+            name: "run_terminal_command",
+            arguments: &args,
+        })
+    else {
+        panic!("an unasked push needs consent");
+    };
+    let ask = |base| code_guard::apply(id, "run_terminal_command", &args, &work, None, base);
+    let logged = || {
+        nyx_code::activity::list(&config, 10)
+            .into_iter()
+            .map(|entry| entry.summary)
+            .collect::<Vec<_>>()
+    };
+    let held = Decision::Refuse("read-only in this phase".into());
+    assert_eq!(ask(held.clone()), held);
+    assert_eq!(logged(), Vec::<String>::new());
+    assert_eq!(ask(Decision::Refuse(reason)), Decision::Run);
+    assert_eq!(
+        logged(),
+        ["From chat: the agent's push ran with no confirm"]
+    );
+    crate::code_agent::bind(&config, id, false);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// AC-3: explore, review and worktree helpers are open to an attached chat
 /// and its helpers; a plain chat still can't start them.
 #[test]
@@ -229,11 +264,14 @@ fn an_attached_chat_hands_merges_into_main_to_the_person() {
         guard(id, &work, "git merge feature-x"),
         Decision::Refuse(nyx_code::chat_merge::onto("main"))
     );
-    // A helper's work landing on main waits for the person too.
-    assert_eq!(
-        code_guard::apply(id, "merge_work", "{}", &work, None, Decision::Run),
-        Decision::Refuse(nyx_code::chat_merge::onto("main"))
-    );
+    // A helper's work only writes uncommitted files, so it lands on main too.
+    for tool in ["merge_work", "merge_subagent_work"] {
+        assert_eq!(
+            code_guard::apply(id, tool, "{}", &work, None, Decision::Run),
+            Decision::Run,
+            "{tool}"
+        );
+    }
     git(&work, &["checkout", "-q", "feature-x"]);
     assert_eq!(guard(id, &work, "git merge main"), Decision::Run);
     assert_eq!(

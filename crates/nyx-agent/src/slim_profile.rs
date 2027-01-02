@@ -6,7 +6,8 @@
 //! - keeps only `vstack` skills (`<code_skills>`) matching intent or file paths,
 //! - keeps only `<agents>` (`AGENTS.md` / `CLAUDE.md`) sections matching intent or file paths
 //!   and defers the rest to [`crate::prompt::NestedAgents`] for just-in-time loading,
-//! - filters tool schemas down to coding tools unless a connector or picture ask matches.
+//! - scales with the model: a strong one keeps more of the project's rules,
+//! - filters tool schemas down to coding tools only where tools can't be loaded.
 //!
 //! Online turns keep the full prompt untouched. The local-only toggles only keep
 //! routing on device; the prompt profile follows the routed model.
@@ -37,8 +38,13 @@ pub enum ModelSizeProfile {
     Large,
 }
 
-/// Select the prompt profile from the routed model identifier.
+/// Select the prompt profile from the routed model identifier: by its
+/// capability record when it has one, else by its size.
 pub fn pick_model_size_profile(model: &str) -> ModelSizeProfile {
+    if let Some(ability) = crate::local_harness::catalog_ability(model) {
+        let t = nyx_core::local_facts::routing::current().thresholds();
+        return ability.profile(u64::MAX, &t);
+    }
     let low = model.trim().to_ascii_lowercase();
     let is_local_hint = crate::route::local::is_local(model)
         || [
@@ -58,6 +64,66 @@ pub fn pick_model_size_profile(model: &str) -> ModelSizeProfile {
     } else {
         ModelSizeProfile::Small
     }
+}
+
+/// The profile `id`'s coding prompt takes for `model` in a window of
+/// `n_ctx`. `serving` is true once the model that answers is loaded; before
+/// that, the profile that chat last settled on holds.
+pub(crate) fn session_profile(
+    id: &str,
+    model: &str,
+    n_ctx: u64,
+    serving: bool,
+) -> ModelSizeProfile {
+    use crate::local_harness::{ability, session, with_session};
+    if !serving
+        && crate::local_harness::catalog_ability(model).is_none()
+        && let Some(p) = session(id).and_then(|s| s.profile)
+    {
+        return p;
+    }
+    let Some(a) = ability(model, serving) else {
+        return pick_model_size_profile(model);
+    };
+    let t = nyx_core::local_facts::routing::current().thresholds();
+    let profile = a.profile(n_ctx, &t);
+    if serving && !id.is_empty() {
+        with_session(id, |s| s.profile = Some(profile));
+    }
+    profile
+}
+
+const EXAMPLES_HEAD: &str = "## Tool Examples";
+
+/// Example lines and the tools each one needs.
+const EXAMPLES: &[(&[&str], &str)] = &[
+    (
+        &["read_file", "search_replace", "run_terminal_command"],
+        "- \"fix src/lib.rs\" -> `read_file`, `search_replace`, then test with `run_terminal_command`",
+    ),
+    (
+        &["tool_search", "load_tool_schema"],
+        "- a tool you need is missing -> `tool_search`, then `load_tool_schema` with its name",
+    ),
+    (
+        &["grep", "read_file"],
+        "- \"where is parse_line used\" -> `grep`, then `read_file`",
+    ),
+];
+
+/// Terse tool examples for a small model, naming only tools in `present`.
+/// Empty when none of the examples fits.
+pub(crate) fn tool_examples(present: &[&str]) -> String {
+    let lines: Vec<&str> = EXAMPLES
+        .iter()
+        .filter(|(needs, _)| needs.iter().all(|n| present.contains(n)))
+        .map(|(_, line)| *line)
+        .take(2)
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("{EXAMPLES_HEAD}\n{}", lines.join("\n"))
 }
 
 /// Terse 2-example intent & tool-calling block for small local models.
@@ -628,6 +694,19 @@ fn trim_identity_board_note(text: &str, sig: &AskSignals) -> String {
 /// Apply the intent/path-matched slim local profile to the first system message.
 /// Idempotent: calling twice yields identical system text.
 pub(crate) fn apply_slim_local_profile(input: &mut [InputItem], ask: &str) -> SlimReport {
+    slim_to(input, ask, ModelSizeProfile::Small)
+}
+
+/// The most tokens of project rules a profile keeps whole.
+fn whole_agents_cap(profile: ModelSizeProfile) -> u64 {
+    match profile {
+        ModelSizeProfile::Small => 0,
+        ModelSizeProfile::Mid => 1_500,
+        ModelSizeProfile::Large => 6_000,
+    }
+}
+
+fn slim_to(input: &mut [InputItem], ask: &str, profile: ModelSizeProfile) -> SlimReport {
     let mut report = SlimReport {
         before_tokens: crate::compact::estimate_input_tokens(input),
         ..SlimReport::default()
@@ -651,7 +730,9 @@ pub(crate) fn apply_slim_local_profile(input: &mut [InputItem], ask: &str) -> Sl
             };
             let mut out = text.clone();
             // 1. Core template -> lean template.
-            if let Some(rest) = out.strip_prefix(full_trim) {
+            if profile != ModelSizeProfile::Large
+                && let Some(rest) = out.strip_prefix(full_trim)
+            {
                 out = format!("{lean_trim}{rest}");
             }
             // 2. Cabin Hangout/game-goal rules -> compact coding safety/host rules.
@@ -679,7 +760,12 @@ pub(crate) fn apply_slim_local_profile(input: &mut [InputItem], ask: &str) -> Sl
             }
 
             // 4. `<agents>` -> matched sections only; remainder deferred to NestedAgents.
-            if let Some((s, e)) = extract_tag_span(&out, AGENTS_OPEN, AGENTS_CLOSE) {
+            if let Some((s, e)) =
+                extract_tag_span(&out, AGENTS_OPEN, AGENTS_CLOSE).filter(|&(s, e)| {
+                    let cap = whole_agents_cap(profile);
+                    cap == 0 || crate::tokens::estimate_tokens(&out[s..e]) > cap
+                })
+            {
                 let (slim_agents, matched_secs, deferred_secs) =
                     slim_agents_block(&out[s..e], &sig);
                 out.replace_range(s..e, &slim_agents);
@@ -715,13 +801,29 @@ pub(crate) fn filter_tools(tools: &mut Vec<Value>, conversation_id: &str, ask: &
 
 /// Apply the intent/path-matched slim local profile, appending terse tool examples
 /// when [`ModelSizeProfile::Small`] is selected for `model`.
+#[cfg(test)]
 pub(crate) fn apply_slim_local_profile_for_model(
     input: &mut [InputItem],
     ask: &str,
     model: &str,
 ) -> SlimReport {
-    let mut report = apply_slim_local_profile(input, ask);
-    if pick_model_size_profile(model) == ModelSizeProfile::Small {
+    apply_profile(
+        input,
+        ask,
+        pick_model_size_profile(model),
+        &tool_examples(crate::tools::coding::CODING_TOOLS),
+    )
+}
+
+/// Apply `profile`, appending `examples` when it is [`ModelSizeProfile::Small`].
+pub(crate) fn apply_profile(
+    input: &mut [InputItem],
+    ask: &str,
+    profile: ModelSizeProfile,
+    examples: &str,
+) -> SlimReport {
+    let mut report = slim_to(input, ask, profile);
+    if profile == ModelSizeProfile::Small && !examples.is_empty() {
         for item in input.iter_mut() {
             let InputItem::Message { role, content } = item else {
                 continue;
@@ -730,9 +832,9 @@ pub(crate) fn apply_slim_local_profile_for_model(
                 continue;
             }
             if let Some(ContentPart::InputText(text)) = content.first_mut() {
-                if !text.contains("## Tool Examples") {
+                if !text.contains(EXAMPLES_HEAD) {
                     text.push_str("\n\n");
-                    text.push_str(SMALL_TOOL_EXAMPLES);
+                    text.push_str(examples);
                 }
             }
             break;
@@ -754,7 +856,7 @@ pub(crate) fn apply_coding_prompt(
     context_length: u64,
 ) {
     apply_session_prompt(
-        "",
+        ("", &tests::GATE),
         wire,
         nested,
         workspace,
@@ -766,7 +868,7 @@ pub(crate) fn apply_coding_prompt(
 
 /// The lean coding prompt, with `id`'s prefix held steady across turns.
 pub(crate) fn apply_session_prompt(
-    id: &str,
+    (id, gate): (&str, &crate::gate::Gate),
     wire: &mut [InputItem],
     nested: &mut crate::prompt::NestedAgents,
     workspace: &Path,
@@ -775,7 +877,23 @@ pub(crate) fn apply_session_prompt(
     context_length: u64,
 ) {
     if should_apply(model) {
-        let report = crate::local_harness::prefix::slim(id, wire, user_text, model);
+        let profile = session_profile(id, model, context_length, false);
+        let examples = || {
+            let open = crate::tools::coding::opens(id, model)
+                && !crate::run::has_job_tool_set(id)
+                && crate::subagent::fork_tools(id).is_none();
+            let set = crate::tools::coding::tool_set();
+            let tools = crate::tools::schemas_for_job(gate, &set);
+            let mut present: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+            if open {
+                present.extend([
+                    crate::tools::registry::TOOL_SEARCH,
+                    crate::tools::registry::LOAD_TOOL_SCHEMA,
+                ]);
+            }
+            tool_examples(&present)
+        };
+        let report = crate::local_harness::prefix::slim(id, wire, user_text, profile, &examples);
         nested.defer_sections(report.deferred_agents);
     } else {
         crate::tools::coding::apply_lean_prompt(wire);
@@ -808,6 +926,13 @@ pub(crate) fn coding_tools(gate: &crate::gate::Gate, turn: &(&str, &str, &str)) 
 mod tests {
     use super::*;
     use crate::code_panel::{save_settings, PanelSettings, TestSessionScope};
+
+    pub(super) const GATE: crate::gate::Gate = crate::gate::Gate {
+        mode: crate::gate::PermMode::Always,
+        readonly_session: false,
+        attended: true,
+        desktop: false,
+    };
 
     fn fake_code_skills_block() -> String {
         let mut out = String::from(
@@ -1026,10 +1151,10 @@ Push with `git push origin <branch>` on its own.",
             system_text(&wire)
         };
 
-        // AC-1 + AC-4: Local only, on-device step, NVIDIA Nemotron-Labs Cascade-3 30B-A3B.
+        // AC-1 + AC-4: Local only, on-device step, Qwen3-Coder 30B-A3B.
         let local = {
             let _on_device = crate::route::live::StepOnDeviceForTests::set(true);
-            build("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m")
+            build("qwen3-coder-30b-a3b-instruct-q4_k_m")
         };
         assert!(local.contains("## Tool Examples"), "{local}");
         assert!(local.contains(SLIM_SKILLS_MARKER));
@@ -1067,7 +1192,7 @@ Push with `git push origin <branch>` on its own.",
             }];
             let mut nested = crate::prompt::NestedAgents::new(&ws);
             apply_session_prompt(
-                "slim-steady",
+                ("slim-steady", &GATE),
                 &mut wire,
                 &mut nested,
                 &ws,
@@ -1075,7 +1200,13 @@ Push with `git push origin <branch>` on its own.",
                 ask,
                 32_768,
             );
-            crate::local_harness::prefix::slim("slim-steady", &mut wire, ask, model);
+            crate::local_harness::prefix::slim(
+                "slim-steady",
+                &mut wire,
+                ask,
+                ModelSizeProfile::Small,
+                &|| tool_examples(crate::tools::coding::CODING_TOOLS),
+            );
             crate::local_harness::prefix::split(&system_text(&wire))
         };
         let (a, ca) = turn("bump the version for a release to main", "1");

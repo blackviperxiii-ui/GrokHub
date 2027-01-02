@@ -11,10 +11,12 @@
 //! **Clean up.** A row dropped without a successor is removed with everything
 //! it left (files, shards, parts, partial downloads, cached speed and tuning
 //! records, the installed record) once nothing uses it: not what Auto runs or
-//! routes to, and not a loaded session. Files a user added themselves are
+//! routes to, not pinned and not a loaded session. A pin follows the
+//! successor. Files a user added themselves are
 //! never in the list, so they are never touched.
 //!
-//! Adopting a catalog only writes the list ([`record`]); [`run`] works it
+//! Adopting a catalog, or starting with a newer built-in one than last time
+//! ([`note_catalog`]), only writes the list ([`record`]); [`run`] works it
 //! through, every hour, so a download that failed or a model in use is tried
 //! again later, also after a restart. Each result is a one-line notice.
 
@@ -31,6 +33,8 @@ use crate::model_download::{self as md, Control, Fetch, Outcome};
 pub const LEDGER_FILE: &str = "local/retired_models.json";
 /// The last results, shown in the model library.
 pub const NOTICES_FILE: &str = "local/model_notices.json";
+/// The catalog this PC last saw, to compare with at the next start.
+pub const SEEN_FILE: &str = "local/seen_catalog.json";
 const STAGING: &str = ".replacing";
 const VERIFIED: &str = ".verified";
 const NOTICES_KEPT: usize = 20;
@@ -119,6 +123,18 @@ pub trait Env {
     fn online(&self) -> bool;
 }
 
+/// Whether a saved catalog is waiting for the next start. [`run`] should
+/// wait too: this process still looks for the files of the catalog it
+/// started with.
+pub fn waits_for_restart(config_dir: &Path) -> bool {
+    crate::catalog_update::saved_models(config_dir)
+        .is_some_and(|saved| differs(crate::local_setup::local_models(), saved))
+}
+
+fn differs(running: &[LocalModel], saved: &[LocalModel]) -> bool {
+    !retire(running, saved).is_empty() || !retire(saved, running).is_empty()
+}
+
 /// The rows that will be in use: the saved catalog's when one applies (it
 /// takes over at the next start), else the running catalog's.
 fn live_rows(config_dir: &Path) -> &'static [LocalModel] {
@@ -160,15 +176,142 @@ fn signature(m: &LocalModel) -> String {
     )
 }
 
-impl Retired {
-    fn of(m: &LocalModel, replaced_by: Option<&str>) -> Self {
+/// What comparing two catalogs needs to know about one row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Seen {
+    id: String,
+    name: String,
+    kind: String,
+    folder: Folder,
+    repo: String,
+    file: String,
+    quant: String,
+    files: Vec<String>,
+    signature: String,
+}
+
+impl Seen {
+    fn of(m: &LocalModel) -> Self {
         Self {
             id: m.id.into(),
             name: m.name.into(),
+            kind: format!("{:?}", m.kind),
             folder: Folder::of(m.kind),
+            repo: m.repo.into(),
+            file: m.file.into(),
+            quant: m.quant.into(),
             files: files_of(m),
+            signature: signature(m),
+        }
+    }
+}
+
+fn seen_rows(rows: &[LocalModel]) -> Vec<Seen> {
+    rows.iter().map(Seen::of).collect()
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SeenCatalog {
+    version: u32,
+    rows: Vec<Seen>,
+}
+
+/// At start: list what changed since the catalog this PC last saw, so a
+/// catalog that came with an app update replaces and cleans up too. The
+/// first start only remembers. Going back to an older catalog (another
+/// update channel, a rolled-back app) retires nothing.
+pub fn note_catalog(config_dir: &Path, version: u32, rows: &[LocalModel]) {
+    if rows.is_empty() {
+        return;
+    }
+    let path = config_dir.join(SEEN_FILE);
+    let before: SeenCatalog = read(&path);
+    let now = SeenCatalog {
+        version,
+        rows: seen_rows(rows),
+    };
+    if before == now {
+        return;
+    }
+    if !before.rows.is_empty() && version >= before.version {
+        record(config_dir, retire_seen(&before.rows, &now.rows));
+    }
+    write(&path, &now);
+}
+
+/// [`adopt`](crate::catalog_update::adopt) listed the changes itself.
+pub(crate) fn remember_catalog(config_dir: &Path, version: u32, rows: &[LocalModel]) {
+    if !rows.is_empty() {
+        let now = SeenCatalog {
+            version,
+            rows: seen_rows(rows),
+        };
+        write(&config_dir.join(SEEN_FILE), &now);
+    }
+}
+
+/// The chat models on the list whose files are all still in one of `dirs`,
+/// each with the file to load. They keep working until [`run`] is done with
+/// them.
+pub fn stand_ins(config_dir: &Path, dirs: &[PathBuf]) -> Vec<(Retired, PathBuf)> {
+    pending(config_dir)
+        .into_iter()
+        .filter(|e| e.folder == Folder::Models)
+        .filter(|e| {
+            let id = e.replaced_by.as_deref().unwrap_or(&e.id);
+            crate::local_setup::model_by_id(id).is_none_or(LocalModel::is_chat)
+        })
+        .filter(|e| e.files.iter().all(|f| valid_rel_file(f)))
+        .filter_map(|e| {
+            let first = e.files.first()?;
+            let dir = dirs
+                .iter()
+                .find(|d| e.files.iter().all(|f| d.join(f).is_file()))?;
+            let path = dir.join(first);
+            Some((e, path))
+        })
+        .collect()
+}
+
+impl Seen {
+    fn retired(&self, replaced_by: Option<&str>) -> Retired {
+        let m = self;
+        Retired {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            folder: m.folder,
+            files: m.files.clone(),
             replaced_by: replaced_by.map(String::from),
             told: false,
+        }
+    }
+}
+
+impl Retired {
+    #[cfg(test)]
+    fn of(m: &LocalModel, replaced_by: Option<&str>) -> Self {
+        Seen::of(m).retired(replaced_by)
+    }
+
+    /// Whether the pin `pin` (a catalog id, or a path or file name) names
+    /// this model in one of `dirs`.
+    pub fn pinned_by(&self, pin: &str, dirs: &[PathBuf]) -> bool {
+        let pin = pin.trim();
+        let bare = pin.strip_prefix("local:").unwrap_or(pin);
+        if bare.is_empty() || self.folder != Folder::Models {
+            return false;
+        }
+        if bare == self.id {
+            return true;
+        }
+        let Some(first) = self.files.first() else {
+            return false;
+        };
+        let path = Path::new(bare);
+        if path.parent().is_some_and(|d| !d.as_os_str().is_empty()) {
+            dirs.iter().any(|d| d.join(first) == path)
+        } else {
+            path.file_name() == Path::new(first).file_name()
         }
     }
 }
@@ -176,11 +319,7 @@ impl Retired {
 /// The new row that takes over from the dropped `old`: a row not in the old
 /// catalog, of the same kind, from the same repo, file or name. The same
 /// quantization wins, then the same file.
-fn successor<'a>(
-    old: &LocalModel,
-    new: &'a [LocalModel],
-    old_ids: &BTreeSet<&str>,
-) -> Option<&'a LocalModel> {
+fn successor<'a>(old: &Seen, new: &'a [Seen], old_ids: &BTreeSet<&str>) -> Option<&'a Seen> {
     // Catalog replacements can change both publisher and family. Keep the
     // installed predecessor until its exact successor has downloaded safely.
     if old.id == "qwen3-coder-30b-a3b-q4_k_m"
@@ -190,10 +329,10 @@ fn successor<'a>(
     {
         return Some(row);
     }
-    let mut found: Vec<&LocalModel> = new
+    let mut found: Vec<&Seen> = new
         .iter()
         .filter(|n| {
-            !old_ids.contains(n.id)
+            !old_ids.contains(n.id.as_str())
                 && n.kind == old.kind
                 && (n.repo == old.repo || n.file == old.file || n.name == old.name)
         })
@@ -204,12 +343,16 @@ fn successor<'a>(
 
 /// Every row of `old` that `new` changed or dropped.
 pub fn retire(old: &[LocalModel], new: &[LocalModel]) -> Vec<Retired> {
-    let old_ids: BTreeSet<&str> = old.iter().map(|m| m.id).collect();
+    retire_seen(&seen_rows(old), &seen_rows(new))
+}
+
+fn retire_seen(old: &[Seen], new: &[Seen]) -> Vec<Retired> {
+    let old_ids: BTreeSet<&str> = old.iter().map(|m| m.id.as_str()).collect();
     old.iter()
         .filter_map(|o| match new.iter().find(|n| n.id == o.id) {
-            Some(n) if signature(n) == signature(o) => None,
-            Some(n) => Some(Retired::of(o, Some(n.id))),
-            None => Some(Retired::of(o, successor(o, new, &old_ids).map(|n| n.id))),
+            Some(n) if n.signature == o.signature => None,
+            Some(n) => Some(o.retired(Some(&n.id))),
+            None => Some(o.retired(successor(o, new, &old_ids).map(|n| n.id.as_str()))),
         })
         .collect()
 }
@@ -332,6 +475,28 @@ fn own_paths(config_dir: &Path) -> BTreeSet<PathBuf> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The model pinned in Settings, as written there.
+fn pinned(config_dir: &Path) -> Option<String> {
+    let v = read_object(&config_dir.join("local_ai.json"))?;
+    let pin = v.get("preferredModel")?.as_str()?.trim();
+    (!pin.is_empty()).then(|| pin.to_string())
+}
+
+/// Move a pin on `e` to its successor `new`.
+fn carry_pin(config_dir: &Path, dirs: &Dirs, e: &Retired, new: &LocalModel) {
+    let Some(pin) = pinned(config_dir) else {
+        return;
+    };
+    if !new.is_chat() || pin == new.id || !e.pinned_by(&pin, &dirs.of(e.folder)) {
+        return;
+    }
+    let path = config_dir.join("local_ai.json");
+    if let Some(mut v) = read_object(&path) {
+        v["preferredModel"] = new.id.into();
+        write(&path, &v);
+    }
 }
 
 fn part_of(fin: &Path) -> PathBuf {
@@ -460,7 +625,9 @@ fn clean_up(config_dir: &Path, dirs: &Dirs, env: &dyn Env, e: &Retired) -> Step 
         .flat_map(|d| e.files.iter().map(move |f| d.join(f)))
         .filter(|p| p.exists())
         .collect();
-    if env.in_use(&finals) {
+    let kept_pin = !finals.is_empty()
+        && pinned(config_dir).is_some_and(|pin| e.pinned_by(&pin, &dirs.of(e.folder)));
+    if kept_pin || env.in_use(&finals) {
         return Step::Keep(None);
     }
     let own = own_paths(config_dir);
@@ -521,6 +688,7 @@ fn replace(config_dir: &Path, dirs: &Dirs, env: &dyn Env, e: &Retired, new_id: &
         })
         .collect();
     if installed.is_empty() {
+        carry_pin(config_dir, dirs, e, new);
         let wanted = files_of(new);
         let gone: Vec<String> = e
             .files
@@ -612,6 +780,7 @@ fn replace(config_dir: &Path, dirs: &Dirs, env: &dyn Env, e: &Retired, new_id: &
         {
             return failed(e, new, &err);
         }
+        carry_pin(config_dir, dirs, e, new);
         let gone: Vec<String> = e
             .files
             .iter()

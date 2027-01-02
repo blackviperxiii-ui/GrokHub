@@ -252,8 +252,8 @@ mod tests {
                 && !sh.contains("ydotoold")
                 && sh.contains("alsa-utils")
                 && sh.contains("disable grokhub.service")
-                && sh.contains("enable --now nyx-hub.service"),
-            "clone install must skip grim/ydotool sidecars, turn off the old cabin unit and enable the hub: {sh}"
+                && sh.contains("disable --now nyx-hub.service"),
+            "clone install must skip grim/ydotool sidecars, turn off the old cabin and hub units: {sh}"
         );
         assert!(
             sh.contains(
@@ -340,6 +340,58 @@ mod tests {
         );
         assert!(lines.contains(&"MimeType=x-scheme-handler/nyx;x-scheme-handler/loadout;"));
         assert!(lines.contains(&"TryExec=nyx-agent"));
+    }
+
+    /// The app runs its own hub on the same port and state file, so the
+    /// installer turns off the standalone unit an earlier install enabled.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_sh_turns_off_the_standalone_hub_unit() {
+        use std::os::unix::fs::PermissionsExt;
+        let script = include_str!("../../../scripts/install.sh").replace("\r\n", "\n");
+        let start = script
+            .find("if command -v systemctl >/dev/null && ")
+            .expect("install.sh has a unit step");
+        let end = start + script[start..].find("\nfi\n").expect("end of unit step") + 4;
+        let home = std::env::temp_dir().join(format!("nyx-hub-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let stub = home.join("systemctl");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$HOME/calls\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail\nSYSTEM=0\n{}",
+                &script[start..end]
+            ))
+            .env("HOME", &home)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    home.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let calls = std::fs::read_to_string(home.join("calls")).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [
+                "--user daemon-reload",
+                "--user disable --now grokhub-hub.service",
+                "--user disable --now nyx-hub.service",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// KWin's ScreenShot2 check reads the caller's binary from procfs and

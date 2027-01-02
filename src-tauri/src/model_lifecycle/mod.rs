@@ -123,16 +123,19 @@ impl Env for App<'_> {
 }
 
 /// One pass over the models a catalog update changed or dropped. The notices
-/// are returned, and kept for the model library.
+/// are returned, and kept for the model library. A catalog saved for the
+/// next start waits for it, so the files match the catalog in use.
 pub fn run(config_dir: &Path, now_ms: u64) -> Vec<String> {
-    if ml::pending(config_dir).is_empty() {
+    if ml::pending(config_dir).is_empty() || ml::waits_for_restart(config_dir) {
         return Vec::new();
     }
     let app = App {
         config_dir,
         fetch: HfFetch,
     };
-    ml::run(config_dir, &dirs(config_dir), &app, now_ms)
+    let notices = ml::run(config_dir, &dirs(config_dir), &app, now_ms);
+    local_sidecar::clear_paths_cache();
+    notices
 }
 
 /// What the model library says about the last replacements and clean-ups.

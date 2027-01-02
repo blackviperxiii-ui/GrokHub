@@ -395,7 +395,7 @@ fn run_bench(config_dir: &Path) -> Result<MicroBench, String> {
         let id = autoconfig::catalog_model_for(&loaded.model)
             .ok_or("the loaded model isn't in the catalog")?
             .id;
-        if end.drafting {
+        if loaded.launch.as_ref().is_some_and(|l| l.draft.is_some()) {
             return Err("the loaded model runs a drafter".into());
         }
         let stop = || {

@@ -26,7 +26,7 @@ pub const DB_FILE: &str = "local/routing_telemetry.sqlite";
 pub const THRESHOLDS_FILE: &str = "local/route_thresholds.json";
 
 /// Current SQLite schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 /// Current JSON schema version for [`TunedThresholds`].
 pub const THRESHOLDS_VERSION: u32 = 1;
 
@@ -127,13 +127,48 @@ UPDATE routing_telemetry SET route_lane = route_target;
 PRAGMA user_version = 2;
 ";
 
+/// Turn outcomes, swap costs and fallback reasons. Every column is nullable,
+/// so rows from before read back empty.
+const SCHEMA_V3: &str = "
+ALTER TABLE routing_telemetry ADD COLUMN conversation_id TEXT;
+ALTER TABLE routing_telemetry ADD COLUMN turn_index INTEGER;
+ALTER TABLE routing_telemetry ADD COLUMN turn_success INTEGER;
+ALTER TABLE routing_telemetry ADD COLUMN resident_model_before TEXT;
+ALTER TABLE routing_telemetry ADD COLUMN swapped INTEGER;
+ALTER TABLE routing_telemetry ADD COLUMN swap_cost_ms INTEGER;
+ALTER TABLE routing_telemetry ADD COLUMN difficulty_score REAL;
+ALTER TABLE routing_telemetry ADD COLUMN knn_confidence REAL;
+ALTER TABLE routing_telemetry ADD COLUMN knn_confidence_calibrated REAL;
+ALTER TABLE routing_telemetry ADD COLUMN ctx_fill_pct REAL;
+ALTER TABLE routing_telemetry ADD COLUMN retry_count INTEGER;
+ALTER TABLE routing_telemetry ADD COLUMN user_correction INTEGER;
+ALTER TABLE routing_telemetry ADD COLUMN has_image INTEGER;
+ALTER TABLE routing_telemetry ADD COLUMN needs_tools INTEGER;
+ALTER TABLE routing_telemetry ADD COLUMN loop_detected INTEGER;
+ALTER TABLE routing_telemetry ADD COLUMN test_or_lint_passed INTEGER;
+ALTER TABLE routing_telemetry ADD COLUMN served_model TEXT;
+ALTER TABLE routing_telemetry ADD COLUMN routed_model TEXT;
+ALTER TABLE routing_telemetry ADD COLUMN fallback_reason TEXT;
+ALTER TABLE routing_telemetry ADD COLUMN local_tried TEXT;
+ALTER TABLE routing_telemetry ADD COLUMN task_level TEXT;
+ALTER TABLE routing_telemetry ADD COLUMN under_powered INTEGER;
+ALTER TABLE routing_telemetry ADD COLUMN active_ms INTEGER;
+CREATE INDEX idx_routing_telemetry_conv ON routing_telemetry(conversation_id, id);
+PRAGMA user_version = 3;
+";
+
 /// Every column [`decode_row`] reads, in its order.
 const COLUMNS: &str = "id, timestamp, hardware_tier, hardware_fingerprint, os_backend,
     task_class, route_target, route_stage, route_reason_code,
     was_warm, prompt_tokens, ttft_ms, tg_tps, tool_failures,
     auto_escalated, user_override, contention_state,
     route_lane, origin_lane, task_kind, model_id,
-    estimated_frontier_tokens_saved, estimated_cost_saved_usd, free_quota_band";
+    estimated_frontier_tokens_saved, estimated_cost_saved_usd, free_quota_band,
+    conversation_id, turn_index, turn_success, resident_model_before, swapped,
+    swap_cost_ms, difficulty_score, knn_confidence, knn_confidence_calibrated,
+    ctx_fill_pct, retry_count, user_correction, has_image, needs_tools, loop_detected,
+    test_or_lint_passed, served_model, routed_model, fallback_reason, local_tried,
+    task_level, under_powered, active_ms";
 
 /// Rows that say something about this computer's model. What the free cloud
 /// models got right or wrong tunes their own bar only.
@@ -381,6 +416,96 @@ fn sanitize_tps(v: Option<f64>) -> Option<f64> {
     v.filter(|x| x.is_finite() && *x > 0.0)
 }
 
+/// What schema v3 adds to a row. `None` is stored as NULL: the value wasn't
+/// known, or the row predates v3.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnDetail {
+    /// [`conversation_hash`] of the chat. Never the raw id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    /// Zero-based user turn in the chat. Every call of one turn shares it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_index: Option<u32>,
+    /// The call finished without an error or a local strike-out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_success: Option<bool>,
+    /// The local model loaded before the turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resident_model_before: Option<String>,
+    /// The call replaced one local model with another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swapped: Option<bool>,
+    /// Measured local load time. A cold start has a cost and no swap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_cost_ms: Option<u64>,
+    /// The router's difficulty, 0 to 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub difficulty_score: Option<f64>,
+    /// Weighted vote share of the top lane among the nearest neighbours.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knn_confidence: Option<f64>,
+    /// The same confidence after calibration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knn_confidence_calibrated: Option<f64>,
+    /// Context tokens over the model's window, in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_fill_pct: Option<f64>,
+    /// Retries and failovers in this turn so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_count: Option<u32>,
+    /// The user said this turn's answer was wrong.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_correction: Option<bool>,
+    /// The ask carries a picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_image: Option<bool>,
+    /// The call offered or planned tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_tools: Option<bool>,
+    /// The turn repeated itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_detected: Option<bool>,
+    /// Outcome of the tests or lint that ran after this call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_or_lint_passed: Option<bool>,
+    /// The model that answered. On this computer, the one really loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<String>,
+    /// The model the router first picked for the call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routed_model: Option<String>,
+    /// Why the call ran online: one of [`FALLBACK_CODES`], [`USER_CHOICE`],
+    /// or the router's own rule id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    /// Local models tried in this turn, in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_tried: Vec<String>,
+    /// `light`, `standard`, `heavy` or `extreme`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_level: Option<String>,
+    /// For a heavy turn with a capable local model installed: whether the
+    /// served model fell short.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub under_powered: Option<bool>,
+    /// Wall time of the call, load included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_ms: Option<u64>,
+}
+
+/// The stored form of a conversation id.
+pub fn conversation_hash(conversation_id: &str) -> String {
+    crate::skill::sha256_hex_bytes(format!("nyx-route-telemetry:v3:{conversation_id}").as_bytes())
+}
+
+/// Context used over the window, in percent. `None` when the window is unknown.
+pub fn ctx_fill_pct(tokens: u64, window: Option<u64>) -> Option<f64> {
+    window
+        .filter(|w| *w > 0)
+        .map(|w| tokens as f64 * 100.0 / w as f64)
+}
+
 /// One private, on-device routing telemetry event. Holds counts and labels
 /// only — never prompts, outputs, secrets, or personal data.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -414,6 +539,8 @@ pub struct TelemetryEvent {
     pub estimated_frontier_tokens_saved: u64,
     pub estimated_cost_saved_usd: f64,
     pub free_quota_band: Option<QuotaBand>,
+    #[serde(default)]
+    pub detail: TurnDetail,
 }
 
 /// A persisted row read back from `routing_telemetry`.
@@ -582,6 +709,74 @@ impl TelemetryStore {
         }
         tx.commit().map_err(err)?;
         Ok(())
+    }
+
+    /// Marks the newest row of one conversation as corrected by the user and
+    /// failed. Returns whether there was one.
+    pub fn mark_correction(&self, conversation_hash: &str) -> Result<bool, String> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE routing_telemetry SET user_correction = 1, turn_success = 0
+                 WHERE id = (SELECT MAX(id) FROM routing_telemetry WHERE conversation_id = ?1)",
+                [conversation_hash],
+            )
+            .map_err(err)?;
+        Ok(changed > 0)
+    }
+
+    /// Writes what happened after a turn's calls onto that turn's rows.
+    pub fn settle_turn(&mut self, settle: &TurnSettle) -> Result<(), String> {
+        const TURN: &str = "conversation_id = ?1 AND turn_index = ?2";
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let (conv, turn) = (&settle.conversation_id, i64::from(settle.turn_index));
+        let last = format!("id = (SELECT MAX(id) FROM routing_telemetry WHERE {TURN})");
+        let run = |set: &str, rows: &str| {
+            tx.execute(
+                &format!("UPDATE routing_telemetry SET {set} WHERE {rows}"),
+                params![conv, turn],
+            )
+            .map_err(err)
+        };
+        if settle.struck_out {
+            run(
+                "turn_success = 0",
+                &format!("{TURN} AND route_target = 'local'"),
+            )?;
+        }
+        if settle.loop_detected {
+            run("loop_detected = 1", &last)?;
+        }
+        if let Some(passed) = settle.test_or_lint_passed {
+            let set = format!("test_or_lint_passed = {}", i64::from(passed));
+            run(&set, &last)?;
+        }
+        tx.commit().map_err(err)
+    }
+
+    /// Rows of user turns written at or after `since_ms`, oldest first.
+    pub fn turns_since(&self, since_ms: u64) -> Result<Vec<StoredTelemetryRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {COLUMNS} FROM routing_telemetry
+                 WHERE timestamp >= ?1 AND conversation_id IS NOT NULL AND turn_index IS NOT NULL
+                 ORDER BY id"
+            ))
+            .map_err(err)?;
+        stmt.query_map([i64::try_from(since_ms).unwrap_or(i64::MAX)], decode_row)
+            .map_err(err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err)
+    }
+
+    /// The routing report over the `days` before `now_ms`.
+    pub fn report(&self, now_ms: u64, days: u64) -> Result<RouteReport, String> {
+        let since = now_ms.saturating_sub(days.saturating_mul(86_400_000));
+        Ok(RouteReport::of(&self.turns_since(since)?))
     }
 
     /// Returns the total number of stored telemetry rows.
@@ -882,9 +1077,33 @@ fn migrate(conn: &mut Connection) -> Result<(), String> {
         if current < 2 {
             tx.execute_batch(SCHEMA_V2).map_err(err)?;
         }
+        if current < 3 {
+            tx.execute_batch(SCHEMA_V3).map_err(err)?;
+        }
         tx.commit().map_err(err)?;
     }
     Ok(())
+}
+
+fn label(v: &Option<String>, max_len: usize) -> Option<String> {
+    v.as_deref()
+        .map(|s| normalize_label(s, "", max_len))
+        .filter(|s| !s.is_empty())
+}
+
+fn unit(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0))
+}
+
+/// Model ids joined by commas, which [`normalize_label`] never keeps.
+fn model_list(models: &[String]) -> Option<String> {
+    let ids: Vec<String> = models
+        .iter()
+        .map(|m| normalize_label(m, "", 96))
+        .filter(|m| !m.is_empty())
+        .take(8)
+        .collect();
+    (!ids.is_empty()).then(|| ids.join(","))
 }
 
 fn insert_with(conn: &Connection, event: &TelemetryEvent) -> Result<i64, String> {
@@ -897,6 +1116,7 @@ fn insert_with(conn: &Connection, event: &TelemetryEvent) -> Result<i64, String>
     let tg_tps = sanitize_tps(event.tg_tps);
     let tool_failures = i64::from(event.tool_failures);
     let user_override = event.user_override.map(UserOverride::as_str);
+    let d = &event.detail;
 
     conn.execute(
         "INSERT INTO routing_telemetry (
@@ -905,9 +1125,16 @@ fn insert_with(conn: &Connection, event: &TelemetryEvent) -> Result<i64, String>
              was_warm, prompt_tokens, ttft_ms, tg_tps, tool_failures,
              auto_escalated, user_override, contention_state,
              route_lane, origin_lane, task_kind, model_id,
-             estimated_frontier_tokens_saved, estimated_cost_saved_usd, free_quota_band
+             estimated_frontier_tokens_saved, estimated_cost_saved_usd, free_quota_band,
+             conversation_id, turn_index, turn_success, resident_model_before, swapped,
+             swap_cost_ms, difficulty_score, knn_confidence, knn_confidence_calibrated,
+             ctx_fill_pct, retry_count, user_correction, has_image, needs_tools,
+             loop_detected, test_or_lint_passed, served_model, routed_model,
+             fallback_reason, local_tried, task_level, under_powered, active_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                   ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                   ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                   ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37,
+                   ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)",
         params![
             event.timestamp,
             i64::from(event.hardware_tier.level()),
@@ -936,6 +1163,29 @@ fn insert_with(conn: &Connection, event: &TelemetryEvent) -> Result<i64, String>
                 0.0
             },
             event.free_quota_band.map(QuotaBand::as_str),
+            label(&d.conversation_id, 64),
+            d.turn_index.map(i64::from),
+            d.turn_success.map(i64::from),
+            label(&d.resident_model_before, 96),
+            d.swapped.map(i64::from),
+            d.swap_cost_ms.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+            unit(d.difficulty_score),
+            unit(d.knn_confidence),
+            unit(d.knn_confidence_calibrated),
+            d.ctx_fill_pct.filter(|v| v.is_finite() && *v >= 0.0),
+            d.retry_count.map(i64::from),
+            d.user_correction.map(i64::from),
+            d.has_image.map(i64::from),
+            d.needs_tools.map(i64::from),
+            d.loop_detected.map(i64::from),
+            d.test_or_lint_passed.map(i64::from),
+            label(&d.served_model, 96),
+            label(&d.routed_model, 96),
+            label(&d.fallback_reason, 64),
+            model_list(&d.local_tried),
+            label(&d.task_level, 16),
+            d.under_powered.map(i64::from),
+            d.active_ms.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
         ],
     )
     .map_err(err)?;
@@ -1014,7 +1264,47 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTelemetryRow> {
             estimated_frontier_tokens_saved: u64::try_from(tokens_saved).unwrap_or(0),
             estimated_cost_saved_usd: r.get(22)?,
             free_quota_band,
+            detail: decode_detail(r)?,
         },
+    })
+}
+
+fn decode_detail(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnDetail> {
+    Ok(TurnDetail {
+        conversation_id: r.get(24)?,
+        turn_index: r
+            .get::<_, Option<i64>>(25)?
+            .and_then(|v| u32::try_from(v).ok()),
+        turn_success: r.get::<_, Option<i64>>(26)?.map(|v| v != 0),
+        resident_model_before: r.get(27)?,
+        swapped: r.get::<_, Option<i64>>(28)?.map(|v| v != 0),
+        swap_cost_ms: r
+            .get::<_, Option<i64>>(29)?
+            .and_then(|v| u64::try_from(v).ok()),
+        difficulty_score: r.get(30)?,
+        knn_confidence: r.get(31)?,
+        knn_confidence_calibrated: r.get(32)?,
+        ctx_fill_pct: r.get(33)?,
+        retry_count: r
+            .get::<_, Option<i64>>(34)?
+            .and_then(|v| u32::try_from(v).ok()),
+        user_correction: r.get::<_, Option<i64>>(35)?.map(|v| v != 0),
+        has_image: r.get::<_, Option<i64>>(36)?.map(|v| v != 0),
+        needs_tools: r.get::<_, Option<i64>>(37)?.map(|v| v != 0),
+        loop_detected: r.get::<_, Option<i64>>(38)?.map(|v| v != 0),
+        test_or_lint_passed: r.get::<_, Option<i64>>(39)?.map(|v| v != 0),
+        served_model: r.get(40)?,
+        routed_model: r.get(41)?,
+        fallback_reason: r.get(42)?,
+        local_tried: r
+            .get::<_, Option<String>>(43)?
+            .map(|s| s.split(',').map(str::to_string).collect())
+            .unwrap_or_default(),
+        task_level: r.get(44)?,
+        under_powered: r.get::<_, Option<i64>>(45)?.map(|v| v != 0),
+        active_ms: r
+            .get::<_, Option<i64>>(46)?
+            .and_then(|v| u64::try_from(v).ok()),
     })
 }
 
@@ -1023,6 +1313,25 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTelemetryRow> {
 pub type BatchCallback = Arc<dyn Fn(u64) + Send + Sync>;
 
 const PENDING_TURNS_CAP: usize = 256;
+
+/// A change to rows already written.
+enum Amend {
+    Correction(String),
+    Settle(TurnSettle),
+}
+
+/// What became known about a turn after its calls were written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnSettle {
+    /// [`conversation_hash`] of the chat.
+    pub conversation_id: String,
+    pub turn_index: u32,
+    /// A local model struck out: every local row of the turn failed.
+    pub struck_out: bool,
+    /// Tests or lint that ran after the turn's newest call.
+    pub test_or_lint_passed: Option<bool>,
+    pub loop_detected: bool,
+}
 
 enum WriteCmd {
     Record {
@@ -1033,6 +1342,7 @@ enum WriteCmd {
         turn_key: String,
         succeeded: bool,
     },
+    Amend(Amend),
     Prune {
         now_ms: u64,
     },
@@ -1164,6 +1474,23 @@ impl AsyncTelemetryWriter {
                                     }
                                 }
                             }
+                            WriteCmd::Amend(amend) => {
+                                flush_record_batch(
+                                    &mut store,
+                                    &mut batch,
+                                    &mut pending,
+                                    &mut pending_order,
+                                    &mut written,
+                                    &mut since_prune,
+                                    &on_batch,
+                                );
+                                let _ = match amend {
+                                    Amend::Correction(hash) => {
+                                        store.mark_correction(&hash).map(|_| ())
+                                    }
+                                    Amend::Settle(settle) => store.settle_turn(&settle),
+                                };
+                            }
                             WriteCmd::Prune { now_ms } => {
                                 flush_record_batch(
                                     &mut store,
@@ -1254,6 +1581,27 @@ impl AsyncTelemetryWriter {
             turn_key,
             succeeded,
         }) {
+            Ok(()) => true,
+            Err(_) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Queues [`TelemetryStore::mark_correction`] behind every insert queued
+    /// so far. Takes the [`conversation_hash`].
+    pub fn mark_correction(&self, conversation_hash: String) -> bool {
+        self.amend(Amend::Correction(conversation_hash))
+    }
+
+    /// Queues [`TelemetryStore::settle_turn`] behind earlier inserts.
+    pub fn settle_turn(&self, settle: TurnSettle) -> bool {
+        self.amend(Amend::Settle(settle))
+    }
+
+    fn amend(&self, amend: Amend) -> bool {
+        match self.tx.try_send(WriteCmd::Amend(amend)) {
             Ok(()) => true,
             Err(_) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1700,6 +2048,181 @@ pub fn run_tuner_if_due(
         store.set_meta_u64(META_LAST_REPROBE_AT_MS, now_ms)?;
     }
     Ok(Some(outcome))
+}
+
+/// Reasons that justify an automatic online route.
+pub const FALLBACK_CODES: [&str; 6] = [
+    "missing_capability",
+    "beyond_local",
+    "local_exhausted",
+    "context_exceeded",
+    "local_unavailable",
+    "hardware_busy",
+];
+/// The user placed the turn online. Left out of the fallback rate.
+pub const USER_CHOICE: &str = "user_choice";
+/// A return to the model left at the last switch is a bounce within this
+/// many turns.
+pub const BOUNCE_WINDOW: usize = 5;
+/// Days the live report covers.
+pub const REPORT_DAYS: u64 = 7;
+/// Local tiers that name no model: any local model matches them.
+const GENERIC_LOCAL: [&str; 2] = ["local:small", "local:tiny"];
+
+/// The fallback code one of `rules` ends in (`fallback:context_exceeded`).
+pub fn fallback_code<'a>(rules: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+    rules.into_iter().find_map(|rule| {
+        let code = rule.rsplit(':').next().unwrap_or(rule);
+        FALLBACK_CODES
+            .into_iter()
+            .chain([USER_CHOICE])
+            .find(|c| *c == code)
+    })
+}
+
+/// `count` out of `of`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rate {
+    pub count: u64,
+    pub of: u64,
+}
+
+impl Rate {
+    fn tally(&mut self, hit: bool) {
+        self.count += u64::from(hit);
+        self.of += 1;
+    }
+}
+
+impl std::fmt::Display for Rate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.of == 0 {
+            return write!(f, "n/a (0/0)");
+        }
+        let pct = self.count as f64 * 100.0 / self.of as f64;
+        write!(f, "{pct:.1}% ({}/{})", self.count, self.of)
+    }
+}
+
+/// Routing health over recorded user turns. A turn is judged by the call
+/// that ended it and the model its first call was routed to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteReport {
+    pub conversations: u64,
+    pub turns: u64,
+    pub switch_rate: Rate,
+    pub bounce_rate: Rate,
+    pub fallback_rate: Rate,
+    pub fallback_reasons: BTreeMap<String, u64>,
+    /// Fallbacks that carry one of [`FALLBACK_CODES`].
+    pub coded_fallbacks: Rate,
+    pub under_powered_rate: Rate,
+    pub mismatch_rate: Rate,
+    /// Load ms out of active ms.
+    pub swap_time_share: Rate,
+    pub success_rate: Rate,
+}
+
+impl RouteReport {
+    /// `rows` oldest first. Rows outside a user turn are skipped.
+    pub fn of(rows: &[StoredTelemetryRow]) -> Self {
+        let mut chats: BTreeMap<&str, Vec<(u32, Vec<&TelemetryEvent>)>> = BTreeMap::new();
+        for row in rows {
+            let d = &row.event.detail;
+            let (Some(chat), Some(index)) = (d.conversation_id.as_deref(), d.turn_index) else {
+                continue;
+            };
+            let turns = chats.entry(chat).or_default();
+            match turns.last_mut() {
+                Some((i, calls)) if *i == index => calls.push(&row.event),
+                _ => turns.push((index, vec![&row.event])),
+            }
+        }
+        let mut out = Self {
+            conversations: chats.len() as u64,
+            ..Self::default()
+        };
+        for turns in chats.values() {
+            let mut current: Option<&str> = None;
+            let mut left: Option<(&str, usize)> = None;
+            for (i, (_, calls)) in turns.iter().enumerate() {
+                let (first, last) = (calls[0], calls[calls.len() - 1]);
+                let served = last.detail.served_model.as_deref();
+                let (mut switched, mut bounced) = (false, false);
+                if let Some(model) = served {
+                    if let Some(prev) = current.filter(|p| *p != model) {
+                        switched = true;
+                        bounced = left.is_some_and(|(m, at)| m == model && i - at <= BOUNCE_WINDOW);
+                        left = Some((prev, i));
+                    }
+                    current = Some(model);
+                }
+                out.turns += 1;
+                out.switch_rate.tally(switched);
+                out.bounce_rate.tally(bounced);
+                out.success_rate
+                    .tally(last.detail.turn_success == Some(true));
+                for call in calls {
+                    out.swap_time_share.count += call.detail.swap_cost_ms.unwrap_or(0);
+                    out.swap_time_share.of += call.detail.active_ms.unwrap_or(0);
+                }
+                let reason = served
+                    .filter(|_| last.route_target == RouteTarget::Frontier)
+                    .map(|_| {
+                        last.detail
+                            .fallback_reason
+                            .as_deref()
+                            .unwrap_or("unspecified")
+                    });
+                if reason != Some(USER_CHOICE) {
+                    out.fallback_rate.tally(reason.is_some());
+                }
+                if let Some(reason) = reason.filter(|r| *r != USER_CHOICE) {
+                    *out.fallback_reasons.entry(reason.to_string()).or_insert(0) += 1;
+                    out.coded_fallbacks.tally(FALLBACK_CODES.contains(&reason));
+                }
+                let Some(served) = served else { continue };
+                if let Some(low) = last.detail.under_powered {
+                    out.under_powered_rate.tally(low);
+                }
+                if let Some(routed) = first.detail.routed_model.as_deref() {
+                    let generic =
+                        GENERIC_LOCAL.contains(&routed) && last.route_target == RouteTarget::Local;
+                    out.mismatch_rate.tally(routed != served && !generic);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for RouteReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "{} turns in {} conversations",
+            self.turns, self.conversations
+        )?;
+        for (name, rate) in [
+            ("Switch rate", self.switch_rate),
+            ("Bounce rate", self.bounce_rate),
+            ("Online fallback rate", self.fallback_rate),
+            ("Fallbacks with a code", self.coded_fallbacks),
+            ("Under-powered rate", self.under_powered_rate),
+            ("Decision mismatch", self.mismatch_rate),
+            ("Swap time share (ms)", self.swap_time_share),
+            ("Turn success", self.success_rate),
+        ] {
+            writeln!(f, "{name:<24}{rate}")?;
+        }
+        if !self.fallback_reasons.is_empty() {
+            writeln!(f, "Fallback reasons")?;
+            for (reason, n) in &self.fallback_reasons {
+                writeln!(f, "  {reason:<30}{n}")?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

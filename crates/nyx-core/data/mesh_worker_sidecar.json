@@ -1,40 +1,40 @@
 {
-  "version": "0.1.0-1",
+  "version": "0.1.0-2",
   "platforms": {
     "linux-x86_64": {
-      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-1/mesh-worker-linux-x86_64.tar.gz",
-      "size": 113971024,
-      "sha256": "f0ab7b6a0b61bf7be28fa3e9eb9afd7e774780f62c3c7e0ebd6501cec43634aa",
+      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-2/mesh-worker-linux-x86_64.tar.gz",
+      "size": 128912418,
+      "sha256": "c2db46392000c3cfd8bcfd915d8678deecc88962ed2db58cab07046b0bed7878",
       "format": "tar.gz"
     },
     "linux-aarch64": {
-      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-1/mesh-worker-linux-aarch64.tar.gz",
-      "size": 105341365,
-      "sha256": "e9fa70daa569566da2146b8c9cef31979cbd2cd18bad960821632935723e84e8",
+      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-2/mesh-worker-linux-aarch64.tar.gz",
+      "size": 119568743,
+      "sha256": "7d65300945457478fae990111cef301b62d9e08cc198d95f7b26b6d54975040e",
       "format": "tar.gz"
     },
     "windows-x86_64": {
-      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-1/mesh-worker-windows-x86_64.zip",
-      "size": 26764196,
-      "sha256": "3d6b6bfd4455c9ed2ea8a83e3d44689f75f1ca5f7728fd527d44b5a314d6cdda",
+      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-2/mesh-worker-windows-x86_64.zip",
+      "size": 30459461,
+      "sha256": "40a947b31a27c646014daa6e879567441c333d37347b57b5a4f5895f92679877",
       "format": "zip"
     },
     "windows-aarch64": {
-      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-1/mesh-worker-windows-aarch64.zip",
-      "size": 23658814,
-      "sha256": "dca7fdd543d01e777e35f29ef757c494feb88c688c396211e04230369111f3fb",
+      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-2/mesh-worker-windows-aarch64.zip",
+      "size": 27093859,
+      "sha256": "a26e411f812f3d0fa6ecd621389d2dca4536665a386093913b0721fc68c798be",
       "format": "zip"
     },
     "macos-aarch64": {
-      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-1/mesh-worker-macos-aarch64.tar.gz",
-      "size": 45350559,
-      "sha256": "1feadd1ece3784c5fc1be9fe2ecd3efbaadc5fc8c9b44e0a280a505a91d6e201",
+      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-2/mesh-worker-macos-aarch64.tar.gz",
+      "size": 58348704,
+      "sha256": "41cedd9f2fb3655430bc8334796cb6b6e9917c832229ee04dbf4cff07e6fd640",
       "format": "tar.gz"
     },
     "macos-x86_64": {
-      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-1/mesh-worker-macos-x86_64.tar.gz",
-      "size": 53895507,
-      "sha256": "106141b1c1a49d9a51245c7e194b8a7fc2c99858b61b152cee00d103e4014e63",
+      "url": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-2/mesh-worker-macos-x86_64.tar.gz",
+      "size": 67430717,
+      "sha256": "9c728aa821612c429539afb8f4d568bb7d5b8087d78053ea9d56c282777f744a",
       "format": "tar.gz"
     }
   }

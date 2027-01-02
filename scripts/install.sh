@@ -1063,7 +1063,9 @@ fi
 if command -v systemctl >/dev/null && [[ "$SYSTEM" -eq 0 ]]; then
   systemctl --user daemon-reload >/dev/null 2>&1 || true
   systemctl --user disable --now grokhub-hub.service >/dev/null 2>&1 || true
-  systemctl --user enable --now nyx-hub.service >/dev/null 2>&1 || true
+  # The app runs its own hub on the same port and state file. Earlier installs
+  # turned this unit on; `nyx-agent --install-fleet-service` replaces it.
+  systemctl --user disable --now nyx-hub.service >/dev/null 2>&1 || true
 fi
 
 move_cabin_login

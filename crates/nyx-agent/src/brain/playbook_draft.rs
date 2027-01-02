@@ -100,7 +100,7 @@ fn checked(config_dir: &Path, reply: &str) -> Result<Draft, String> {
         });
     };
     let id = pb::free_id(config_dir, &text::id_base(&found))?;
-    let file = text::with_id(&found, &id);
+    let file = with_priority(text::with_id(&found, &id));
     Ok(Draft {
         name: text::name_of(&file).unwrap_or(id),
         problem: pb::parse(&file)
@@ -108,6 +108,40 @@ fn checked(config_dir: &Path, reply: &str) -> Result<Draft, String> {
             .map(|e| text::plain_reason(&file, &e)),
         text: file,
     })
+}
+
+/// Gives a draft `priority = 1` unless it names one, so the person's own
+/// playbook wins a tie with a shipped one.
+fn with_priority(file: String) -> String {
+    let mut out = String::with_capacity(file.len() + 16);
+    let mut added = false;
+    let named = file
+        .lines()
+        .skip_while(|l| !is_applies_when(l))
+        .skip(1)
+        .take_while(|l| !l.trim_start().starts_with('['))
+        .any(|l| {
+            l.split_once('=')
+                .is_some_and(|(k, _)| k.trim() == "priority")
+        });
+    if named {
+        return file;
+    }
+    for line in file.split_inclusive('\n') {
+        out.push_str(line);
+        if !added && is_applies_when(line) {
+            if !line.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("priority = 1\n");
+            added = true;
+        }
+    }
+    out
+}
+
+fn is_applies_when(line: &str) -> bool {
+    line.split('#').next().unwrap_or_default().trim() == "[applies_when]"
 }
 
 #[cfg(test)]
@@ -214,6 +248,7 @@ name = "Delete installers older than a month"
         assert_eq!(
             made.text,
             TIDY.replace("id = \"files\"", "id = \"files-2\"")
+                .replace("[applies_when]\n", "[applies_when]\npriority = 1\n")
         );
         assert_eq!((made.name.as_str(), made.problem), ("Tidy downloads", None));
         assert_eq!(
@@ -228,6 +263,24 @@ name = "Delete installers older than a month"
         assert_eq!(problems, Vec::<String>::new());
         let shipped = all.iter().find(|l| l.playbook.id == "files").unwrap();
         assert_eq!(shipped.source, pb::Source::Shipped);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn a_saved_draft_beats_the_shipped_playbook_it_ties_with() {
+        let (cfg, _config) = scratch("priority");
+        let picked = || {
+            let (all, _) = pb::load(&cfg);
+            pb::pick(&all, "task", "files", "linux", "calm").map(|p| p.id.clone())
+        };
+        assert_eq!(picked().as_deref(), Some("files"));
+        let made = draft(&cfg, "Tidy", &CancelToken::new(), &Model::new(&[TIDY])).unwrap();
+        pb::save(&cfg, &made.text).unwrap();
+        assert_eq!(picked().as_deref(), Some("files-2"));
+
+        let own = TIDY.replace("[applies_when]\n", "[applies_when]\npriority = 5\n");
+        let made = draft(&cfg, "Tidy", &CancelToken::new(), &Model::new(&[&own])).unwrap();
+        assert_eq!(pb::parse(&made.text).unwrap().applies_when.priority, 5);
         let _ = std::fs::remove_dir_all(&cfg);
     }
 

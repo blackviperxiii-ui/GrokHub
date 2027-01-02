@@ -52,6 +52,7 @@
 
 mod access;
 mod approval;
+mod asked;
 pub(crate) mod at_rest;
 mod audit;
 mod backend;
@@ -75,6 +76,7 @@ mod mindcheck;
 pub mod post_turn;
 mod proactive;
 pub mod provenance;
+mod py_script;
 pub mod replay;
 pub mod safety_events;
 mod self_improve;
@@ -88,7 +90,7 @@ mod trail;
 pub mod weekly_review;
 
 pub use access::{always_does_not_imply_full, AccessMode};
-pub(crate) use approval::is_missing_consent;
+pub(crate) use approval::{decide_in_run, is_missing_consent, os_refusal};
 pub use approval::{
     always_keeps_access, apply_access, decide, decide_harness, GateOutcome, Step, APPROVAL_TTL,
 };

@@ -1,9 +1,25 @@
+use std::sync::atomic::AtomicUsize;
+
+use nyx_core::model_registry::store::{load_registry, save_registry};
+use nyx_core::model_registry::{Listing, ModelMeta, SourceKind};
+use nyx_core::route_telemetry::{Rate, StoredTelemetryRow};
+
 use super::*;
+use crate::client::{
+    ClientError, ContentPart, InputItem, ModelClient, ResponsesRequest, StreamEvent, TurnOutput,
+};
+use crate::route::ask::AskContext;
+use crate::route::chat_online_first_tests::{
+    non_holdout_session, setup_env, CountingLocalRt, HolderGuard,
+};
+use crate::route::hardware_profiler::PlanForTests;
 use crate::route::live::Decision;
+use crate::route::local::{ForceOn, PROVIDER_LOCAL};
 use crate::route::log::RouteRecord;
 use crate::route::route_mode::{self, RouteMode, TurnOverride};
 use crate::route::stages::{Reason, Side, Verdict};
 use crate::route::Route;
+use crate::route::{escalate, handoff, knn, ladder, live, local_sidecar, log};
 use nyx_core::hardware_tier::{EngineSupport, KvQuant, Pool};
 
 fn test_plan(tier: HardwareTier, fp: &str) -> HardwarePlan {
@@ -53,6 +69,7 @@ fn dummy_decision(provider: &str, model: &str) -> Decision {
         comparison: None,
         placed: None,
         casual: false,
+        capture: None,
     }
 }
 
@@ -321,6 +338,7 @@ fn maybe_tune_updates_threshold_and_requests_reprobe_on_tps_drop() {
             estimated_frontier_tokens_saved: 0,
             estimated_cost_saved_usd: 0.0,
             free_quota_band: None,
+            detail: Default::default(),
         };
         store.insert(&ev).unwrap();
     }
@@ -377,6 +395,7 @@ fn persisted_telemetry_finalizes_savings_for_tracked_turns_and_preserves_history
         estimated_frontier_tokens_saved: 777,
         estimated_cost_saved_usd: 0.007,
         free_quota_band: None,
+        detail: Default::default(),
     };
     store.insert(&historical).unwrap();
     drop(store);
@@ -464,6 +483,7 @@ fn telemetry_finalize_turn_zeroes_pending_even_when_flushed_between_call_and_end
         estimated_frontier_tokens_saved: 1_234,
         estimated_cost_saved_usd: 0.012,
         free_quota_band: None,
+        detail: Default::default(),
     };
 
     assert!(ensure_writer(&dir, |w| w.enqueue_for_turn(ev, Some(tk))));
@@ -487,4 +507,648 @@ fn telemetry_finalize_turn_zeroes_pending_even_when_flushed_between_call_and_end
     assert_eq!(done[0].event.tool_failures, 1);
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+const SMALL: &str = "gemma-4-e2b-it-abliterated-q4_k";
+const CODER: &str = "qwen2.5-coder-7b-instruct-q4_k_m";
+const CASUAL: &str = "for sure so hows your day going so far";
+const HARD: &str = "Refactor the payment service and the ledger across every crate in the repo, \
+    migrate the database schema without downtime, and fix the race condition in the worker pool";
+
+/// One chat in a scratch config folder, with `models` installed.
+struct Chat {
+    dir: PathBuf,
+    id: String,
+    _guards: (crate::perm::ConfigGuard, HolderGuard),
+}
+
+impl Chat {
+    fn new(name: &str, models: &[&str]) -> Self {
+        let dir = setup_env(name, true, false, false, None);
+        let mut reg = load_registry(&dir);
+        let mut rows: Vec<ModelMeta> = crate::route::local::TIERS
+            .iter()
+            .map(|t| crate::route::local::tier_meta(t))
+            .collect();
+        rows.extend(models.iter().map(|id| ModelMeta {
+            id: (*id).into(),
+            context_length: Some(32_768),
+            tool_calling: Some(true),
+            ..ModelMeta::default()
+        }));
+        reg.apply_refresh(&[Listing::new(SourceKind::Local, rows)], &[], 2);
+        save_registry(&dir, &reg).unwrap();
+        crate::route::table::rebuild(&dir, None, true, 1_000_000);
+        log::take_load_ms();
+        Self {
+            _guards: (crate::perm::ConfigGuard::set(&dir), HolderGuard::set(None)),
+            id: non_holdout_session(name),
+            dir,
+        }
+    }
+
+    fn call<'a>(&'a self, turn: u64, text: &'a str) -> RouteCall<'a> {
+        RouteCall {
+            provider: "xai",
+            class: "chat:default",
+            model: "grok-4.3",
+            session: &self.id,
+            turn_id: Some(turn),
+            text,
+            ctx_tokens: 850,
+            providers: true,
+            ..RouteCall::default()
+        }
+    }
+
+    /// A decision made by hand, captured the way the router captures one.
+    fn decided(&self, call: &RouteCall<'_>, model: &str, rules: &[&str]) -> Decision {
+        let local = catalog(model).is_some() || model.starts_with("local:");
+        let mut d = dummy_decision(if local { PROVIDER_LOCAL } else { "xai" }, model);
+        d.d = 40;
+        d.route.rule_ids = rules.iter().map(|r| (*r).to_string()).collect();
+        let loaded = local_sidecar::loaded();
+        let installed: Vec<&str> = nyx_core::local_setup::local_models()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        d.capture = Some(Box::new(capture(
+            call,
+            Seen {
+                ask: None,
+                prior: &[],
+                d: 0.4,
+                rules: &d.route.rule_ids,
+                installed: &installed,
+                resident: loaded.as_ref().map(|l| l.model.as_path()),
+                knn: None,
+                looped: false,
+                user_choice: false,
+                local_window: None,
+                routed: model.into(),
+                routed_local: local,
+            },
+        )));
+        d
+    }
+
+    fn log(&self, call: &RouteCall<'_>, d: &Decision, ok: bool) -> RouteRecord {
+        let model = d.send_model(call.model);
+        let sent = RouteCall {
+            provider: &d.route.provider,
+            model: &model,
+            ..*call
+        };
+        let done = RouteDone {
+            ok,
+            latency_ms: 10_000,
+            ..RouteDone::default()
+        };
+        live::route_log(&self.dir, &sent, d, &done)
+    }
+
+    fn run(&self, turn: u64, model: &str, rules: &[&str]) -> RouteRecord {
+        let call = self.call(turn, "hello");
+        self.log(&call, &self.decided(&call, model, rules), true)
+    }
+
+    /// Stored rows, oldest first.
+    fn rows(&self) -> Vec<StoredTelemetryRow> {
+        assert!(flush());
+        let path = self.dir.join(core::DB_FILE);
+        if !path.exists() {
+            return Vec::new();
+        }
+        let mut rows = TelemetryStore::open(&path).unwrap().recent(100).unwrap();
+        rows.reverse();
+        rows
+    }
+
+    fn details(&self) -> Vec<TurnDetail> {
+        self.rows().into_iter().map(|r| r.event.detail).collect()
+    }
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        flush();
+        local_sidecar::stop_global();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn load(model: &str) {
+    let file = catalog(model).expect("in the catalog").file;
+    local_sidecar::plant_model_for_test(&Path::new("/home/user/models").join(file));
+}
+
+fn warm() -> ForceOn {
+    ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::new(AtomicUsize::new(0)),
+    })))
+}
+
+struct Cloud;
+
+impl ModelClient for Cloud {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &crate::CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<TurnOutput, ClientError> {
+        sink(StreamEvent::TextDelta("online reply".into()));
+        Ok(TurnOutput {
+            text: "online reply".into(),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+fn stream(id: &str, text: &str, turn: u64) -> String {
+    let req = ResponsesRequest {
+        model: "grok-4.3".into(),
+        effort: None,
+        input: vec![InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText(text.into())],
+        }],
+        conversation_id: id.into(),
+        tools: Vec::new(),
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    };
+    live::stream_routed_for_turn(
+        &Cloud,
+        &req,
+        &crate::CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+        Some(turn),
+        None,
+    )
+    .unwrap()
+    .text
+}
+
+#[test]
+fn a_routed_turn_stores_its_outcome_and_no_swap() {
+    let chat = Chat::new("tel-v3-ok", &[SMALL]);
+    let _plan = PlanForTests::set(crate::route::stages_tests::plan(HardwareTier::Tier1));
+    let _on = warm();
+    load(SMALL);
+    assert_eq!(
+        stream(&chat.id, CASUAL, live::new_user_turn_id()),
+        "local reply"
+    );
+    let rows = chat.details();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.turn_success, Some(true));
+    assert_eq!(row.swapped, Some(false));
+    assert_eq!(row.swap_cost_ms, Some(0));
+    assert_eq!(row.resident_model_before.as_deref(), Some(SMALL));
+    assert_eq!(row.served_model.as_deref(), Some(SMALL));
+    assert_eq!(row.local_tried, [SMALL]);
+    assert_eq!(row.fallback_reason, None);
+    assert_eq!(row.task_level.as_deref(), Some("light"));
+    assert_eq!(row.knn_confidence, None, "no embedding model");
+    assert_eq!(row.knn_confidence_calibrated, None);
+    assert_eq!(row.retry_count, Some(0));
+    assert_eq!(row.user_correction, Some(false));
+    assert_eq!(row.has_image, Some(false));
+    assert_eq!(row.needs_tools, Some(false));
+    assert_eq!(row.loop_detected, Some(false));
+    assert_eq!(row.test_or_lint_passed, None);
+    let (_, rec) = log::route_records(&chat.dir, 1).pop().unwrap();
+    assert_eq!(row.difficulty_score, Some(rec.d));
+    assert_eq!(rec.turn.as_ref(), Some(row));
+}
+
+#[test]
+fn a_swap_stores_its_load_time_and_a_cold_start_is_no_swap() {
+    let chat = Chat::new("tel-v3-swap", &[SMALL, CODER]);
+    let call = chat.call(1, "hello");
+    let d = chat.decided(&call, SMALL, &[]);
+    load(SMALL);
+    log::note_load_ms(2_500);
+    chat.log(&call, &d, true);
+
+    let call = chat.call(2, "hello");
+    let d = chat.decided(&call, CODER, &[]);
+    load(CODER);
+    log::note_load_ms(6_000);
+    chat.log(&call, &d, true);
+
+    let call = chat.call(3, "hello");
+    chat.log(&call, &chat.decided(&call, CODER, &[]), false);
+
+    let rows = chat.details();
+    let seen: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.resident_model_before.as_deref(),
+                r.swapped,
+                r.swap_cost_ms,
+                r.turn_success,
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (None, Some(false), Some(2_500), Some(true)),
+            (Some(SMALL), Some(true), Some(6_000), Some(true)),
+            (Some(CODER), Some(false), Some(0), Some(false)),
+        ]
+    );
+    assert_eq!(rows[2].served_model, None);
+    assert_eq!(rows[2].local_tried, [CODER]);
+}
+
+#[test]
+fn calls_of_one_turn_share_its_index_and_hashed_chat() {
+    let chat = Chat::new("tel-v3-index", &[]);
+    chat.run(7, "grok-4.3", &[]);
+    chat.run(7, "grok-4.3", &[]);
+    chat.run(8, "grok-4.3", &[]);
+    // The count outlives the process.
+    turns().remove(&chat.id);
+    chat.run(9, "grok-4.3", &[]);
+    let rows = chat.details();
+    let indexes: Vec<_> = rows.iter().map(|r| r.turn_index).collect();
+    assert_eq!(indexes, [Some(0), Some(0), Some(1), Some(2)]);
+    let hash = core::conversation_hash(&chat.id);
+    assert_ne!(hash, chat.id);
+    assert!(rows
+        .iter()
+        .all(|r| r.conversation_id.as_ref() == Some(&hash)));
+}
+
+#[test]
+fn context_fill_needs_a_known_window() {
+    let chat = Chat::new("tel-v3-ctx", &[SMALL]);
+    let call = chat.call(1, "hello");
+    let mut d = chat.decided(&call, SMALL, &[]);
+    d.capture.as_mut().unwrap().local_window = Some(1_000);
+    chat.log(&call, &d, true);
+    chat.run(2, SMALL, &[]);
+    chat.run(3, "unknown-model", &[]);
+    let call = RouteCall {
+        ctx_tokens: 64_000,
+        ..chat.call(4, "hello")
+    };
+    chat.log(&call, &chat.decided(&call, "grok-4.3", &[]), true);
+    // A server started without auto-config runs with the default window.
+    load(SMALL);
+    crate::route::local_perf::set_ctx_override(Some(8_000));
+    let call = RouteCall {
+        ctx_tokens: 2_000,
+        ..chat.call(5, "hello")
+    };
+    chat.log(&call, &chat.decided(&call, SMALL, &[]), true);
+    crate::route::local_perf::set_ctx_override(None);
+    let fill: Vec<_> = chat.details().iter().map(|r| r.ctx_fill_pct).collect();
+    assert_eq!(fill, [Some(85.0), None, None, Some(25.0), Some(25.0)]);
+}
+
+#[test]
+fn cancelled_and_untracked_calls_write_no_turn() {
+    let chat = Chat::new("tel-v3-skip", &[]);
+    let call = chat.call(1, "hello");
+    let d = chat.decided(&call, "grok-4.3", &[]);
+    let cancelled = RouteDone {
+        cancelled: true,
+        ..RouteDone::default()
+    };
+    assert_eq!(live::route_log(&chat.dir, &call, &d, &cancelled).turn, None);
+    assert!(chat.rows().is_empty());
+
+    let legacy = RouteCall {
+        turn_id: None,
+        ..call
+    };
+    let background = RouteCall {
+        class: "background:memory",
+        ..call
+    };
+    for other in [legacy, background] {
+        let d = live::decide(&chat.dir, &other, 1_000_000);
+        assert_eq!(d.capture, None);
+    }
+    let d = live::decide(&chat.dir, &legacy, 1_000_000);
+    chat.log(&legacy, &d, true);
+    assert!(record_user_override(
+        &chat.dir,
+        &chat.id,
+        TurnOverride::KeepLocal,
+        1_000
+    ));
+    assert_eq!(
+        chat.details(),
+        [TurnDetail::default(), TurnDetail::default()]
+    );
+}
+
+#[test]
+fn retries_handoffs_and_strikes_count_within_the_turn() {
+    let chat = Chat::new("tel-v3-retry", &[SMALL, CODER]);
+    let _scope = escalate::TurnScope::begin(&chat.id);
+    handoff::begin(&chat.id);
+    load(SMALL);
+    let call = chat.call(1, "hello");
+    chat.log(&call, &chat.decided(&call, SMALL, &[]), true);
+
+    // The run loop climbs to a stronger local model, which fails over online.
+    escalate::hold(&chat.id, CODER);
+    let mut d = chat.decided(&call, "grok-4.3", &[]);
+    let cap = d.capture.as_mut().unwrap();
+    cap.sent_to(CODER, true);
+    load(CODER);
+    cap.tried_local(CODER);
+    cap.retries = 1;
+    handoff::note_switch(
+        &chat.id,
+        CODER,
+        "grok-4.3",
+        &ClientError::Protocol("engine stopped".into()),
+    );
+    let rec = chat.log(&call, &d, true);
+    assert_eq!(rec.handoffs.len(), 1);
+    chat.run(1, "grok-4.3", &["stage3:loop_lock"]);
+    chat.run(2, "grok-4.3", &["fallback:beyond_local"]);
+
+    let rows = chat.rows();
+    assert_eq!(
+        rows[1].event.route_stage,
+        RouteStage::Stage4RuntimeEscalation
+    );
+    let d: Vec<_> = rows.iter().map(|r| &r.event.detail).collect();
+    let retries: Vec<_> = d.iter().map(|r| r.retry_count).collect();
+    assert_eq!(retries, [Some(0), Some(2), Some(2), Some(0)]);
+    assert_eq!(d[0].turn_success, Some(false), "the first model struck out");
+    assert_eq!(d[1].turn_success, Some(true));
+    assert_eq!(d[1].routed_model.as_deref(), Some(CODER));
+    assert_eq!(d[1].served_model.as_deref(), Some("grok-4.3"));
+    assert_eq!(d[1].resident_model_before.as_deref(), Some(SMALL));
+    assert_eq!(d[2].local_tried, [SMALL, CODER]);
+    let why = d[1].fallback_reason.clone().unwrap();
+    assert!(why.starts_with("handoff:"), "{why}");
+    assert_eq!(d[2].fallback_reason, Some(why));
+    assert_eq!(d[3].fallback_reason.as_deref(), Some("beyond_local"));
+    assert!(d[3].local_tried.is_empty());
+}
+
+#[test]
+fn a_local_climb_fails_only_the_calls_before_it() {
+    let chat = Chat::new("tel-v3-climb", &[SMALL, CODER]);
+    let _scope = escalate::TurnScope::begin(&chat.id);
+    load(SMALL);
+    chat.run(1, SMALL, &[]);
+    escalate::hold(&chat.id, CODER);
+    let call = chat.call(1, "hello");
+    let d = chat.decided(&call, CODER, &[]);
+    load(CODER);
+    chat.log(&call, &d, true);
+    chat.run(1, CODER, &[]);
+    assert!(finalize_turn(&chat.dir, &chat.id, 1, true));
+    let seen: Vec<_> = chat
+        .details()
+        .iter()
+        .map(|r| (r.turn_success, r.retry_count, r.swapped))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Some(false), Some(0), Some(false)),
+            (Some(true), Some(1), Some(true)),
+            (Some(true), Some(1), Some(false)),
+        ]
+    );
+}
+
+#[test]
+fn what_follows_a_call_lands_on_its_row() {
+    let chat = Chat::new("tel-v3-settle", &[SMALL]);
+    let _scope = escalate::TurnScope::begin(&chat.id);
+    load(SMALL);
+    let test = r#"{"command":"cargo test"}"#;
+    chat.run(1, SMALL, &[]);
+    ladder::note_tool_run("run_terminal_command", test, true);
+    chat.run(1, SMALL, &[]);
+    ladder::note_tool_run("run_terminal_command", test, false);
+    escalate::strike_out_with(&chat.id, StrikeTrigger::RepeatLoop, None);
+    assert!(finalize_turn(&chat.dir, &chat.id, 1, false));
+    let _ = ladder::take_stage(true);
+
+    let rows = chat.details();
+    let seen: Vec<_> = rows
+        .iter()
+        .map(|r| (r.test_or_lint_passed, r.turn_success, r.loop_detected))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Some(false), Some(false), Some(false)),
+            (Some(true), Some(false), Some(true)),
+        ]
+    );
+}
+
+#[test]
+fn a_correction_marks_the_chat_s_newest_row() {
+    let chat = Chat::new("tel-v3-fix", &[]);
+    chat.run(1, "grok-4.3", &[]);
+    let other = RouteCall {
+        session: "tel-v3-other",
+        ..chat.call(2, "hello")
+    };
+    chat.log(&other, &chat.decided(&other, "grok-4.3", &[]), true);
+    assert!(mark_correction(&chat.dir, &chat.id));
+    let seen: Vec<_> = chat
+        .details()
+        .iter()
+        .map(|r| (r.user_correction, r.turn_success))
+        .collect();
+    assert_eq!(seen, [(Some(true), Some(false)), (Some(false), Some(true))]);
+}
+
+#[test]
+fn knn_confidence_is_the_top_lane_s_share() {
+    let cx = AskContext::default();
+    let text = "how does ray tracing work?";
+    let entry = |kind: AskKind| knn::Entry {
+        v: vec![1.0, 0.0],
+        kind,
+        lane: kind.lane(),
+        effort: 2,
+        ok: true,
+        at: 0,
+    };
+    let bank = [
+        entry(AskKind::Chat),
+        entry(AskKind::Chat),
+        entry(AskKind::Chat),
+        entry(AskKind::Debug),
+    ];
+    knn::blend(crate::route::ask::read(text, &cx), &[1.0, 0.0], &bank, &cx);
+    let got = knn::take_confidence();
+    assert_eq!(
+        got,
+        Some(Confidence {
+            raw: 750,
+            calibrated: None
+        })
+    );
+    knn::blend(crate::route::ask::read(text, &cx), &[1.0, 0.0], &[], &cx);
+    assert_eq!(knn::take_confidence(), None);
+
+    let chat = Chat::new("tel-v3-knn", &[]);
+    crate::memory_embed::set_test_model(Some(crate::route::knn_tests::toy_model()));
+    for _ in 0..2 {
+        let call = chat.call(1, text);
+        let d = live::decide(&chat.dir, &call, 1_000_000);
+        chat.log(&call, &d, true);
+    }
+    crate::memory_embed::set_test_model(None);
+    let rows = chat.details();
+    let first = rows[0].knn_confidence.expect("neighbours voted");
+    assert!(first > 0.0 && first <= 1.0, "{first}");
+    assert_eq!(rows[1].knn_confidence, Some(first));
+    assert_eq!(rows[0].knn_confidence_calibrated, None);
+}
+
+#[test]
+fn automatic_escalations_are_not_logged_as_user_picks() {
+    let chat = Chat::new("tel-v3-switch", &[SMALL]);
+    let _plan = PlanForTests::set(crate::route::stages_tests::plan(HardwareTier::Tier1));
+    let _on = warm();
+    load(SMALL);
+    let route = |turn, text| live::decide(&chat.dir, &chat.call(turn, text), 1_000_000).route;
+    assert_eq!(route(1, CASUAL).provider, PROVIDER_LOCAL);
+    let auto = route(2, HARD);
+    assert_eq!(auto.provider, "xai", "{:?}", auto.rule_ids);
+    assert_eq!(
+        auto.rule_ids[0], "sticky:switch:complex",
+        "{:?}",
+        auto.rule_ids
+    );
+
+    assert_eq!(route(3, CASUAL).provider, PROVIDER_LOCAL);
+    escalate::retry_on_frontier(&chat.id);
+    let _scope = escalate::TurnScope::begin(&chat.id);
+    let picked = route(4, HARD);
+    assert_eq!(
+        picked.rule_ids[0], "sticky:switch:user_pick",
+        "{:?}",
+        picked.rule_ids
+    );
+    assert_eq!(switch_reason(Reason::StruckOut), SwitchReason::Failure);
+    assert_eq!(switch_reason(Reason::Contended), SwitchReason::Hardware);
+}
+
+#[test]
+fn a_replayed_session_reports_the_counted_rates() {
+    let chat = Chat::new("tel-v3-report", &[]);
+    assert_eq!(report(&chat.dir, nyx_core::now_ms()).unwrap(), None);
+    let models = nyx_core::local_setup::local_models();
+    let by_code = || models.iter().filter(|m| !m.file.is_empty());
+    let weak = by_code().min_by_key(|m| Domain::Code.skill(m)).unwrap().id;
+    let strong = by_code().max_by_key(|m| Domain::Code.skill(m)).unwrap().id;
+    let heavy = ["level:heavy", "domain:code"];
+
+    load(weak);
+    chat.run(1, weak, &heavy); // under-powered
+    chat.run(2, weak, &[]);
+    // Routed to the weak model, then on to the strong one in the same turn.
+    chat.run(3, weak, &heavy);
+    let call = chat.call(3, "hello");
+    let d = chat.decided(&call, strong, &heavy);
+    load(strong);
+    log::note_load_ms(4_000);
+    chat.log(&call, &d, true); // switch
+    load(weak);
+    chat.run(4, weak, &[]); // switch and bounce
+    chat.run(5, "grok-4.3", &["fallback:context_exceeded"]); // switch
+    chat.run(6, "grok-4.3", &["stage2:difficulty"]);
+    chat.run(7, "grok-4.3", &["stage0:retry_frontier"]);
+    let call = chat.call(8, "hello");
+    chat.log(&call, &chat.decided(&call, "grok-4.3", &[]), false);
+    assert!(flush());
+
+    let got = report(&chat.dir, nyx_core::now_ms()).unwrap().unwrap();
+    let rate = |count, of| Rate { count, of };
+    assert_eq!(
+        got,
+        core::RouteReport {
+            conversations: 1,
+            turns: 8,
+            switch_rate: rate(3, 8),
+            bounce_rate: rate(1, 8),
+            fallback_rate: rate(2, 7),
+            fallback_reasons: [
+                ("context_exceeded".to_string(), 1),
+                ("stage2:difficulty".to_string(), 1)
+            ]
+            .into(),
+            coded_fallbacks: rate(1, 2),
+            under_powered_rate: rate(1, 2),
+            mismatch_rate: rate(1, 7),
+            swap_time_share: rate(4_000, 90_000),
+            success_rate: rate(7, 8),
+        }
+    );
+}
+
+#[test]
+fn capturing_a_turn_costs_under_a_millisecond() {
+    let chat = Chat::new("tel-v3-cost", &[]);
+    let installed: Vec<&str> = nyx_core::local_setup::local_models()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    let ask = crate::route::ask::read(HARD, &AskContext::default());
+    let file = Path::new("/home/user/models").join(catalog(SMALL).unwrap().file);
+    let call = chat.call(1, HARD);
+    let d = chat.decided(&call, SMALL, &[]);
+    let rec = live::route_record(&chat.dir, &call, &d, &RouteDone::default());
+    let done = RouteDone {
+        ok: true,
+        ..RouteDone::default()
+    };
+    let mut best = std::time::Duration::MAX;
+    for round in 0..5 {
+        let start = std::time::Instant::now();
+        for i in 0..50 {
+            let call = RouteCall {
+                turn_id: Some(round * 100 + i),
+                ..call
+            };
+            let mut d = d.clone();
+            d.capture = Some(Box::new(capture(
+                &call,
+                Seen {
+                    ask: Some(&ask),
+                    prior: &[],
+                    d: 0.7,
+                    rules: &[],
+                    installed: &installed,
+                    resident: Some(&file),
+                    knn: None,
+                    looped: false,
+                    user_choice: false,
+                    local_window: Some(8_192),
+                    routed: SMALL.into(),
+                    routed_local: true,
+                },
+            )));
+            assert!(opens_turn(&call, &d));
+            assert!(turn_detail(&chat.dir, &call, &rec, &d, &done, 1).is_some());
+        }
+        best = best.min(start.elapsed() / 50);
+    }
+    println!("telemetry capture per turn: {best:?}");
+    assert!(best < std::time::Duration::from_millis(1), "{best:?}");
 }

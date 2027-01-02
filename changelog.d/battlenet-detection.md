@@ -1,0 +1,2 @@
+- Games: the World of Warcraft screen now opens for Classic-only installs and supports WoW Forever, and a removed addon stays removed until you open the page again.
+- Games: Battle.net games are found on macOS, and Hearthstone and Heroes of the Storm show their names and art.
