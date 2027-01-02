@@ -4339,6 +4339,8 @@ pub(crate) fn stream_routed_for_turn(
     } else {
         decision
     };
+    #[cfg(test)]
+    super::replay::note_decision(&decision);
     if decision.paused() {
         route_log(&dir, &call, &decision, &RouteDone::unseen());
         if decision
