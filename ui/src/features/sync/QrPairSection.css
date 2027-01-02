@@ -1,0 +1,72 @@
+/* QR pairing controls, camera preview and inline decision errors. */
+
+.qr-pair-block,
+.qr-pair-tools,
+.qr-pair-actions {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.qr-pair-block .sync-peer-meta {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.qr-pair-block .sync-qr-svg img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.qr-pair-tools {
+  width: 100%;
+}
+
+.qr-pair-tools button:focus-visible,
+.qr-pair-actions button:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+.qr-pair-tools button[aria-busy="true"] {
+  cursor: progress;
+}
+
+.qr-pair-tools .qr-pair-video {
+  display: block;
+  flex: 1 0 100%;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: auto;
+  max-height: 240px;
+  object-fit: contain;
+}
+
+.qr-pair-error {
+  margin: 0;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--red-wash);
+  color: var(--danger-text);
+  font-size: var(--font-caption);
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 1600px) {
+  .qr-pair-tools .qr-pair-video {
+    max-height: 320px;
+  }
+}
+
+@media (min-width: 2400px) {
+  .qr-pair-tools .qr-pair-video {
+    max-height: clamp(320px, 34vh, 520px);
+  }
+}
