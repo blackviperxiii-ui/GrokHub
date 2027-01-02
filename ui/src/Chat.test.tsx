@@ -1,16 +1,22 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { DELETE_ASK_QUESTION, DELETE_MESSAGE_LABEL, DELETE_REPLY_QUESTION, MESSAGE_MENU_LABEL } from "./DeleteMessage";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ComponentProps } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   Approvals,
   ChatEnvelope,
   ChatEvent,
   ElicitAction,
   LocalAiView,
+  Mood,
+  NyxLook,
+  PlanMeta,
+  PlanStateWire,
   QuickChip,
   SessionMode,
   Settings,
+  TodoWire,
   Transcript,
 } from "./api";
 
@@ -31,7 +37,7 @@ const api = vi.hoisted(() => ({
       plan?: { planOrigin?: "user" | "nyx"; planTrigger?: string },
     ) => Promise<string>
   >(),
-  getQueue: vi.fn<() => Promise<{ todos: unknown[]; tasks: unknown[]; plan?: unknown }>>(() =>
+  getQueue: vi.fn<(id?: string) => Promise<{ todos: unknown[]; tasks: unknown[]; plan?: unknown }>>(() =>
     Promise.resolve({ todos: [], tasks: [] }),
   ),
   checkOpenRouter: vi.fn(() => Promise.resolve({})),
@@ -147,9 +153,14 @@ const auto = vi.hoisted(() => ({
 }));
 vi.mock("./autoSetupApi", () => auto);
 
+const nyxLook = vi.hoisted(() =>
+  vi.fn<() => Promise<(NyxLook & { mood: Mood }) | null>>(() => Promise.resolve(null)),
+);
+
 vi.mock("./api", () => ({
   // The helper strip above the composer: no helper runs in these tests.
   getQueue: api.getQueue,
+  nyxLook,
   sessionMarkPlanDone: api.sessionMarkPlanDone,
   getAiModels: () => Promise.reject(new Error("no providers")),
   onTasksChanged: () => Promise.resolve(() => {}),
@@ -265,6 +276,7 @@ import { CODE_REVIEW_JSON_SCHEMA } from "./codeReview";
 import { NEEDS_YOU_ANNOUNCE_LABEL } from "./features/chat/NeedsYouLiveRegion";
 import { PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
 import type { ChatProject } from "./features/projects/api";
+import { getPlanSnapshot } from "./features/todos/planStore";
 import { DISMISSED_KEY } from "./features/signed-out/SignedOutCard";
 import { COMPOSER_DRAFTS_KEY, writeComposerDraft } from "./features/chat/composerDrafts";
 
@@ -6136,6 +6148,319 @@ describe("Chat planStore sync, literal Steered text, and mid-run UX", () => {
       Object.defineProperty(window, "innerWidth", { configurable: true, value: origWidth });
       window.matchMedia = origMatchMedia;
     }
+  });
+
+  describe("one plan summary at every window width", () => {
+    const CHAT = "shell-plan";
+    const DONE = "✓ Plan done · 2/2";
+    const STOPPED = "Plan stopped · 1/2";
+    const SAVE_ERROR = "Couldn't save. Try again.";
+    const startWidth = window.innerWidth;
+    let revision = 0;
+
+    const steps = (first: string, second: string): TodoWire[] => [
+      { id: "s1", content: "Tune fans", status: first, worker: "w1" },
+      { id: "s2", content: "Clean filter", status: second, worker: "w2" },
+    ];
+    const meta = (state: PlanStateWire, conversationId = CHAT): PlanMeta => ({
+      planId: `plan-${conversationId}`,
+      conversationId,
+      runId: "run-1",
+      activeRunId: "run-1",
+      origin: "user",
+      trigger: "composer",
+      state,
+      createdMs: 1,
+      updatedMs: 1,
+      revision: ++revision,
+    });
+    const finished = (state: "completed" | "stopped") =>
+      state === "completed" ? steps("completed", "completed") : steps("completed", "cancelled");
+    const transcript = (id: string): Transcript => ({
+      id,
+      title: id,
+      lines: [{ role: "user", text: `hello from ${id}` }],
+      earlier: 0,
+    });
+    const servePlan = (state: PlanStateWire, todos: TodoWire[]) =>
+      api.getQueue.mockImplementation(async (id?: string) =>
+        id === CHAT ? { todos, tasks: [], plan: meta(state) } : { todos: [], tasks: [] },
+      );
+    const publish = (state: PlanStateWire, todos: TodoWire[], id = CHAT) =>
+      emit(id, { kind: "todos", todos, plan: meta(state, id) });
+
+    function resize(width: number) {
+      act(() => {
+        window.innerWidth = width;
+        window.dispatchEvent(new Event("resize"));
+      });
+    }
+
+    async function openChat(width: number, props: Partial<ComponentProps<typeof Chat>> = {}) {
+      resize(width);
+      const view = render(<Chat onOpenSettings={() => {}} open={{ id: CHAT, n: 1 }} {...props} />);
+      await screen.findByText(`hello from ${CHAT}`);
+      return view;
+    }
+
+    async function openWithRail(width: number, props: Partial<ComponentProps<typeof Chat>> = {}) {
+      const view = await openChat(width, props);
+      await waitFor(() => expect(rail()).not.toBeNull());
+      return view;
+    }
+
+    const rail = () => document.querySelector<HTMLElement>(".chat-frame > .chat-side");
+    const lane = () => screen.getByRole("region", { name: "Chat" });
+
+    function summaries() {
+      return screen.queryAllByTestId("todo-plan-summary").map((el) => {
+        const place = rail()?.contains(el) ? "rail" : lane().contains(el) ? "conversation" : "elsewhere";
+        return `${place}: ${el.querySelector(".todo-plan-summary-toggle")?.textContent}`;
+      });
+    }
+
+    const plansShown = () =>
+      Array.from(document.querySelectorAll(".todo-plan-pill, [data-testid='todo-plan']")).map((el) =>
+        rail()?.contains(el) ? "rail" : lane().contains(el) ? "conversation" : "elsewhere",
+      );
+
+    beforeEach(() => {
+      revision = 0;
+      nyxLook.mockResolvedValue({
+        set: "hanging-out",
+        poses: ["brand/nyx-hanging-out.jpg"],
+        explicit: false,
+        mood: "hanging-out",
+      });
+      api.loadChat.mockImplementation(async (id) => transcript(id));
+      const nativeMatchMedia = window.matchMedia.bind(window);
+      vi.stubGlobal("matchMedia", (query: string) => {
+        const width = /^\(min-width: (\d+)px\)$/.exec(query);
+        if (!width) return nativeMatchMedia(query);
+        const min = Number(width[1]);
+        return {
+          media: query,
+          get matches() {
+            return window.innerWidth >= min;
+          },
+          addEventListener: (_type: string, listener: () => void) => window.addEventListener("resize", listener),
+          removeEventListener: (_type: string, listener: () => void) =>
+            window.removeEventListener("resize", listener),
+        };
+      });
+    });
+
+    afterEach(() => {
+      nyxLook.mockReset().mockResolvedValue(null);
+      window.innerWidth = startWidth;
+      vi.unstubAllGlobals();
+      Reflect.deleteProperty(navigator, "clipboard");
+    });
+
+    const PLACES = [
+      [640, "conversation"],
+      [860, "conversation"],
+      [899, "conversation"],
+      [900, "rail"],
+      [1280, "rail"],
+      [1920, "rail"],
+      [2560, "rail"],
+      [3440, "rail"],
+    ] as const;
+
+    it.each(
+      PLACES.flatMap(([width, place]) => [
+        ["completed" as const, width, `${place}: ${DONE}`] as const,
+        ["stopped" as const, width, `${place}: ${STOPPED}`] as const,
+      ]),
+    )("shows a %s plan once at %ipx (%s)", async (state, width, expected) => {
+      servePlan(state, finished(state));
+      await openWithRail(width);
+      await waitFor(() => expect(summaries()).toEqual([expected]));
+    });
+
+    it.each([
+      ["completed", DONE],
+      ["stopped", STOPPED],
+    ] as const)("moves the %s plan across 900px and back without a second copy", async (state, label) => {
+      servePlan(state, finished(state));
+      await openWithRail(900);
+      await waitFor(() => expect(summaries()).toEqual([`rail: ${label}`]));
+      const mounted = rail();
+      for (const [width, place] of [
+        [899, "conversation"],
+        [900, "rail"],
+        [640, "conversation"],
+        [1280, "rail"],
+        [899, "conversation"],
+      ] as const) {
+        resize(width);
+        expect(summaries()).toEqual([`${place}: ${label}`]);
+        expect(rail()).toBe(mounted);
+      }
+    });
+
+    it("keeps an expanded summary expanded once on either side of 900px", async () => {
+      servePlan("completed", finished("completed"));
+      await openWithRail(899);
+      const toggle = await screen.findByRole("button", { name: DONE });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByText("Tune fans")).toBeNull();
+
+      await userEvent.click(toggle);
+      expect(summaries()).toEqual([`conversation: ${DONE}`]);
+      expect(plansShown()).toEqual(["conversation"]);
+      expect(screen.getByText("Tune fans")).toBeVisible();
+
+      resize(900);
+      expect(summaries()).toEqual([`rail: ${DONE}`]);
+      expect(plansShown()).toEqual(["rail"]);
+      expect(screen.getByRole("button", { name: DONE })).toHaveAttribute("aria-expanded", "true");
+
+      resize(899);
+      await userEvent.click(screen.getByRole("button", { name: DONE }));
+      expect(summaries()).toEqual([`conversation: ${DONE}`]);
+      expect(plansShown()).toEqual([]);
+    });
+
+    it("shows a failed Mark done once and clears the summary when the retry saves", async () => {
+      servePlan("completed", finished("completed"));
+      await openWithRail(899);
+      api.sessionMarkPlanDone.mockRejectedValueOnce(new Error("disk busy"));
+      await userEvent.click(await screen.findByRole("button", { name: "Mark done" }));
+
+      await screen.findByText(SAVE_ERROR);
+      expect(summaries()).toEqual([`conversation: ${DONE}`]);
+      expect(within(lane()).getByRole("alert")).toHaveTextContent(SAVE_ERROR);
+
+      resize(900);
+      expect(screen.getAllByText(SAVE_ERROR)).toHaveLength(1);
+      expect(rail()).toContainElement(screen.getByText(SAVE_ERROR));
+
+      resize(899);
+      await userEvent.click(screen.getByRole("button", { name: "Mark done" }));
+      await waitFor(() => expect(summaries()).toEqual([]));
+      expect(api.sessionMarkPlanDone.mock.calls).toEqual([
+        [CHAT, `plan-${CHAT}`],
+        [CHAT, `plan-${CHAT}`],
+      ]);
+      resize(900);
+      expect(summaries()).toEqual([]);
+    });
+
+    it("keeps each unsent Steer instruction once, with working Copy and Dismiss", async () => {
+      const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      servePlan("active", steps("in_progress", "in_progress"));
+      await openWithRail(899);
+      await userEvent.click(await screen.findByRole("button", { name: /0\/2/ }));
+      const steer = async (step: string, text: string) => {
+        await userEvent.click(screen.getByRole("button", { name: `Steer ${step}` }));
+        fireEvent.change(screen.getByRole("textbox", { name: `What ${step} should do next` }), {
+          target: { value: text },
+        });
+      };
+      await steer("Tune fans", "start at 40 percent");
+      publish("active", steps("completed", "in_progress"));
+      await steer("Clean filter", "rinse it twice");
+      publish("stopped", finished("stopped"));
+
+      expect(summaries()).toEqual([`conversation: ${STOPPED}`]);
+      expect(screen.getAllByText("start at 40 percent")).toHaveLength(1);
+      expect(screen.getAllByText("rinse it twice")).toHaveLength(1);
+
+      await userEvent.click(screen.getByRole("button", { name: STOPPED }));
+      expect(screen.getAllByText("start at 40 percent")).toHaveLength(1);
+      resize(900);
+      expect(summaries()).toEqual([`rail: ${STOPPED}`]);
+      expect(screen.getAllByText("rinse it twice")).toHaveLength(1);
+      resize(899);
+
+      const first = screen.getByRole("group", { name: /start at 40 percent/ });
+      await userEvent.click(within(first).getByRole("button", { name: "Copy" }));
+      expect(await within(first).findByRole("button", { name: "Copied" })).toBeVisible();
+      expect(writeText.mock.calls).toEqual([["start at 40 percent"]]);
+
+      await userEvent.click(within(first).getByRole("button", { name: "Dismiss" }));
+      expect(screen.queryByText("start at 40 percent")).toBeNull();
+      expect(screen.getAllByText("rinse it twice")).toHaveLength(1);
+    });
+
+    it("shows nothing while the plan loads and follows the open conversation", async () => {
+      let answer: (queue: { todos: unknown[]; tasks: unknown[]; plan?: unknown }) => void = () => {};
+      api.getQueue.mockImplementation((id?: string) =>
+        id === CHAT ? new Promise((resolve) => (answer = resolve)) : Promise.resolve({ todos: [], tasks: [] }),
+      );
+      const view = await openWithRail(899);
+      expect(summaries()).toEqual([]);
+
+      await act(async () => answer({ todos: finished("completed"), tasks: [], plan: meta("completed") }));
+      expect(summaries()).toEqual([`conversation: ${DONE}`]);
+
+      view.rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-other", n: 2 }} />);
+      await screen.findByText("hello from shell-other");
+      expect(summaries()).toEqual([]);
+      publish("stopped", finished("stopped"), "shell-other");
+      expect(summaries()).toEqual([`conversation: ${STOPPED}`]);
+    });
+
+    it("removes the summary when the plan is dismissed", async () => {
+      servePlan("stopped", finished("stopped"));
+      await openWithRail(899);
+      await waitFor(() => expect(summaries()).toEqual([`conversation: ${STOPPED}`]));
+      publish("dismissed", finished("stopped"));
+      expect(summaries()).toEqual([]);
+      resize(900);
+      expect(summaries()).toEqual([]);
+    });
+
+    it("leaves an active plan in the conversation pill below 900px and in the rail from 900px", async () => {
+      servePlan("active", steps("completed", "in_progress"));
+      await openWithRail(899);
+      await waitFor(() => expect(plansShown()).toEqual(["conversation"]));
+      expect(within(lane()).getByRole("button", { name: /1\/2/ })).toHaveAttribute("aria-expanded", "false");
+      expect(summaries()).toEqual([]);
+
+      resize(900);
+      expect(plansShown()).toEqual(["rail"]);
+      expect(within(rail()!).getByRole("region", { name: "Agent plan" })).toHaveTextContent("1/2");
+      expect(summaries()).toEqual([]);
+    });
+
+    it("shows no plan on either side of 900px when the chat has none", async () => {
+      await openWithRail(899);
+      await waitFor(() => expect(api.getQueue).toHaveBeenCalledWith(CHAT));
+      expect([summaries(), plansShown()]).toEqual([[], []]);
+      resize(900);
+      expect([summaries(), plansShown()]).toEqual([[], []]);
+      publish("completed", finished("completed"));
+      expect(summaries()).toEqual([`rail: ${DONE}`]);
+    });
+
+    it("shows no plan in remote Chat on either side of 900px", async () => {
+      servePlan("completed", finished("completed"));
+      await openWithRail(899, { remote: true });
+      publish("completed", finished("completed"));
+      expect(getPlanSnapshot(CHAT)?.meta?.state).toBe("completed");
+      expect([summaries(), plansShown()]).toEqual([[], []]);
+      resize(900);
+      expect(await screen.findByRole("complementary", { name: "Nyx" })).toBeVisible();
+      expect([summaries(), plansShown()]).toEqual([[], []]);
+    });
+
+    it("keeps the objectives view's own placement: conversation below 900px, no rail from 900px", async () => {
+      api.getSettings.mockResolvedValue({ ...SETTINGS, chatObjectives: true });
+      servePlan("completed", finished("completed"));
+      const { container } = await openChat(899, { left: <aside aria-label="Objectives" /> });
+      await waitFor(() => expect(container.querySelector(".chat-first")).not.toBeNull());
+      await waitFor(() => expect(summaries()).toEqual([`conversation: ${DONE}`]));
+      expect(screen.queryByRole("complementary", { name: "Objectives" })).toBeNull();
+
+      resize(900);
+      expect(screen.getByRole("complementary", { name: "Objectives" })).toBeVisible();
+      expect(rail()).toBeNull();
+      expect(summaries()).toEqual([]);
+    });
   });
 
   it("Fix 2: groups a 6-update multi-tool turn, aggregates failures, preserves manual fold, and keeps final reply outside", async () => {
