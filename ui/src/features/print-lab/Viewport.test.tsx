@@ -282,6 +282,27 @@ describe("Viewport", () => {
     expect(api.printLabSplit).toHaveBeenCalledExactlyOnceWith("bracket.stl", [220, 220, 250]);
   });
 
+  it("splits the model in the pose the viewport shows", async () => {
+    const user = userEvent.setup();
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(10, 20, 400).mesh);
+    vi.mocked(api.printLabSplit)
+      .mockRejectedValueOnce(new Error("The split stopped."))
+      .mockResolvedValue(splitOutcome("manifold_plane", 2));
+    render(<Viewport picked="bracket.stl" />);
+    expect(await screen.findByText(/Bounding box 10 × 20 × 400 mm/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Rotate X" }));
+    await user.click(screen.getByRole("button", { name: "Split for K2 Plus" }));
+    await user.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Split into 2 parts. Saved in print-lab/splits/bracket.")).toBeVisible();
+    const calls = vi.mocked(api.printLabSplit).mock.calls;
+    expect(calls).toHaveLength(2);
+    for (const [name, volume, matrix] of calls) {
+      expect([name, volume]).toEqual(["bracket.stl", [350, 350, 350]]);
+      // A quarter turn about X, centered on the bed and resting on it.
+      expect(matrix?.map((v) => Math.round(v * 1000) / 1000 + 0)).toEqual([1, 0, 0, 0, 0, 1, 0, -1, 0, 175, 175, 10]);
+    }
+  });
+
   it("says a model already fits when there was nothing to split", async () => {
     const user = userEvent.setup();
     const onSplitDone = vi.fn();
@@ -289,7 +310,7 @@ describe("Viewport", () => {
     vi.mocked(api.printLabSplit).mockResolvedValue(splitOutcome("already_fits", 1));
     render(<Viewport picked="bracket.stl" onSplitDone={onSplitDone} />);
     await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
-    expect(await screen.findByText("As saved, this model already fits the K2 Plus, so nothing was split.")).toBeVisible();
+    expect(await screen.findByText("This model already fits the K2 Plus, so nothing was split.")).toBeVisible();
     expect(screen.queryByText(/Split into/)).not.toBeInTheDocument();
     expect(onSplitDone).not.toHaveBeenCalled();
   });

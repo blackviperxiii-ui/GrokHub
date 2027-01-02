@@ -952,6 +952,359 @@ pub fn strip_known_prompt_echo(text: &str) -> String {
     strip_prompt_echo(text, known_echo())
 }
 
+fn is_paraphrase_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the"
+            | "and"
+            | "for"
+            | "are"
+            | "but"
+            | "not"
+            | "you"
+            | "all"
+            | "can"
+            | "had"
+            | "her"
+            | "was"
+            | "one"
+            | "our"
+            | "out"
+            | "day"
+            | "get"
+            | "has"
+            | "him"
+            | "his"
+            | "how"
+            | "its"
+            | "let"
+            | "may"
+            | "new"
+            | "now"
+            | "old"
+            | "see"
+            | "two"
+            | "way"
+            | "who"
+            | "did"
+            | "she"
+            | "use"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "have"
+            | "they"
+            | "been"
+            | "were"
+            | "what"
+            | "when"
+            | "your"
+            | "will"
+            | "each"
+            | "into"
+            | "more"
+            | "only"
+            | "over"
+            | "some"
+            | "such"
+            | "than"
+            | "them"
+            | "then"
+            | "also"
+            | "back"
+            | "just"
+            | "like"
+            | "make"
+            | "many"
+            | "much"
+            | "must"
+            | "need"
+            | "none"
+            | "said"
+            | "same"
+            | "tell"
+            | "does"
+            | "want"
+            | "well"
+            | "here"
+            | "there"
+            | "their"
+            | "about"
+            | "after"
+            | "again"
+            | "being"
+            | "could"
+            | "every"
+            | "first"
+            | "found"
+            | "going"
+            | "great"
+            | "might"
+            | "never"
+            | "other"
+            | "right"
+            | "shall"
+            | "still"
+            | "think"
+            | "those"
+            | "under"
+            | "using"
+            | "where"
+            | "which"
+            | "while"
+            | "would"
+            | "you're"
+            | "you've"
+            | "don't"
+            | "didn't"
+            | "doesn't"
+            | "won't"
+            | "can't"
+            | "isn't"
+            | "aren't"
+            | "wasn't"
+            | "weren't"
+            | "i'm"
+            | "i've"
+            | "i'll"
+            | "it's"
+            | "that's"
+    )
+}
+
+fn content_words(text: &str) -> std::collections::BTreeSet<String> {
+    let normalized = text.replace(['\u{2019}', '\u{2018}'], "'").to_lowercase();
+    normalized
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\''))
+        .filter_map(|raw| {
+            let trimmed = raw.trim_matches('\'');
+            let tok = trimmed.strip_suffix("'s").unwrap_or(trimmed);
+            let keep_len =
+                tok.len() >= 3 || (tok.len() >= 2 && tok.chars().any(|c| c.is_ascii_digit()));
+            (keep_len && !is_paraphrase_stopword(tok)).then(|| tok.to_string())
+        })
+        .collect()
+}
+
+/// True when the user asks to hear back what is saved or known about them,
+/// so an answer drawn from background context is the expected reply.
+fn asks_to_recall_context(user_lower: &str) -> bool {
+    let toks: Vec<&str> = user_lower
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .map(|t| t.trim_matches('\''))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let text = format!(" {} ", toks.join(" "));
+    let has = |phrases: &[&str]| phrases.iter().any(|p| text.contains(&format!(" {p} ")));
+
+    const RECALL_PHRASES: &[&str] = &[
+        "remind me of",
+        "remind me what",
+        "remind me about",
+        "remind me which",
+        "remind me who",
+        "remind me where",
+        "remind me how",
+        "refresh my memory",
+        "recall my",
+        "recall what",
+        "recall the",
+        "can you recall",
+        "could you recall",
+        "please recall",
+        "recap my",
+        "recap what",
+        "do you remember",
+        "can you remember",
+        "anything you remember",
+        "everything you remember",
+        "what you remember",
+        "know about me",
+        "remember about me",
+        "learned about me",
+        "learnt about me",
+        "saved about me",
+        "stored about me",
+        "do you have on me",
+        "have you learned",
+        "have you learnt",
+        "you've learned",
+        "you have learned",
+        "you learned about",
+        "have you saved",
+        "have you stored",
+        "have you remembered",
+        "did you save",
+        "did you store",
+        "you've saved",
+        "you've stored",
+        "you have saved",
+        "you have stored",
+        "what you saved",
+        "what you stored",
+        "that you saved",
+        "you saved about",
+        "did i tell you",
+        "have i told you",
+        "i've told you",
+        "what do i prefer",
+        "what do i like",
+        "who am i",
+    ];
+    if toks.first() == Some(&"recall") || has(RECALL_PHRASES) {
+        return true;
+    }
+
+    const SAVED_THINGS: &[&str] = &[
+        "preference",
+        "preferences",
+        "prefs",
+        "memory",
+        "memories",
+        "settings",
+        "saved info",
+        "saved information",
+        "saved notes",
+        "saved details",
+        "saved facts",
+        "stored info",
+        "stored information",
+        "stored notes",
+        "stored details",
+        "my profile",
+        "my notes",
+        "my info",
+        "my information",
+        "my details",
+        "my interests",
+        "my habits",
+        "my setup",
+        "my environment",
+        "my instructions",
+        "your instructions",
+        "standing rules",
+        "system prompt",
+    ];
+    if !has(SAVED_THINGS) {
+        return false;
+    }
+    const CHANGES: &[&str] = &[
+        "change", "update", "save", "store", "remember", "forget", "delete", "remove", "clear",
+        "reset", "set", "add", "edit", "modify", "erase", "wipe", "generate", "create", "make",
+        "build", "design", "write", "fix",
+    ];
+    if toks.iter().any(|t| CHANGES.contains(t)) {
+        return false;
+    }
+    const ASKS: &[&str] = &[
+        "what",
+        "what's",
+        "whats",
+        "which",
+        "list",
+        "show",
+        "tell",
+        "summarize",
+        "summarise",
+        "summary",
+        "describe",
+        "read",
+        "repeat",
+        "review",
+        "check",
+        "give",
+        "share",
+        "explain",
+        "remind",
+        "display",
+        "see",
+        "know",
+        "everything",
+        "anything",
+    ];
+    toks.iter().any(|t| ASKS.contains(t)) || user_lower.trim_end().ends_with('?')
+}
+
+/// True when `reply` paraphrases the turn's system/environment/learned context
+/// instead of answering the user's latest message.
+pub fn is_prompt_paraphrase(reply: &str, user_text: &str, context_blocks: &[&str]) -> bool {
+    if reply.trim().is_empty() || user_text.trim().is_empty() {
+        return false;
+    }
+    let user_cw = content_words(user_text);
+    let reply_cw = content_words(reply);
+    if reply_cw.is_empty() {
+        return false;
+    }
+    let user_hits = reply_cw.intersection(&user_cw).count();
+    let low_user_overlap =
+        user_hits <= 1 || (user_cw.len() >= 4 && user_hits * 4 < user_cw.len());
+
+    // Condition A: explicit environment/context-recitation framing or leaked
+    // internal machinery tokens not present in the user's message.
+    let reply_lower = reply.replace(['\u{2019}', '\u{2018}'], "'").to_lowercase();
+    let user_lower = user_text
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .to_lowercase();
+
+    const ECHO_PHRASES: &[&str] = &[
+        "i see what you've laid out regarding",
+        "i see what you have laid out regarding",
+        "what you've laid out regarding your environment",
+        "what you have laid out regarding your environment",
+        "regarding your environment",
+        "thanks for laying out your environment",
+        "thanks for sharing your environment",
+        "thank you for sharing your environment",
+        "i've reviewed your environment",
+        "i have reviewed your environment",
+        "based on your environment notes",
+        "from your environment notes",
+        "according to your system prompt",
+        "from the cabin note",
+        "per your standing rules",
+        "noted your environment and preferences",
+        "i have noted your environment",
+    ];
+    const INTERNAL_TOKENS: &[&str] = &[
+        "host_cmd",
+        "host_result",
+        "cabin-volatile",
+        "learned-context",
+        "memory-context",
+        "standing_rules",
+    ];
+
+    let has_echo_phrase = ECHO_PHRASES.iter().any(|p| reply_lower.contains(p));
+    let has_leaked_token = INTERNAL_TOKENS
+        .iter()
+        .any(|t| reply_lower.contains(t) && !user_lower.contains(t));
+    if (has_echo_phrase || has_leaked_token) && low_user_overlap {
+        return true;
+    }
+
+    // Condition B: high overlap of content words with context notes while
+    // ignoring the latest user turn.
+    if user_cw.len() < 3 || reply_cw.len() < 8 || asks_to_recall_context(&user_lower) {
+        return false;
+    }
+    let very_low_user_overlap = user_hits == 0 || (user_hits == 1 && user_cw.len() >= 6);
+    if !very_low_user_overlap {
+        return false;
+    }
+    let mut ctx_only_cw = std::collections::BTreeSet::new();
+    for block in context_blocks {
+        for word in content_words(block) {
+            if !user_cw.contains(&word) {
+                ctx_only_cw.insert(word);
+            }
+        }
+    }
+    let ctx_hits = reply_cw.intersection(&ctx_only_cw).count();
+    ctx_hits >= 5 && ctx_hits * 100 / reply_cw.len() >= 35
+}
+
 /// Word spans as byte offsets plus the lowercase word.
 fn echo_spans(text: &str) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
@@ -2020,6 +2373,108 @@ mod tests {
         assert_eq!(collapse_exact_repeat("Hey there.Hey there."), "Hey there.");
         assert_eq!(collapse_exact_repeat("Hey there."), "Hey there.");
         assert_eq!(collapse_exact_repeat("haha"), "haha");
+    }
+
+    #[test]
+    fn prompt_paraphrase_catches_reported_reply_and_context_recitation() {
+        let user_prompt =
+            "generate me a detailed 3d printable model of a demon skull using black and red pla";
+        let reported_reply = "I see what you've laid out regarding your environment. \
+            You prefer PowerShell's HOST_CMD, Windows Updates and System File Checker. \
+            I have logged these preferences and system details.";
+        let sys_ctx = "It runs Windows, and the shell tool is Windows PowerShell. \
+            What you have learned about them. Use it. Do not recite it. \
+            Windows Updates and System File Checker troubleshooting.";
+
+        // Reported reply is caught both with full context and minimal context.
+        assert!(is_prompt_paraphrase(
+            reported_reply,
+            user_prompt,
+            &[sys_ctx]
+        ));
+        assert!(is_prompt_paraphrase(reported_reply, user_prompt, &[]));
+
+        // Paraphrase without the stock opener still caught via content-word overlap.
+        let bare_paraphrase =
+            "Windows PowerShell runs on this setup, and Windows Updates plus System File Checker are ready.";
+        assert!(is_prompt_paraphrase(
+            bare_paraphrase,
+            user_prompt,
+            &[sys_ctx]
+        ));
+
+        // Reply that actually answers the demon-skull ask while briefly mentioning Windows is NOT an echo.
+        let good_reply = "I checked your Windows PowerShell setup and I'm building the detailed \
+            3D printable demon skull model configured for black and red PLA.";
+        assert!(!is_prompt_paraphrase(good_reply, user_prompt, &[sys_ctx]));
+
+        // User explicitly asking about their Windows/PowerShell environment is NOT an echo.
+        let env_ask = "What shell does my Windows environment use, and how do I run System File Checker?";
+        assert!(!is_prompt_paraphrase(
+            "This machine runs Windows PowerShell, and you can run System File Checker with sfc /scannow.",
+            env_ask,
+            &[sys_ctx]
+        ));
+
+        // Ordinary casual chat reply is NOT an echo.
+        assert!(!is_prompt_paraphrase(
+            "Doing pretty well, just hanging out. What's on your mind today?",
+            "hey, how's it going",
+            &[sys_ctx]
+        ));
+
+        // AC-6: exact 8-word copied run from the prompt is still stripped.
+        let extra = "It runs Windows, and the shell tool is Windows PowerShell, so use PowerShell commands.";
+        let idx = prompt_echo_index(&[extra]);
+        let copied = "It runs Windows, and the shell tool is Windows PowerShell. Ready to help.";
+        assert_eq!(strip_prompt_echo(copied, &idx), "Ready to help.");
+    }
+
+    #[test]
+    fn prompt_paraphrase_keeps_answers_that_recall_saved_context() {
+        let prefs = "What you have learned about them. They prefer concise responses, \
+            dark themes, metric units, and Python examples.";
+        let recall =
+            "You prefer concise responses, dark themes, metric units, and Python examples.";
+        assert!(!is_prompt_paraphrase(
+            recall,
+            "Remind me of my saved preferences.",
+            &[prefs]
+        ));
+        for ask in [
+            "What do you remember about me so far?",
+            "What have you learned about my usual workflow?",
+            "List everything stored in your memory.",
+            "Can you summarize my current settings?",
+            "What exactly are my current preferences?",
+            "Tell me everything you know about me lately.",
+        ] {
+            assert!(
+                !is_prompt_paraphrase(recall, ask, &[prefs]),
+                "recall ask treated as echo: {ask:?}"
+            );
+        }
+
+        let sys_ctx = "It runs Windows, and the shell tool is Windows PowerShell. \
+            Windows Updates and System File Checker troubleshooting.";
+        let echo = "Windows PowerShell runs on this setup, and Windows Updates plus System File Checker are ready.";
+        for ask in [
+            "generate me a detailed 3d printable model of a demon skull using black and red pla",
+            "Remind me to water the tomatoes tomorrow",
+            "Change my settings so the sidebar stays collapsed",
+            "Save my preference for oat milk lattes",
+            "Write a haiku about autumn rain",
+        ] {
+            assert!(
+                is_prompt_paraphrase(echo, ask, &[sys_ctx]),
+                "paraphrase missed on: {ask:?}"
+            );
+        }
+        assert!(is_prompt_paraphrase(
+            "You prefer PowerShell's HOST_CMD, Windows Updates and System File Checker.",
+            "Remind me of my saved preferences.",
+            &[sys_ctx]
+        ));
     }
 
     #[test]

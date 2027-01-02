@@ -3,9 +3,12 @@
 //! settle comes as a `control_request` line (`can_use_tool`), and the turn
 //! waits for a `control_response` line on stdin. Pure: lines in, lines out.
 
+use std::path::Path;
+
 use serde_json::{json, Value};
 
 use crate::gate::PermAnswer;
+use crate::perm::{Action, PatMode, Policy, Rule, Tool};
 
 /// One tool Claude Code wants to run, waiting on the user.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,14 +33,174 @@ impl ToolAsk {
     /// `Bash` as a command, `Write` and the edit tools as file writes. A hard
     /// stop can only be allowed on this computer, never from a paired chat.
     pub fn is_hard(&self) -> bool {
-        let native = match self.tool.as_str() {
-            "Bash" => "run_terminal_command",
-            "Write" => "write",
-            "Edit" | "MultiEdit" | "NotebookEdit" => "search_replace",
-            _ => return false,
-        };
-        crate::harness::hard_class(native, &self.input.to_string()).is_some()
+        self.native_call()
+            .is_some_and(|(name, arguments)| crate::harness::hard_class(name, &arguments).is_some())
     }
+
+    /// This call as the app's matching tool and its arguments, so the app's
+    /// gate, rules and backups read it. `None` for a tool with no match.
+    pub(crate) fn native_call(&self) -> Option<(&'static str, String)> {
+        let text = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| self.input[*key].as_str())
+                .unwrap_or_default()
+        };
+        let file = text(&["file_path", "notebook_path", "path"]);
+        let (name, arguments) = match self.tool.as_str() {
+            "Bash" | "PowerShell" => (
+                "run_terminal_command",
+                json!({ "command": text(&["command"]) }),
+            ),
+            "Write" => (
+                "write",
+                json!({ "path": file, "content": text(&["content"]) }),
+            ),
+            "Edit" => (
+                "search_replace",
+                json!({
+                    "file_path": file,
+                    "old_string": text(&["old_string"]),
+                    "new_string": text(&["new_string"]),
+                }),
+            ),
+            "MultiEdit" | "NotebookEdit" => ("search_replace", json!({ "file_path": file })),
+            "Read" => ("read_file", json!({ "target_file": file })),
+            "Grep" => (
+                "grep",
+                json!({ "path": file, "pattern": text(&["pattern"]) }),
+            ),
+            "Glob" => (
+                "glob",
+                json!({ "path": file, "pattern": text(&["pattern"]) }),
+            ),
+            _ => return None,
+        };
+        Some((name, arguments.to_string()))
+    }
+}
+
+/// The user's deny rules for `workspace`, the project's
+/// `.claude/settings.json` included, which `--restricted` would drop.
+pub(crate) fn deny_policy(workspace: &Path) -> Policy {
+    let mut policy = Policy::load(workspace);
+    policy.rules.retain(|rule| rule.action == Action::Deny);
+    policy.grants.clear();
+    policy
+}
+
+/// Deny rules as `--disallowedTools` takes them, so they also hold for the
+/// calls Claude Code runs without asking (reads, read-only commands).
+pub(crate) fn denied_rules(policy: &Policy, workspace: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for rule in policy.rules.iter().filter(|r| r.action == Action::Deny) {
+        for text in denied_forms(rule, workspace) {
+            if !out.contains(&text) {
+                out.push(text);
+            }
+        }
+    }
+    out
+}
+
+fn denied_forms(rule: &Rule, workspace: &Path) -> Vec<String> {
+    let pattern = rule
+        .pattern
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "*");
+    // A line break can't go on a Windows command line. Such a rule still
+    // holds for every call Claude Code asks about.
+    if rule.mode != PatMode::Glob || pattern.is_some_and(|p| p.chars().any(char::is_control)) {
+        return Vec::new();
+    }
+    let Some(pattern) = pattern else {
+        let tools: &[&str] = match rule.tool {
+            Tool::Any => &["Read", "Grep", "Glob", "Bash", "Edit", "Write"],
+            Tool::Bash => &["Bash"],
+            Tool::Read => &["Read", "Grep", "Glob"],
+            Tool::Edit => &["Edit", "Write"],
+            Tool::Grep => &["Grep", "Glob"],
+            _ => &[],
+        };
+        return tools.iter().map(|t| t.to_string()).collect();
+    };
+    // The app's deny rule matches every command that starts with the pattern.
+    let command = || {
+        let star = if pattern.ends_with('*') { "" } else { "*" };
+        format!("Bash({pattern}{star})")
+    };
+    let path = |tool: &str| claude_path(pattern, workspace).map(|p| format!("{tool}({p})"));
+    match rule.tool {
+        Tool::Bash => vec![command()],
+        // Claude Code reads no path on a Grep or Glob rule: only a Read rule
+        // keeps those searches out of a path.
+        Tool::Read | Tool::Grep => path("Read").into_iter().collect(),
+        Tool::Edit => path("Edit").into_iter().collect(),
+        Tool::Any => [Some(command()), path("Read"), path("Edit")]
+            .into_iter()
+            .flatten()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A path pattern of the app's rules in Claude Code's form: `//abs` from the
+/// root, `//c/dir` for a drive, `/rel` from the chat's folder.
+fn claude_path(pattern: &str, workspace: &Path) -> Option<String> {
+    let slashed = |raw: &str| {
+        let raw = crate::harness::backup::normalize_windows_drive_path(raw).replace('\\', "/");
+        raw.strip_prefix("//?/").map(str::to_string).unwrap_or(raw)
+    };
+    let drive = |p: &str| {
+        let b = p.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
+    };
+    let pattern = slashed(pattern);
+    if pattern == "~" {
+        return Some("~/**".into());
+    }
+    if pattern.starts_with("~/") {
+        return Some(pattern);
+    }
+    let absolute = pattern.starts_with('/') || drive(&pattern);
+    let climbs = pattern.split('/').any(|part| part == "..");
+    let full = if absolute {
+        pattern
+    } else if climbs {
+        let ws = slashed(&workspace.to_string_lossy());
+        format!("{}/{pattern}", ws.trim_end_matches('/'))
+    } else {
+        let parts: Vec<&str> = pattern
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        return (!parts.is_empty()).then(|| format!("/{}", parts.join("/")));
+    };
+    let (root, rest) = if drive(&full) {
+        (format!("//{}", full[..1].to_ascii_lowercase()), &full[2..])
+    } else if full.starts_with('/') {
+        ("/".to_string(), full.as_str())
+    } else {
+        return None;
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    let sep = if root == "/" {
+        "/"
+    } else if parts.is_empty() {
+        ""
+    } else {
+        "/"
+    };
+    Some(format!("{root}{sep}{}", parts.join("/")))
 }
 
 /// A `control_request` line: a tool to ask about, or another request this
@@ -166,6 +329,14 @@ pub fn answer_line(ask: &ToolAsk, answer: PermAnswer) -> String {
         }),
     };
     success(&ask.request_id, response)
+}
+
+/// The line that refuses `ask` with the reason the app's gate gave.
+pub(crate) fn deny_line(ask: &ToolAsk, why: &str) -> String {
+    success(
+        &ask.request_id,
+        json!({ "behavior": "deny", "message": why }),
+    )
 }
 
 /// The line that turns down a control request this app doesn't take.

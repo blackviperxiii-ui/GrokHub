@@ -217,6 +217,10 @@ fn list(config: &Path) -> Result<Vec<Model>, String> {
                 format!("{relative}/{file_name}")
             };
             if kind.is_dir() && !relative.is_empty() {
+                // Intermediate cuts that older splits left behind.
+                if file_name == "_work" && relative != "splits" {
+                    continue;
+                }
                 pending.push((entry.path(), name));
             } else if kind.is_file() && relative != "splits" {
                 if let Some(format) = format_of(&entry.path()) {

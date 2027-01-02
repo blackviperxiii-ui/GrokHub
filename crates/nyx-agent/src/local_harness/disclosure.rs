@@ -2,10 +2,15 @@
 //! `tool_search` and `load_tool_schema`. The shown list only grows at its end
 //! within a chat, so the tool prefix stays cacheable.
 
+use std::sync::Mutex;
+
+use nyx_core::local_facts::routing::Domain;
 use serde_json::Value;
 
 use super::Tier;
+use crate::brain::Intent;
 use crate::client::{InputItem, ResponsesRequest};
+use crate::tools::coding::{self, Withheld};
 use crate::tools::registry::{self, LOAD_TOOL_SCHEMA, TOOL_SEARCH};
 
 const INDEX_AT: &str = "Full deferred index:\n";
@@ -22,7 +27,149 @@ pub(crate) struct Shown {
     /// The tools the current ask and recent calls want, best first.
     ranked: Vec<String>,
     search: Option<String>,
+    /// What the index in `search` was built for.
+    built_for: (bool, Withheld),
+    /// `held` came from a read-only chat's own list.
+    readonly: bool,
 }
+
+/// What decides the tools one step shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// Tools shown before the rest wait to be loaded.
+    pub(crate) budget: usize,
+    /// The kind of work the turn is, when known.
+    pub(crate) domain: Option<Domain>,
+    /// A coding turn: it starts from [`coding::STARTING_SET`].
+    pub(crate) coding: bool,
+}
+
+/// The domain of `id`'s current turn, read from its Brief until the task
+/// profile supplies one. `None` when the Brief is unsure.
+pub(crate) fn interim_domain(id: &str, ask: &str, coding_turn: bool) -> Option<Domain> {
+    if coding_turn {
+        return Some(Domain::Code);
+    }
+    let brief = crate::checkpoint::turn_brief(id)?;
+    if brief.by == "default" || brief.confidence < 50 {
+        return None;
+    }
+    if ask.len() > 16_000 {
+        return Some(Domain::LongContext);
+    }
+    Some(match (brief.intent, brief.domain.as_str()) {
+        (Intent::Task | Intent::Repair, "code") => Domain::Code,
+        (Intent::Task | Intent::Repair | Intent::Image, _) => Domain::Agentic,
+        (Intent::Creative, _) => Domain::Writing,
+        (Intent::Research, _) => Domain::Reasoning,
+        (Intent::Question, "planning") => Domain::Reasoning,
+        (Intent::Question | Intent::Chat, _) => Domain::Chat,
+        (Intent::Background, _) => return None,
+    })
+}
+
+/// Tools a turn in `domain` is shown after the ones its ask names.
+fn domain_tools(domain: Option<Domain>) -> &'static [&'static str] {
+    match domain {
+        Some(Domain::Agentic) => &["run_terminal_command", "todo_write"],
+        Some(Domain::Reasoning) => &["web_search", "read_file"],
+        Some(Domain::LongContext) => &["grep", "session_search"],
+        Some(Domain::Writing) => &["read_file"],
+        Some(Domain::Code | Domain::Chat) | None => &[],
+    }
+}
+
+/// Tools outside the starting set that a coding ask names. The words are
+/// narrower than [`GROUPS`]: "search", "memory" and "server" are everyday
+/// code words.
+const BESIDE_CODE: &[(&[&str], &str)] = &[
+    (&["http://", "https://", "www."], "web_fetch"),
+    (
+        &[
+            "search the web",
+            "web search",
+            "search online",
+            "look up",
+            "look online",
+            "google",
+            "online docs",
+            "latest version",
+            "latest release",
+            "release notes",
+            "changelog of",
+            "documentation for",
+            "docs for",
+            "on the internet",
+            "research",
+        ],
+        "web_search",
+    ),
+    (
+        &["subagent", "sub-agent", "delegate", "in parallel"],
+        "spawn_subagent",
+    ),
+    (&["skill"], "skill"),
+    (
+        &["board", "ticket", "backlog", "notion", "my card"],
+        "board_cards",
+    ),
+    (&["review", "audit", "findings"], "report_findings"),
+    (
+        &[
+            "rename the file",
+            "rename file",
+            "move the file",
+            "move file",
+        ],
+        "rename_path",
+    ),
+    (
+        &["delete the file", "delete file", "remove the file"],
+        "delete_file",
+    ),
+    (
+        &["kill", "stop the server", "stop the process"],
+        "kill_command_or_subagent",
+    ),
+    (
+        &["in the background", "background"],
+        "get_command_or_subagent_output",
+    ),
+    (&["patch", "diff"], "apply_patch"),
+    (
+        &[
+            "references",
+            "go to definition",
+            "diagnostics",
+            "type error",
+        ],
+        "lsp",
+    ),
+    (&["remember that", "keep in mind"], "remember"),
+    (
+        &["earlier chat", "previous chat", "last conversation"],
+        "session_search",
+    ),
+    (&["screenshot", "on my screen"], "look_at_screen"),
+];
+
+/// Tools a coding turn's index names first; a search finds the rest.
+const CODE_INDEX: &[&str] = &[
+    "web_search",
+    "web_fetch",
+    "skill",
+    "spawn_subagent",
+    "ask_user_question",
+    "report_findings",
+    "board_cards",
+    "rename_path",
+    "delete_file",
+    "kill_command_or_subagent",
+    "run_tool_script",
+    "recall_memory",
+    "remember",
+    "session_search",
+];
 
 fn name(t: &Value) -> &str {
     t["name"].as_str().unwrap_or("")
@@ -481,6 +628,8 @@ struct Ask<'a> {
     hits: Vec<u32>,
     /// The same for [`MAKING`].
     making: Vec<u32>,
+    /// The turn's domain says it is about code.
+    code: bool,
 }
 
 fn words(low: &str) -> Vec<&str> {
@@ -512,6 +661,7 @@ impl<'a> Ask<'a> {
             low,
             hits,
             making,
+            code: false,
         }
     }
 
@@ -547,6 +697,9 @@ impl<'a> Ask<'a> {
     /// them than of any group that is not about files or commands. One loose
     /// word ("update me on the weather") does not give the code tools the list.
     fn coding(&self) -> bool {
+        if self.code {
+            return true;
+        }
         let other = self
             .hits
             .iter()
@@ -678,8 +831,136 @@ fn relevant(tools: &[Value], ranked: &[String], budget: usize) -> Vec<String> {
     out
 }
 
-/// Narrow `req.tools` to what this turn needs. False when this list is left
-/// whole: no discovery tools, a helper's or a job's fixed set.
+/// Tools a coding ask names outside the starting core, best first.
+fn beside_code(ask: &Ask, reachable: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let words = words(&ask.low);
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |n: &str| {
+        if reachable(n) && !out.iter().any(|o| o == n) {
+            out.push(n.to_string());
+        }
+    };
+    for w in &words {
+        if w.contains('_') && *w != TOOL_SEARCH && *w != LOAD_TOOL_SCHEMA {
+            add(w);
+        }
+    }
+    if crate::brain::is_picture_ask(ask.text) {
+        add(registry::IMAGE_GENERATE);
+    }
+    for (keys, tool) in BESIDE_CODE {
+        if keys.iter().any(|k| hit(&ask.low, &words, k)) {
+            add(tool);
+        }
+    }
+    out
+}
+
+/// A coding turn's tools, best first: the core, up to a few the ask names,
+/// then the rest of the starting set.
+fn coding_order(named: &[String], reachable: &dyn Fn(&str) -> bool, budget: usize) -> Vec<String> {
+    let start: Vec<&str> = coding::STARTING_SET
+        .iter()
+        .copied()
+        .filter(|n| reachable(n))
+        .collect();
+    let core = coding::STARTING_CORE.min(start.len());
+    let mut out: Vec<String> = start[..core].iter().map(|n| (*n).to_string()).collect();
+    let room = (budget / 4).max(1);
+    let extra: Vec<String> = named
+        .iter()
+        .filter(|n| !out.contains(n))
+        .take(room)
+        .cloned()
+        .collect();
+    out.extend(extra);
+    for n in &start[core..] {
+        if !out.iter().any(|o| o == n) {
+            out.push((*n).to_string());
+        }
+    }
+    out
+}
+
+/// Schemas the 40-tool cap parked for each chat's newest request.
+static PARKED: Mutex<crate::lru_map::LruMap<Vec<Value>>> =
+    Mutex::new(crate::lru_map::LruMap::new(64));
+
+/// Remember the schemas `id`'s newest request went without, so an on-device
+/// step can still show or load them.
+pub(crate) fn note_parked(id: &str, parked: Vec<Value>) {
+    if id.is_empty() {
+        return;
+    }
+    let mut all = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    if parked.is_empty() {
+        all.remove(id);
+    } else {
+        all.insert(id, parked);
+    }
+}
+
+fn parked(id: &str) -> Vec<Value> {
+    let mut all = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    all.get(id)
+        .map(|list| {
+            list.iter()
+                .filter(|t| registry::is_parked(id, name(t)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Note whether `id`'s current turn is a coding turn that reaches every tool.
+pub(crate) fn note_open_coding(id: &str, open: bool) {
+    if id.is_empty() || (!open && !open_coding(id)) {
+        return;
+    }
+    super::with_session(id, |s| s.open_coding = open);
+}
+
+pub(crate) fn open_coding(id: &str) -> bool {
+    super::session(id).is_some_and(|s| s.open_coding)
+}
+
+/// Whether [`disclose_for`] can narrow `tools` for `id`.
+pub(crate) fn can_disclose(id: &str, tools: &[Value]) -> bool {
+    let has = |n: &str| tools.iter().any(|t| name(t) == n);
+    !(id.is_empty()
+        || !has(TOOL_SEARCH)
+        || !has(LOAD_TOOL_SCHEMA)
+        || tools.iter().any(|t| name(t).is_empty())
+        || crate::run::has_job_tool_set(id)
+        || crate::subagent::fork_tools(id).is_some())
+}
+
+/// The tools a coding turn in `id` starts from, given the list `tools`.
+pub(crate) fn starting_tools(id: &str, tools: &[Value]) -> Vec<String> {
+    let parked = parked(id);
+    let index = index_names(tools);
+    let has =
+        |n: &str| tools.iter().chain(&parked).any(|t| name(t) == n) || index.iter().any(|i| i == n);
+    coding::STARTING_SET
+        .iter()
+        .copied()
+        .chain([TOOL_SEARCH, LOAD_TOOL_SCHEMA])
+        .filter(|n| has(n))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The plan for `id`'s step on the model serving `model`.
+pub(crate) fn plan(id: &str, model: &str, ask: &str, tier: Tier, n_ctx: u64, coding: bool) -> Plan {
+    Plan {
+        budget: super::tool_budget(super::ability(model, true), tier, n_ctx),
+        domain: interim_domain(id, ask, coding),
+        coding,
+    }
+}
+
+/// [`disclose_for`] with the budget of `tier` and no domain.
+#[cfg(test)]
 pub(crate) fn disclose(
     req: &mut ResponsesRequest,
     ask: &str,
@@ -687,45 +968,117 @@ pub(crate) fn disclose(
     keep: &[&str],
     new_turn: bool,
 ) -> bool {
+    let plan = Plan {
+        budget: tier.tool_budget(),
+        domain: None,
+        coding: false,
+    };
+    disclose_for(req, ask, plan, keep, new_turn)
+}
+
+/// Narrow `req.tools` to what this turn needs. False when this list is left
+/// whole: no discovery tools, a helper's or a job's fixed set.
+pub(crate) fn disclose_for(
+    req: &mut ResponsesRequest,
+    ask: &str,
+    plan: Plan,
+    keep: &[&str],
+    new_turn: bool,
+) -> bool {
     let id = req.conversation_id.clone();
-    let has = |n: &str| req.tools.iter().any(|t| name(t) == n);
-    if id.is_empty()
-        || !has(TOOL_SEARCH)
-        || !has(LOAD_TOOL_SCHEMA)
-        || req.tools.iter().any(|t| name(t).is_empty())
-        || crate::run::has_job_tool_set(&id)
-        || crate::subagent::fork_tools(&id).is_some()
-    {
+    if !can_disclose(&id, &req.tools) {
         return false;
     }
     let pinned = registry::pinned_tools(&id);
+    let readonly = registry::session_is_readonly(&id);
     let in_use: Vec<String> = used(&req.input).into_iter().map(str::to_string).collect();
-    let budget = tier.tool_budget();
+    let budget = plan.budget;
     // Print Lab's state rides along with every ask and names every printer word.
     let typed = nyx_core::at_context::without_print_lab(ask);
-    let ask = Ask::new(&typed);
+    let mut ask = Ask::new(&typed);
+    ask.code = plan.domain == Some(Domain::Code);
     let mut offered = std::mem::take(&mut req.tools);
-    // Some tools wait behind `load_tool_schema` in a plain chat; the ones
-    // this ask leads with join the end of the list here.
-    let mut waiting: Vec<&str> = if ask.coding() {
-        GROUPS[CODING].1[..CODING_FIRST.min(budget)]
-            .iter()
-            .copied()
-            .filter(|n| !offered.iter().any(|t| name(t) == *n))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    for n in ask.to_preload(&offered) {
-        if !waiting.contains(&n) {
-            waiting.push(n);
+    for t in parked(&id) {
+        if !offered.iter().any(|o| name(o) == name(&t)) {
+            offered.push(t);
         }
     }
-    if !waiting.is_empty() {
-        offered.extend(registry::load_for_ask(&id, &waiting));
-    }
-    let best = ranked(&offered, &ask, budget);
-    let wanted = relevant(&offered, &best, budget);
+    let withheld = if plan.coding {
+        Withheld::of(&id)
+    } else {
+        Withheld::default()
+    };
+    let (best, wanted) = if plan.coding {
+        withheld.drop_from(&mut offered);
+        let index = index_names(&offered);
+        let reachable = |n: &str| {
+            !withheld.holds(n)
+                && (offered.iter().any(|t| name(t) == n) || index.iter().any(|i| i == n))
+        };
+        // The connector tools the request was given for this ask.
+        let mut named = coding::connector_tools(&typed, readonly);
+        named.retain(|n| offered.iter().any(|t| name(t) == n));
+        named.extend(beside_code(&ask, &reachable));
+        let mut best = coding_order(&named, &reachable, budget);
+        let missing: Vec<&str> = best
+            .iter()
+            .take(budget)
+            .map(String::as_str)
+            .filter(|n| !offered.iter().any(|t| name(t) == *n))
+            .collect();
+        if !missing.is_empty() {
+            offered.extend(registry::load_for_ask(&id, &missing));
+            best.retain(|n| offered.iter().any(|t| name(t) == n));
+        }
+        let wanted: Vec<String> = best.iter().take(budget).cloned().collect();
+        // What the ask named leads the extras a tight window keeps.
+        let mut ranked: Vec<String> = named.into_iter().filter(|n| wanted.contains(n)).collect();
+        ranked.extend(
+            best.into_iter()
+                .filter(|n| !ranked.contains(n))
+                .collect::<Vec<_>>(),
+        );
+        (ranked, wanted)
+    } else {
+        // Some tools wait behind `load_tool_schema` in a plain chat; the ones
+        // this ask leads with join the end of the list here.
+        let mut waiting: Vec<&str> = if ask.coding() {
+            GROUPS[CODING].1[..CODING_FIRST.min(budget)]
+                .iter()
+                .copied()
+                .filter(|n| !offered.iter().any(|t| name(t) == *n))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for n in ask.to_preload(&offered) {
+            if !waiting.contains(&n) {
+                waiting.push(n);
+            }
+        }
+        let by_domain = domain_tools(plan.domain);
+        for n in by_domain {
+            let web = matches!(*n, "web_search" | "web_fetch");
+            if !web
+                && !waiting.contains(n)
+                && !offered.iter().any(|t| name(t) == *n)
+                && indexed(&offered, n)
+            {
+                waiting.push(n);
+            }
+        }
+        if !waiting.is_empty() {
+            offered.extend(registry::load_for_ask(&id, &waiting));
+        }
+        let mut best = ranked(&offered, &ask, budget);
+        for n in by_domain {
+            if !best.iter().any(|b| b == n) && offered.iter().any(|t| name(t) == *n) {
+                best.push((*n).to_string());
+            }
+        }
+        let wanted = relevant(&offered, &best, budget);
+        (best, wanted)
+    };
     req.tools = super::with_session(&id, |s| {
         let shown = s.tools.get_or_insert_with(Shown::default);
         let is_offered = |n: &str| offered.iter().any(|t| name(t) == n);
@@ -733,7 +1086,13 @@ pub(crate) fn disclose(
         if new_turn {
             shown.fresh = 0;
         }
-        if new_turn && shown.order.len() > limit {
+        let built_for = (plan.coding, withheld.clone());
+        let turned = shown.built_for != built_for;
+        if turned {
+            shown.built_for = built_for;
+            shown.search = None;
+        }
+        if (turned && new_turn) || (new_turn && shown.order.len() > limit) {
             shown.order.clear();
             shown
                 .revealed
@@ -764,12 +1123,18 @@ pub(crate) fn disclose(
         for t in &offered {
             let n = name(t);
             // Connector tools and anything outside the known groups were
-            // offered on purpose.
-            if !known(n) && n != TOOL_SEARCH && n != LOAD_TOOL_SCHEMA {
+            // offered on purpose. A coding turn holds them for loading.
+            let wanted_here = if plan.coding {
+                n == crate::tools::project_folder::NAME
+            } else {
+                !known(n)
+            };
+            if wanted_here && n != TOOL_SEARCH && n != LOAD_TOOL_SCHEMA {
                 add(n);
             }
         }
         shown.order = next;
+        shown.readonly = readonly;
         let earlier = shown.revealed.len() - shown.fresh.min(shown.revealed.len());
         let fallback: &[&str] = if pinned.is_empty() {
             &[]
@@ -790,7 +1155,13 @@ pub(crate) fn disclose(
             .collect();
         let search = shown
             .search
-            .get_or_insert_with(|| index_for(&offered))
+            .get_or_insert_with(|| {
+                if plan.coding {
+                    coding_index(&offered, &withheld)
+                } else {
+                    index_for(&offered)
+                }
+            })
             .clone();
         let mut out: Vec<Value> = shown
             .order
@@ -803,6 +1174,63 @@ pub(crate) fn disclose(
         out
     });
     true
+}
+
+fn search_desc(offered: &[Value]) -> &str {
+    offered
+        .iter()
+        .find(|t| name(t) == TOOL_SEARCH)
+        .and_then(|t| t["description"].as_str())
+        .unwrap_or("")
+}
+
+/// Every name in the deferred index `tool_search` carries.
+fn index_names(offered: &[Value]) -> Vec<String> {
+    search_desc(offered)
+        .split_once(INDEX_AT)
+        .map(|(_, index)| {
+            index
+                .lines()
+                .filter_map(|l| l.split(" — ").next())
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A short index for a coding turn: the tools such turns reach for and the
+/// toolsets. A search still covers every tool.
+fn coding_index(offered: &[Value], withheld: &Withheld) -> String {
+    let desc = search_desc(offered);
+    let Some((_, index)) = desc.split_once(INDEX_AT) else {
+        return desc.to_string();
+    };
+    let listed = index_names(offered);
+    let names: Vec<&str> = coding::STARTING_SET[coding::STARTING_CORE..]
+        .iter()
+        .chain(CODE_INDEX)
+        .copied()
+        .filter(|n| {
+            !withheld.holds(n)
+                && (listed.iter().any(|l| l == n) || offered.iter().any(|t| name(t) == *n))
+        })
+        .collect();
+    let mut sets: Vec<&str> = index
+        .lines()
+        .filter(|l| !withheld.holds(l.split(" — ").next().unwrap_or("")))
+        .filter_map(|l| l.rsplit_once(" [").and_then(|(_, s)| s.strip_suffix(']')))
+        .collect();
+    sets.sort_unstable();
+    sets.dedup();
+    let mut out = format!(
+        "Find any other tool by keyword, then call load_tool_schema. Tools include: {}.",
+        names.join(", ")
+    );
+    if !sets.is_empty() {
+        out.push_str(&format!(" Toolsets: {}.", sets.join(", ")));
+    }
+    out
 }
 
 /// One compact, fixed list of every tool this chat can reach by name.
@@ -869,6 +1297,14 @@ impl Shown {
     fn loaded_now(&self) -> impl Iterator<Item = &String> {
         self.revealed.iter().rev().take(self.fresh)
     }
+}
+
+/// The tools held back from `id` came from the list its read-only gate
+/// offered, so each of them may be shown.
+pub(crate) fn held_readonly(id: &str) -> bool {
+    super::session(id)
+        .and_then(|s| s.tools)
+        .is_some_and(|s| s.readonly)
 }
 
 /// The schema of a held tool, which the next step then shows.

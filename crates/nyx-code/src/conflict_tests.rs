@@ -250,12 +250,11 @@ fn a_program_the_repository_names_never_runs() {
                 .into()
         )
     );
-    sh_git(&f.work, &["config", "filter.mine.clean", "touch ran"]);
-    f.write(".gitattributes", "*.txt filter=mine\n");
+    sh_git(&f.work, &["config", "core.gitProxy", "touch ran"]);
     assert_eq!(
         list(&f.work),
         Err(
-            "This repository's own git config sets filter.mine.clean; resolve this from your terminal."
+            "This repository's own git config sets core.gitproxy; resolve this from your terminal."
                 .into()
         )
     );
@@ -333,4 +332,45 @@ fn a_side_stored_with_crlf_is_still_that_side() {
     // Not hand edits, so there is nothing to keep, and Manual works.
     assert_eq!(f.pick("a[1].txt", Pick::Manual).unwrap().kept, None);
     assert_eq!(f.holds("a[1].txt"), Holds::Markers);
+}
+
+#[test]
+fn conflicts_resolve_with_the_repositorys_own_settings_and_in_a_submodule() {
+    let f = merging("own-config");
+    for (key, value) in [
+        ("core.sshCommand", "ssh -i key"),
+        ("credential.helper", "store"),
+        ("filter.lfs.clean", "cat"),
+        ("filter.lfs.smudge", "cat"),
+    ] {
+        sh_git(&f.work, &["config", key, value]);
+        assert_eq!(f.holds("a[1].txt"), Holds::Markers, "{key}");
+        f.pick("a[1].txt", Pick::Theirs).unwrap();
+        assert_eq!(f.read("a[1].txt"), "theirs\n");
+        f.pick("a[1].txt", Pick::Manual).unwrap();
+    }
+
+    let mut f = repo("submodule");
+    let outer = f.root.join("outer");
+    std::fs::create_dir_all(&outer).unwrap();
+    sh_git(&outer, &["init", "-q"]);
+    sh_git(
+        &outer,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            f.work.to_str().unwrap(),
+            "inner",
+        ],
+    );
+    f.work = outer.join("inner");
+    assert!(!try_git(&f.work, &["merge", "origin/side"]).0);
+    assert_eq!(f.holds("a[1].txt"), Holds::Markers);
+    f.pick("a[1].txt", Pick::Theirs).unwrap();
+    assert_eq!(f.read("a[1].txt"), "theirs\n");
+    let left = mark_resolved(&f.work, "a[1].txt").unwrap();
+    assert_eq!(left.files.len(), 1);
 }

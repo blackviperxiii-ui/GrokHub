@@ -13,9 +13,13 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+use nyx_core::local_facts::routing::{self, Domain};
+use nyx_core::local_facts::ToolStanding;
 use nyx_core::local_setup::{self, ModelKind, UseCase};
 
 use super::{ladder, local, local_scale, sizing};
+
+pub mod records;
 
 thread_local! {
     /// Measured decode tok/s by model id (bare or prefixed). Used by
@@ -103,6 +107,12 @@ pub fn fits_surface(surface: LocalSurface, id: &str) -> bool {
         return match surface {
             LocalSurface::Chat => !is_coding,
             LocalSurface::Code => is_coding,
+        };
+    }
+    if let Some(code) = records::listed_skill(raw, Domain::Code) {
+        return match surface {
+            LocalSurface::Chat => true,
+            LocalSurface::Code => code >= routing::current().thresholds().standard,
         };
     }
     let is_coding = local::is_coding_local_id(raw);
@@ -325,26 +335,67 @@ pub fn tier_for_turn(
     }
 }
 
-/// Known engine tool-call standing for a local model on `engine_build`.
-/// Reads catalog capability metadata first, then falls back to family guards
-/// for non-catalog ids (Qwen4 #34529 -> Held; Gemma 4 open tool bugs -> NotDefault).
-pub fn coding_tool_standing(
-    id: &str,
+/// Known engine tool-call standing for a local model on `engine_build`:
+/// the catalog's facts, then the routing facts for that exact id, then tool
+/// results measured here, then what its GGUF architecture is known for. A
+/// model nothing is known about is usable but not the default.
+pub fn coding_tool_standing(id: &str, engine_build: Option<u32>) -> ToolStanding {
+    local_setup::recorded_standing(bare_id(id), engine_build)
+        .unwrap_or_else(|| records::measured_standing(id.trim(), engine_build))
+}
+
+fn surface_domain(surface: LocalSurface) -> Domain {
+    match surface {
+        LocalSurface::Chat => Domain::Chat,
+        LocalSurface::Code => Domain::Code,
+    }
+}
+
+/// `pick`, or a faster model of the same capability in `pool` when both
+/// have a measured speed.
+fn faster_peer<'a>(
+    pick: &'a str,
+    pool: &[&'a str],
+    domain: Domain,
     engine_build: Option<u32>,
-) -> nyx_core::local_facts::ToolStanding {
-    use nyx_core::local_facts::ToolStanding;
-    let bare = bare_id(id);
-    if let Some(f) = local_setup::facts(bare) {
-        return f.tool_standing(engine_build);
+) -> &'a str {
+    if pool.len() < 2 {
+        return pick;
     }
-    let low = bare.to_ascii_lowercase();
-    if low.contains("qwen4") {
-        ToolStanding::Held
-    } else if low.contains("gemma-4") || low.contains("gemma4") {
-        ToolStanding::NotDefault
-    } else {
-        ToolStanding::Clear
+    let speed = |id: &str| measured_tps(id).or_else(|| records::cached_speed(id, engine_build));
+    let Some(mut best_speed) = speed(pick) else {
+        return pick;
+    };
+    let Some(skill) = records::quick_skill(pick, domain) else {
+        return pick;
+    };
+    let limits = routing::current().thresholds();
+    let mut best = pick;
+    for &id in pool {
+        if id == pick || !records::quick_skill(id, domain).is_some_and(|s| limits.tied(s, skill)) {
+            continue;
+        }
+        if let Some(s) = speed(id)
+            && (s > best_speed || (s == best_speed && best != pick && id < best))
+        {
+            best = id;
+            best_speed = s;
+        }
     }
+    best
+}
+
+/// The strongest of a pool made only of models outside the catalog whose
+/// skills the routing facts list.
+fn strongest_listed<'a>(pool: &[&'a str], domain: Domain) -> Option<&'a str> {
+    let scored: Vec<(&str, u8)> = pool
+        .iter()
+        .map(|&id| records::listed_skill(id, domain).map(|s| (id, s)))
+        .collect::<Option<_>>()?;
+    scored
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(id, _)| id)
 }
 
 #[cfg(test)]
@@ -382,9 +433,9 @@ pub fn current_engine_build() -> Option<u32> {
 /// Pick the best candidate for `(surface, tier)` from `candidates`.
 ///
 /// Filters `candidates` by [`fits_surface`]. On [`LocalSurface::Code`],
-/// models with `ToolStanding::Held` (e.g. Qwen4 while llama.cpp #34529 applies)
-/// are skipped, and `ToolStanding::Clear` models are preferred over
-/// `ToolStanding::NotDefault` (e.g. Gemma 4).
+/// models with `ToolStanding::Held` are skipped, and `ToolStanding::Clear`
+/// models are preferred over `ToolStanding::NotDefault`. Outside casual
+/// chat, a faster measured model of the same capability wins the tie.
 pub fn pick_for_tier<'a>(
     surface: LocalSurface,
     tier: LocalTier,
@@ -400,7 +451,6 @@ pub fn pick_for_tier_with_build<'a>(
     candidates: &[&'a str],
     engine_build: Option<u32>,
 ) -> Option<&'a str> {
-    use nyx_core::local_facts::ToolStanding;
     let of = |kind: LocalSurface| -> Vec<&'a str> {
         candidates
             .iter()
@@ -462,7 +512,8 @@ pub fn pick_for_tier_with_build<'a>(
     } else {
         &in_tier
     };
-    match tier {
+    let domain = surface_domain(surface);
+    let pick = strongest_listed(pool, domain).or_else(|| match tier {
         LocalTier::Light => pool
             .iter()
             .copied()
@@ -471,7 +522,8 @@ pub fn pick_for_tier_with_build<'a>(
             .iter()
             .copied()
             .max_by(|a, b| rank_mb(a).cmp(&rank_mb(b)).then_with(|| b.cmp(a))),
-    }
+    })?;
+    Some(faster_peer(pick, pool, domain, engine_build))
 }
 
 #[cfg(test)]
@@ -1184,7 +1236,7 @@ mod tests {
             ToolStanding::Held
         );
         assert_eq!(
-            coding_tool_standing("qwen4-custom-30b", None),
+            coding_tool_standing("qwen4-35b-a3b-q4_k_m", None),
             ToolStanding::Held
         );
         assert_eq!(
@@ -1278,5 +1330,4 @@ mod tests {
         );
         clear_measured_tps();
     }
-
 }

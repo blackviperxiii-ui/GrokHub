@@ -426,6 +426,10 @@ pub(crate) struct Caps {
     pub(crate) family: Option<Family>,
     pub(crate) reasoning_levels: Vec<String>,
     pub(crate) thinking_switch: Option<&'static str>,
+    /// The per-slot context window.
+    pub(crate) n_ctx: Option<u64>,
+    /// The model file the server loaded.
+    pub(crate) model_path: Option<String>,
 }
 
 impl Caps {
@@ -447,6 +451,16 @@ impl Caps {
             template,
             reasoning_levels: thinking.levels,
             thinking_switch: thinking.switch,
+            n_ctx: v
+                .pointer("/default_generation_settings/n_ctx")
+                .or_else(|| v.get("n_ctx"))
+                .and_then(Value::as_u64)
+                .filter(|&n| n >= 256),
+            model_path: v
+                .get("model_path")
+                .and_then(Value::as_str)
+                .filter(|p| !p.trim().is_empty())
+                .map(str::to_string),
         }
     }
 }
@@ -504,6 +518,9 @@ pub(crate) struct Prepared {
     pub(crate) known: Option<Family>,
     pub(crate) raw: bool,
     pub(crate) thinking_limit: usize,
+    /// The family's values for the retry without thinking.
+    pub(crate) retry_sampling: Option<nyx_core::local_facts::routing::Sampling>,
+    pub(crate) code: bool,
     pub(crate) server: String,
     pub(crate) conversation: String,
     pub(crate) moved_context: bool,
@@ -612,6 +629,13 @@ pub(crate) fn thinking_limit(effort: Option<&str>) -> usize {
         Some("xhigh" | "max") => 4096,
         _ => 2048,
     }
+}
+
+/// How far thinking may run before the reply is cut and asked again. The
+/// engine ends thinking at `budget`; the slack lets it do so first.
+pub(crate) fn thinking_guard_limit(budget: u64, engine_enforces: bool) -> usize {
+    let slack = if engine_enforces { budget / 4 } else { 0 };
+    (budget + slack) as usize
 }
 
 fn add_system(messages: &mut Vec<Value>, text: &str) {
@@ -988,6 +1012,8 @@ pub(crate) fn prepare(
         known,
         raw,
         thinking_limit,
+        retry_sampling: None,
+        code: false,
         server: info.server,
         conversation: info.conversation.to_string(),
         moved_context,
@@ -1054,15 +1080,16 @@ pub(crate) fn raw_completion(body: &Value, prepared: &mut Prepared) -> Result<Va
         "cache_prompt": true,
         "stop": [family.stop()],
     });
-    for key in [
-        "max_tokens",
-        "temperature",
-        "repeat_penalty",
-        "id_slot",
-        "stream_options",
-        "timings_per_token",
-        "return_progress",
-    ] {
+    for key in crate::route::local_repeat::SAMPLING_KEYS
+        .into_iter()
+        .chain([
+            "max_tokens",
+            "id_slot",
+            "stream_options",
+            "timings_per_token",
+            "return_progress",
+        ])
+    {
         if let Some(v) = body.get(key) {
             out[key] = v.clone();
         }
@@ -1368,6 +1395,13 @@ pub(crate) fn disable_thinking(body: &mut Value, caps: &Caps) {
     }
     if caps.llama {
         body["reasoning_budget_tokens"] = json!(0);
+        // A model that can't stop thinking falls back to its default level,
+        // which may be its highest.
+        if caps.thinking_switch.is_none()
+            && let Some(low) = crate::route::local_effort::nearest("none", &caps.reasoning_levels)
+        {
+            body["reasoning_effort"] = json!(low);
+        }
         if let Some(switch) = caps.thinking_switch {
             if !body["chat_template_kwargs"].is_object() {
                 body["chat_template_kwargs"] = json!({});

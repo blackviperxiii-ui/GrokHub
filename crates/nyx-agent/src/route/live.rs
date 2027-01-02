@@ -801,6 +801,8 @@ pub struct Decision {
     pub placed: Option<super::cost_aware::Placed>,
     /// Casual chat on the chat surface that this computer's local model can take.
     pub casual: bool,
+    /// What telemetry keeps about a user turn's call.
+    pub capture: Option<Box<super::telemetry::Capture>>,
 }
 
 impl Decision {
@@ -1149,6 +1151,7 @@ fn decide_inspect_inner(
         .map(|r| super::action_intent::prior_user_from_input(&r.input))
         .unwrap_or_default();
     let prior_refs = super::action_intent::prior_refs(&prior_owned);
+    super::knn::take_confidence();
     let ask = (base_row.is_some_and(|r| r.class == super::ask::CHAT_CLASS)
         && !call.text.trim().is_empty())
     .then(|| {
@@ -1177,6 +1180,7 @@ fn decide_inspect_inner(
         };
         super::knn::blend_turn(config_dir, bank_key, call.text, turn, &cx, read, now_ms)
     });
+    let knn_confidence = super::knn::take_confidence();
     let lane = ask.as_ref().map(|a| a.lane());
     // What the chat's words asked for this kind of task ("use Opus for the
     // refactor"); a helper reads its chat's asks. An agent sees only its
@@ -1242,6 +1246,7 @@ fn decide_inspect_inner(
     // C10: a step of a typed chat turn that hit trouble, and the turn's band
     // and ladder class for the learner.
     let mut trouble = false;
+    let mut looped = false;
     let mut first_typed_step = false;
     let mut chat_band: Option<(Band, &'static str)> = None;
     let pick = match row {
@@ -1280,6 +1285,7 @@ fn decide_inspect_inner(
             }
             let tool_errors = take_tool_errors();
             let stage = ladder::take_stage(new_turn);
+            looped = stage.looped;
             if ask.is_some() {
                 trouble = tool_errors > 0
                     || stage.same_tool_failed
@@ -2788,8 +2794,11 @@ fn decide_inspect_inner(
                 let prev = session_model(key).map(|(m, _)| m);
                 keep_session_model_kind(key, turn, chosen_base, Some(a.kind.id()));
                 if let Some(from) = prev.as_deref().filter(|m| *m != chosen_base) {
-                    let reason = if named_model.is_some() || to_frontier {
+                    let left_for = stage.filter(|_| to_frontier && local_resident);
+                    let reason = if named_model.is_some() || (to_frontier && left_for.is_none()) {
                         super::sticky::SwitchReason::UserPick
+                    } else if let Some(v) = left_for {
+                        super::telemetry::switch_reason(v.reason)
                     } else if class_shift {
                         super::sticky::SwitchReason::TaskClass
                     } else if stall_model.is_some() {
@@ -2937,6 +2946,37 @@ fn decide_inspect_inner(
         && !route.no_route
         && (super::local::is_local_model(&reg, &route.model)
             || route.provider == super::local::PROVIDER_LOCAL);
+    let capture = super::telemetry::in_user_turn(call).then(|| {
+        let routed_local =
+            live && !route.no_route && route.provider == super::local::PROVIDER_LOCAL;
+        let routed = if live && MODEL_LIVE {
+            route.model.clone()
+        } else {
+            call.model.to_string()
+        };
+        let user_choice = named_model.is_some()
+            || heavy_cloud_override.is_some()
+            || prefer_cloud
+            || sent_away == Some(super::escalate::Frontier::Retry)
+            || route_steer.override_kind == Some(super::route_mode::TurnOverride::RetryFrontier);
+        Box::new(super::telemetry::capture(
+            call,
+            super::telemetry::Seen {
+                ask: ask.as_ref(),
+                prior: &prior_refs,
+                d,
+                rules: &route.rule_ids,
+                installed: &installed,
+                resident: loaded.as_ref().map(|l| l.model.as_path()),
+                knn: knn_confidence,
+                looped,
+                user_choice,
+                local_window: window,
+                routed,
+                routed_local,
+            },
+        ))
+    });
     Decision {
         route,
         d: (d * 100.0).round() as u32,
@@ -2949,6 +2989,7 @@ fn decide_inspect_inner(
         comparison,
         placed,
         casual: casual_here,
+        capture,
     }
 }
 
@@ -3263,6 +3304,7 @@ pub fn route_record(
         } else {
             super::log::RouteExecution::Failed
         }),
+        turn: None,
     }
 }
 
@@ -3681,8 +3723,9 @@ pub fn route_log(
     }
     if !key.is_empty() && !done.cancelled && !decision.route.no_route {
         // D13: the chat's cache hit rate, switches and escalations. Counts only.
-        timing::time("route:log_session", || {
-            super::session_metrics::note_call(
+        let new_turn = super::telemetry::opens_turn(call, decision);
+        let counted = timing::time("route:log_session", || {
+            super::session_metrics::note_turn_call(
                 config_dir,
                 key,
                 &super::session_metrics::CallFacts {
@@ -3698,9 +3741,11 @@ pub fn route_log(
                         .unwrap_or(0),
                     load_ms: rec.switch.as_ref().map(|s| s.load_ms).unwrap_or(0),
                 },
+                new_turn,
                 now,
             )
         });
+        rec.turn = super::telemetry::turn_detail(config_dir, call, &rec, decision, done, counted);
         // Frontier usage meter: local vs frontier turns for Home and training.
         let project = super::frontier_usage::project_for_session(call.session, call.episode);
         let cost_usd = if done.usage.cost_in_usd_ticks > 0 {
@@ -4339,6 +4384,8 @@ pub(crate) fn stream_routed_for_turn(
     } else {
         decision
     };
+    #[cfg(test)]
+    super::replay::note_decision(&decision);
     if decision.paused() {
         route_log(&dir, &call, &decision, &RouteDone::unseen());
         if decision
@@ -4606,7 +4653,14 @@ pub(crate) fn stream_routed_for_turn(
     super::free_gate::note_placed(active_decision.placed.as_ref());
     let harmless = super::cost_aware::harmless(&text);
     let xai_plan = on_xai_plan(&dir);
+    let mut capture = active_decision.capture.take();
+    if let Some(c) = capture.as_mut() {
+        c.sent_to(&active_model, active_on_device);
+    }
     for attempt in 0..5 {
+        if let Some(c) = capture.as_mut() {
+            c.retries = attempt;
+        }
         if active_on_device {
             if let Some(original) = restore_hybrid.take() {
                 original.input(&mut sent.input);
@@ -4687,6 +4741,9 @@ pub(crate) fn stream_routed_for_turn(
                         );
                     }
                 });
+            if let Some(c) = capture.as_mut() {
+                c.tried_local(&active_model);
+            }
             let step_out = match (step_out, refused.take()) {
                 // The local model answered without showing a word yet: the
                 // refusal's text leaves the chat now.
@@ -5400,6 +5457,7 @@ pub(crate) fn stream_routed_for_turn(
     // Only the xAI client queues; a local or provider answer was timed live.
     done.batched = client.batches() && !active_on_device && !active_on_provider;
     active_decision.comparison = comparison;
+    active_decision.capture = capture;
     if let Some(t) = hybrid_elapsed {
         active_decision.timing.insert(
             "hybrid:local_worker".into(),

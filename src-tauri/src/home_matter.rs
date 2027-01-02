@@ -154,7 +154,7 @@ fn launch_for(config_dir: &Path) -> Result<Launch, String> {
 
 /// Whether a controller can start. The shell has no downloader, so a pinned
 /// manifest alone is not enough.
-fn controller_available(config_dir: &Path) -> bool {
+pub(crate) fn controller_available(config_dir: &Path) -> bool {
     launch_for(config_dir).is_ok()
 }
 

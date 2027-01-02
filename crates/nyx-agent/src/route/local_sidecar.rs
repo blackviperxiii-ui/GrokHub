@@ -299,6 +299,10 @@ fn unix_secs() -> u64 {
 }
 
 pub(crate) fn unix_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = replay::clock() {
+        return ms;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -695,7 +699,10 @@ impl Sidecar {
             unified: slots.is_some_and(|s| s.kv_unified == Some(true)),
             in_flight: self.in_flight.clone(),
             sees_pictures: self.sees_pictures(),
-            drafting: self.drafting(),
+            drafting: self
+                .launch
+                .as_ref()
+                .is_some_and(super::local_spec::drafts_unchecked),
             routed: self.routed,
             model_name,
         }
@@ -1993,6 +2000,10 @@ pub fn start(paths: &SidecarPaths) -> Result<Sidecar, String> {
 
 /// [`start`] on exactly the engine in `paths`.
 pub(super) fn start_engine(paths: &SidecarPaths) -> Result<Sidecar, String> {
+    #[cfg(test)]
+    if let Some(started) = replay::start(paths, false) {
+        return started;
+    }
     let mut planned = autoconfig::launch_for(&paths.binary, &paths.model)?;
     // The one-shot defaults never load a drafter: before the hardware read
     // is done, read it here and plan again.
@@ -2021,6 +2032,10 @@ pub fn start_vision(paths: &SidecarPaths) -> Result<Sidecar, String> {
 }
 
 fn start_vision_engine(paths: &SidecarPaths) -> Result<Sidecar, String> {
+    #[cfg(test)]
+    if let Some(started) = replay::start(paths, true) {
+        return started;
+    }
     if autoconfig::profile().is_none() {
         crate::device::read_now();
     }
@@ -3736,7 +3751,10 @@ pub(crate) const DROPPING_DRAFT: &str = "the on-device model is restarting witho
 /// `side` drafts and chats now use tools, so it must restart without its
 /// drafter before it answers.
 fn must_drop_draft(side: &Sidecar) -> bool {
-    side.drafting() && super::local_spec::tools_in_use()
+    side.launch
+        .as_ref()
+        .is_some_and(super::local_spec::drafts_unchecked)
+        && super::local_spec::tools_in_use()
 }
 
 /// A reply is running on a server that drafts.
@@ -3746,7 +3764,8 @@ pub(super) fn drafting_a_reply() -> bool {
             .lock()
             .expect("sidecar global")
             .as_ref()
-            .is_some_and(Sidecar::drafting)
+            .and_then(|s| s.launch.as_ref())
+            .is_some_and(super::local_spec::drafts_unchecked)
 }
 
 enum PromotedPlan {
@@ -4940,10 +4959,16 @@ pub fn wait_for_vision(
                     .iter()
                     .any(|p| super::local_swap::catalog_for(p).is_some_and(|m| m.id == *id))
             };
+            let added = || {
+                super::local_swap::catalog_for(&s.model).is_none()
+                    && !held.contains(&s.model)
+                    && autoconfig::projector_args(&s.binary, &s.model).is_ok()
+            };
             !s.sees_pictures()
-                && autoconfig::vision_view(&s.binary, &on_disk(config_dir))
+                && (autoconfig::vision_view(&s.binary, &on_disk(config_dir))
                     .iter()
                     .any(free)
+                    || added())
         })
     };
     if !needed {
@@ -5137,7 +5162,13 @@ fn swap_plan_for(
                         .any(|p| super::local_swap::catalog_for(p).is_some_and(|m| m.id == *id))
                 })
                 .collect();
-            let Some(p) = super::local_swap::vision_plan(&vnow, &seeing) else {
+            let added = |a: &Path| {
+                !held.iter().any(|h| h == a)
+                    && binary
+                        .as_deref()
+                        .is_some_and(|b| autoconfig::projector_args(b, a).is_ok())
+            };
+            let Some(p) = super::local_swap::vision_plan_added(&vnow, &seeing, &added) else {
                 break;
             };
             // With nothing running, the start walks down by itself.
@@ -5849,7 +5880,7 @@ pub struct Endpoint {
     pub in_flight: Arc<AtomicUsize>,
     /// [`Sidecar::sees_pictures`].
     pub sees_pictures: bool,
-    /// [`Sidecar::drafting`].
+    /// [`Sidecar::drafting`] with a pair that hasn't passed the tool check.
     pub drafting: bool,
     /// True when launched in router mode (`--models-preset`).
     pub routed: bool,
@@ -6044,6 +6075,10 @@ pub(crate) fn try_hybrid_background(
 /// starting, the governor paused it, or the slot is busy: this never waits
 /// and never loads.
 pub(super) fn idle_endpoint() -> Option<(String, String, PathBuf)> {
+    #[cfg(test)]
+    if replay::clock().is_some() {
+        return None;
+    }
     if in_flight() > 0 || STARTING.load(Ordering::SeqCst) || local_gov::paused() {
         return None;
     }
@@ -6317,6 +6352,10 @@ pub fn unload_for_contention(why: &str) -> ContendedStop {
 
 /// A planned server is up: bring back its chat cache (see `local_kv`).
 fn after_kv_load(side: &Sidecar) {
+    #[cfg(test)]
+    if replay::clock().is_some() {
+        return;
+    }
     if let Some(launch) = side.launch.clone() {
         super::local_kv::after_load(super::local_kv::Server {
             base_url: side.base_url(),
@@ -6770,3 +6809,110 @@ mod pin_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "local_sidecar_gpu_tests.rs"]
 mod gpu_tests;
+
+/// Tests only: a scripted clock, launch and runtime for the route replay
+/// suite. While one is armed, every start goes through the real selection
+/// and loads a stand-in server.
+#[cfg(test)]
+pub(crate) mod replay {
+    use super::*;
+    use crate::route::local::LocalRuntime;
+
+    /// The launch for a model file, with its projector when asked.
+    pub(crate) type Launch = Arc<dyn Fn(&Path, bool) -> Result<LaunchArgs, String> + Send + Sync>;
+    /// The runtime for an admitted request.
+    pub(crate) type Make = Arc<dyn Fn(Busy) -> Arc<dyn LocalRuntime> + Send + Sync>;
+
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    static STARTS: AtomicU64 = AtomicU64::new(0);
+    static HOOKS: Mutex<Option<(Launch, Make)>> = Mutex::new(None);
+
+    pub(crate) struct Armed;
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            reset();
+            *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            CLOCK.store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn arm(now_ms: u64, launch: Launch, make: Make) -> Armed {
+        CLOCK.store(now_ms, Ordering::SeqCst);
+        *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = Some((launch, make));
+        reset();
+        Armed
+    }
+
+    pub(crate) fn clock() -> Option<u64> {
+        Some(CLOCK.load(Ordering::SeqCst)).filter(|&ms| ms > 0)
+    }
+
+    pub(crate) fn advance(ms: u64) {
+        CLOCK.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    pub(crate) fn runtime() -> Option<Make> {
+        let hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.as_ref().map(|(_, make)| make.clone())
+    }
+
+    pub(super) fn start(paths: &SidecarPaths, vision: bool) -> Option<Result<Sidecar, String>> {
+        let launch = HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(launch, _)| launch.clone())?;
+        Some(launch(&paths.model, vision).map(|args| {
+            let idle = super::super::local_perf::current_defaults().idle_unload_secs;
+            let mut side = tests::idle_child_sidecar(idle, unix_secs());
+            side.token = format!("replay-{}", STARTS.fetch_add(1, Ordering::SeqCst));
+            side.binary = paths.binary.clone();
+            side.model = paths.model.clone();
+            super::super::local::set_ctx_cap(u64::from(args.ctx));
+            side.launch = Some(args);
+            side
+        }))
+    }
+
+    /// Wait for a background load a tick started.
+    pub(crate) fn settle() {
+        let until = Instant::now() + Duration::from_secs(20);
+        while WARMING.load(Ordering::SeqCst) || STARTING.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "background load never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Stop the server and forget everything earlier turns left behind.
+    pub(crate) fn reset() {
+        settle();
+        stop_global();
+        clear_holder();
+        clear_paths_cache();
+        for at in [
+            &LAST_DONE_SECS,
+            &LAST_NEEDED_SECS,
+            &LAST_REPLY_DONE_MS,
+            &LAST_SWAP_SECS,
+            &LAST_GAME_MS,
+            &LAST_PREWARM_LOOK,
+            &CUT_AT_MS,
+        ] {
+            at.store(0, Ordering::SeqCst);
+        }
+        STOP_PENDING.store(false, Ordering::SeqCst);
+        set_last_error(None);
+        *WARM_KIND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *WARM_NEED.lock().unwrap_or_else(|e| e.into_inner()) =
+            super::super::local_scale::Need::Normal;
+        clear_pending_step_up_for_test();
+        *LAST_LOCAL_USE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *PICK_REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_TASK_KIND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_IDLE_UNLOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *VISION_HOLDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *SWAP_BACK_PICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}

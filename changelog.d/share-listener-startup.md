@@ -1,0 +1,2 @@
+- Devices: turning on Wi-Fi access now opens running sharing and companions to your network right away and keeps their pairing codes.
+- Install: Linux source installs turn off the old standalone hub service, which blocked sharing in the app.
