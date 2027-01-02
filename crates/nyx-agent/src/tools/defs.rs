@@ -28,6 +28,18 @@ fn always(_: &Gate) -> bool {
     true
 }
 
+/// False for `lsp` in a project chat with no language server for the
+/// project's code. It stays out of the up-front list and can still be loaded.
+pub(super) fn leads_here(session: &str, name: &str) -> bool {
+    name != lsp::NAME || lsp::offered(session)
+}
+
+/// [`leads_here`] for the chat bound to this thread.
+pub(super) fn leads_bound(name: &str) -> bool {
+    name != lsp::NAME
+        || super::registry::current_session().is_none_or(|session| lsp::offered(&session))
+}
+
 fn not_readonly(gate: &Gate) -> bool {
     !gate.readonly_session
 }
@@ -903,6 +915,7 @@ pub(crate) fn offers_project_navigation(session: &str, name: &str) -> bool {
     matches!(name, "repo_map" | "code_explore" | "lsp")
         && crate::code_guard::is_project_chat(session)
         && !crate::code_guard::is_chat_only(session)
+        && leads_here(session, name)
 }
 
 pub fn find_def(name: &str) -> Option<ToolDef> {

@@ -4752,6 +4752,9 @@ mod project_navigation_tests {
 
     #[test]
     fn local_and_frontier_project_chats_offer_navigation_tools() {
+        let _lsp = crate::tools::lsp::TestResolverGuard::set(|_| {
+            Some((std::path::PathBuf::from("rust-analyzer"), Vec::new()))
+        });
         for (tag, model) in [
             ("nav-local-project", "local:qwen"),
             ("nav-frontier-project", "grok-4.7"),
