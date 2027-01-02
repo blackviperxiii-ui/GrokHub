@@ -1452,8 +1452,7 @@ fn decide_inspect_inner(
     let casual_chat = light_chat && !hard_chat;
     // Residency is the Local AI toggle plus an installed model. Temporary
     // capacity, such as Unload while a game runs, does not send casual chat away.
-    let local_resident = (super::local::toggle_on() && super::local::installed())
-        || super::fleet_compute::client_should_use_fleet_gpu();
+    let local_resident = super::escalate::local_resident();
     let casual_stay = casual_chat && local_resident;
     let chat_local_fits_beside_code = false;
     let auto_on = super::auto_route::is_active(code_local_only);
@@ -1473,6 +1472,34 @@ fn decide_inspect_inner(
         super::local_prewarm::cancel();
     }
     let sent_away = super::escalate::frontier_turn(call.session);
+    let held_provider = if call.provider.is_empty() {
+        super::PROVIDER_XAI
+    } else {
+        call.provider
+    };
+    let image_reads_online = (call.needs_image || call.images > 0)
+        && !local_gate.sees_pictures
+        && !call.adult
+        && !matches!(voice_reply, Some(super::voice_route::ReplyPref::LocalOnly))
+        && !(local_gate.sensitive && !local_gate.cloud_grant)
+        && !local_gate.offline
+        && !local_gate.offline_switch
+        && !casual_stay;
+    let held_local_fits = |id: &str| {
+        let ctx_tokens = if super::local::fits_by_trimming(call.class) {
+            0
+        } else {
+            call.ctx_tokens
+        };
+        let fit = super::policy::Fit {
+            needs_image: call.needs_image || call.images > 0,
+            needs_tools: call.needs_tools,
+            ctx_tokens,
+            grok_build: held_provider == PROVIDER_GROK_BUILD,
+        };
+        super::policy::fits_any_cost(&reg, &profiles, id, fit, now_ms)
+            && (!image_reads_online || super::local_vision::reads_pictures(&reg, &profiles, id))
+    };
     let stall_model = raw_stall_model.filter(|m| {
         if super::local::is_local_model(&reg, m) {
             let live_state = reg.get(m).is_some_and(|r| {
@@ -1487,8 +1514,9 @@ fn decide_inspect_inner(
                 && local_gate.enabled
                 && !user_bench.matches_model(m)
                 && !(off_device && !casual_stay)
-                && !(code_holds_local && chat_online_first && !casual_chat)
+                && !(code_holds_local && chat_online_first && !casual_stay)
                 && live_state
+                && held_local_fits(m)
         } else {
             let local_only_turn = code_local_only
                 || local_gate.offline_switch
@@ -1496,7 +1524,7 @@ fn decide_inspect_inner(
                 || (local_gate.sensitive && !local_gate.cloud_grant)
                 || call.adult
                 || matches!(voice_reply, Some(super::voice_route::ReplyPref::LocalOnly))
-                || casual_chat;
+                || casual_stay;
             !local_only_turn
         }
     });
@@ -2124,25 +2152,35 @@ fn decide_inspect_inner(
         input.pin_turns = pin_turns;
         route = Router::choose(&input, &reg, &profiles, &table, now_ms);
     }
+    let mut applied_held_local = false;
     if let Some(held_local) = held_local_stall {
-        route.model = held_local.to_string();
-        route.provider = super::local::PROVIDER_LOCAL.to_string();
-        route.cost_class = nyx_core::model_registry::CostClass::Included;
-        route.effort = None;
-        route.base = None;
-        route.settings = profiles
-            .get(held_local)
-            .map(|p| super::RuntimeSettings::from_profile(p, call.class));
-        route.no_route = false;
-        route.rule_ids.retain(|r| {
-            r != super::task_steer::MODEL_MISSING_RULE
-                && r != "local:reuse_loaded"
-                && r != "local:cloud_down"
-                && r != "local:no_keys"
-                && r != super::CLOUD_WANTED_UNSIGNED
-        });
-        if !route.rule_ids.iter().any(|r| r == "escalate:held_local") {
-            route.rule_ids.push("escalate:held_local".into());
+        let drops_vision = (call.needs_image || call.images > 0)
+            && super::local_vision::reads_online(&input)
+            && !casual_stay
+            && !super::local_vision::reads_pictures(&reg, &profiles, held_local)
+            && !route.no_route
+            && super::local_vision::reads_pictures(&reg, &profiles, &route.model);
+        if !drops_vision {
+            applied_held_local = true;
+            route.model = held_local.to_string();
+            route.provider = super::local::PROVIDER_LOCAL.to_string();
+            route.cost_class = nyx_core::model_registry::CostClass::Included;
+            route.effort = None;
+            route.base = None;
+            route.settings = profiles
+                .get(held_local)
+                .map(|p| super::RuntimeSettings::from_profile(p, call.class));
+            route.no_route = false;
+            route.rule_ids.retain(|r| {
+                r != super::task_steer::MODEL_MISSING_RULE
+                    && r != "local:reuse_loaded"
+                    && r != "local:cloud_down"
+                    && r != "local:no_keys"
+                    && r != super::CLOUD_WANTED_UNSIGNED
+            });
+            if !route.rule_ids.iter().any(|r| r == "escalate:held_local") {
+                route.rule_ids.push("escalate:held_local".into());
+            }
         }
     }
     if sent_away == Some(super::escalate::Frontier::StruckOut) {
@@ -2196,7 +2234,7 @@ fn decide_inspect_inner(
         HELD_RULES.contains(&r.as_str()) || r.starts_with("offline:") || r == "voice:local_only"
     });
     let chosen = (call.providers
-        && held_local_stall.is_none()
+        && !applied_held_local
         && !held
         && !is_offline
         && !call.adult
@@ -6264,6 +6302,245 @@ mod stall_local_tests {
                 d.route.rule_ids
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_turn_rejects_text_only_held_local_model_and_keeps_vision_route() {
+        let dir = crate::harness::test_dir("live-stall-image-text-only");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _online = nyx_core::offline::force_for_thread(false);
+        let _local = super::super::local::ForceOn::with(Some(Arc::new(FakeLocalRt)));
+        let _gaming = super::super::gaming::ForceGamingGuard::set(Some(false));
+        let _contend = super::super::contention::ForceContendedGuard::set(false);
+
+        // Case 1: explicit text-only local model is rejected by policy::fits_any_cost.
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::ApiKey;
+        let mut locals: Vec<ModelMeta> = super::super::local::TIERS
+            .iter()
+            .map(|t| super::super::local::tier_meta(t))
+            .collect();
+        locals.push(ModelMeta {
+            id: "qwen2.5-coder-4b".into(),
+            context_length: Some(32_768),
+            tool_calling: Some(true),
+            input_modalities: Some(vec!["text".into()]),
+            ..ModelMeta::default()
+        });
+        locals.push(ModelMeta {
+            id: "qwen3-coder-14b".into(),
+            context_length: Some(32_768),
+            tool_calling: Some(true),
+            input_modalities: Some(vec!["text".into()]),
+            ..ModelMeta::default()
+        });
+        // Case 2: catalog-style local model with input_modalities: None also yields
+        // to an online vision-capable route on an image turn.
+        locals.push(ModelMeta {
+            id: "coder-unknown-vision-14b".into(),
+            context_length: Some(32_768),
+            tool_calling: Some(true),
+            input_modalities: None,
+            ..ModelMeta::default()
+        });
+        let cloud = vec![ModelMeta {
+            id: "grok-4".into(),
+            context_length: Some(256_000),
+            prices: nyx_core::model_registry::Prices {
+                prompt: Some(120_000),
+                cached: Some(30_000),
+                completion: Some(600_000),
+                ..nyx_core::model_registry::Prices::default()
+            },
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            tool_calling: Some(true),
+            input_modalities: Some(vec!["text".into(), "image".into()]),
+            api_shape: Some("responses".into()),
+            ..ModelMeta::default()
+        }];
+        reg.apply_refresh(
+            &[
+                Listing::new(SourceKind::Local, locals),
+                Listing::new(SourceKind::XaiApi, cloud),
+            ],
+            &[],
+            1,
+        );
+        for rec in reg.models.values_mut() {
+            rec.state = nyx_core::model_registry::ModelState::Live;
+        }
+        nyx_core::model_registry::store::save_registry(&dir, &reg).unwrap();
+        super::super::table::rebuild(&dir, None, true, 999_998);
+
+        for (session, ep, held) in [
+            ("s-img-text-only", "ep-img-text-only", "qwen3-coder-14b"),
+            (
+                "s-img-unknown",
+                "ep-img-unknown",
+                "coder-unknown-vision-14b",
+            ),
+        ] {
+            let _turn = super::super::escalate::TurnScope::begin(session);
+            super::super::escalate::hold(session, held);
+            let call = RouteCall {
+                provider: super::super::PROVIDER_XAI,
+                class: "chat:default",
+                model: "grok-4",
+                episode: ep,
+                session,
+                text: "fix the layout bug shown in this screenshot in src/main.rs",
+                needs_tools: true,
+                needs_image: true,
+                images: 1,
+                ..RouteCall::default()
+            };
+            let d = decide(&dir, &call, 1_000_010);
+            assert_eq!(d.route.model, "grok-4", "{held}: {:?}", d.route.rule_ids);
+            assert!(!d.on_device(), "{held}: {:?}", d.route.rule_ids);
+            assert!(
+                !d.route.rule_ids.iter().any(|r| r == "escalate:held_local"),
+                "{held}: {:?}",
+                d.route.rule_ids
+            );
+            assert!(
+                !d.route
+                    .rule_ids
+                    .iter()
+                    .any(|r| r == super::super::task_steer::MODEL_MISSING_RULE),
+                "{held}: {:?}",
+                d.route.rule_ids
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unusable_held_local_profile_keeps_router_fallback() {
+        let dir = crate::harness::test_dir("live-stall-unusable-profile");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _online = nyx_core::offline::force_for_thread(false);
+        let _local = super::super::local::ForceOn::with(Some(Arc::new(FakeLocalRt)));
+        let _gaming = super::super::gaming::ForceGamingGuard::set(Some(false));
+        let _contend = super::super::contention::ForceContendedGuard::set(false);
+        let reg = save_mixed_registry(&dir);
+
+        let meta = reg.get("qwen3-coder-14b").unwrap().meta.clone();
+        let probe = nyx_core::model_registry::profile::ProbeResult {
+            failure: Some("probe failed".into()),
+            ..nyx_core::model_registry::profile::ProbeResult::default()
+        };
+        let mut profile =
+            nyx_core::model_registry::profile::ModelProfile::build(&meta, probe, 999_999);
+        assert!(!profile.usable);
+        nyx_core::model_registry::profile::write_profile(&dir, &mut profile).unwrap();
+
+        let _turn = super::super::escalate::TurnScope::begin("s-unusable-local");
+        super::super::escalate::hold("s-unusable-local", "qwen3-coder-14b");
+        let call = RouteCall {
+            provider: super::super::PROVIDER_XAI,
+            class: "chat:default",
+            model: "grok-4",
+            episode: "ep-unusable-local",
+            session: "s-unusable-local",
+            text: "fix the bug in src/main.rs",
+            needs_tools: true,
+            ..RouteCall::default()
+        };
+        let d = decide(&dir, &call, 1_000_020);
+        assert_ne!(
+            d.route.model, "qwen3-coder-14b",
+            "unusable profile must not replace fallback: {:?}",
+            d.route.rule_ids
+        );
+        assert!(
+            d.route.model == "grok-4"
+                || (d.route.model == "qwen2.5-coder-4b"
+                    && d.route.rule_ids.iter().any(|r| r == "stage3:cold_load")),
+            "unexpected fallback route {}: {:?}",
+            d.route.model,
+            d.route.rule_ids
+        );
+        assert!(!d.paused(), "{:?}", d.route.rule_ids);
+        assert!(
+            !d.route.rule_ids.iter().any(|r| r == "escalate:held_local"),
+            "{:?}",
+            d.route.rule_ids
+        );
+        assert!(
+            !d.route
+                .rule_ids
+                .iter()
+                .any(|r| r == super::super::task_steer::MODEL_MISSING_RULE),
+            "{:?}",
+            d.route.rule_ids
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_local_models_casual_turn_honors_held_cloud_model() {
+        let dir = crate::harness::test_dir("live-stall-casual-no-local");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _online = nyx_core::offline::force_for_thread(false);
+        let _gaming = super::super::gaming::ForceGamingGuard::set(Some(false));
+        let _contend = super::super::contention::ForceContendedGuard::set(false);
+        assert!(!super::super::escalate::local_resident());
+
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::ApiKey;
+        let cloud = vec![
+            ModelMeta {
+                id: "grok-3".into(),
+                context_length: Some(128_000),
+                prices: nyx_core::model_registry::Prices {
+                    prompt: Some(30_000),
+                    cached: Some(10_000),
+                    completion: Some(150_000),
+                    ..nyx_core::model_registry::Prices::default()
+                },
+                efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                tool_calling: Some(true),
+                api_shape: Some("responses".into()),
+                ..ModelMeta::default()
+            },
+            ModelMeta {
+                id: "grok-4".into(),
+                context_length: Some(256_000),
+                prices: nyx_core::model_registry::Prices {
+                    prompt: Some(120_000),
+                    cached: Some(30_000),
+                    completion: Some(600_000),
+                    ..nyx_core::model_registry::Prices::default()
+                },
+                efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                tool_calling: Some(true),
+                api_shape: Some("responses".into()),
+                ..ModelMeta::default()
+            },
+        ];
+        reg.apply_refresh(&[Listing::new(SourceKind::XaiApi, cloud)], &[], 1);
+        for rec in reg.models.values_mut() {
+            rec.state = nyx_core::model_registry::ModelState::Live;
+        }
+        nyx_core::model_registry::store::save_registry(&dir, &reg).unwrap();
+        super::super::table::rebuild(&dir, None, true, 999_998);
+
+        let _turn = super::super::escalate::TurnScope::begin("s-casual-cloud-hold");
+        super::super::escalate::hold("s-casual-cloud-hold", "grok-4");
+        let call = RouteCall {
+            provider: super::super::PROVIDER_XAI,
+            class: "chat:default",
+            model: "grok-3",
+            episode: "ep-casual-cloud-hold",
+            session: "s-casual-cloud-hold",
+            text: "hey how is your day going",
+            ..RouteCall::default()
+        };
+        let d = decide(&dir, &call, 1_000_030);
+        assert_eq!(d.route.model, "grok-4", "{:?}", d.route.rule_ids);
+        assert!(!d.on_device(), "{:?}", d.route.rule_ids);
+        assert!(!d.paused(), "{:?}", d.route.rule_ids);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

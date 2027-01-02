@@ -2,8 +2,8 @@
 //! stalled turn. Online turns try a bigger capable installed local model first
 //! before escalating to online models (free before paid), unless gaming or GPU
 //! contention calls for cloud on a non-casual turn. Under `Local only`, offline,
-//! or casual chat, only a stronger local model is picked and nothing online is
-//! ever chosen.
+//! or casual chat with local residency, only a stronger local model is picked
+//! and nothing online is ever chosen.
 
 use nyx_core::model_registry::{ModelState, Registry};
 
@@ -337,6 +337,14 @@ pub(crate) fn local_only(config_dir: &std::path::Path, conversation_id: &str) ->
         || super::route_mode::last_steer(conversation_id).force_local
 }
 
+/// Matches `live.rs`: Local AI is switched on with an installed model,
+/// or a Fleet GPU peer is active. Temporary governor pauses (such as
+/// gaming) do not clear residency.
+pub(crate) fn local_resident() -> bool {
+    (super::local::toggle_on() && super::local::installed())
+        || super::fleet_compute::client_should_use_fleet_gpu()
+}
+
 /// Step 4 for this session: stays on device under `Local only` or offline.
 pub fn stronger_route(conversation_id: &str, current: &str) -> Option<String> {
     let dir = crate::perm::config_dir();
@@ -344,17 +352,18 @@ pub fn stronger_route(conversation_id: &str, current: &str) -> Option<String> {
 }
 
 /// Step 4 for this session, also respecting explicit stay-local asks and
-/// casual chat in `history` (casual chat stays local even during gaming or
-/// contention).
+/// casual chat with local residency in `history` (casual chat with local
+/// models stays local even during gaming or contention).
 pub fn stronger_route_for_history(
     conversation_id: &str,
     current: &str,
     history: &[crate::InputItem],
 ) -> Option<String> {
     let dir = crate::perm::config_dir();
+    let casual_stay = super::action_escalate::casual_chat_from_history(history) && local_resident();
     let local = local_only(&dir, conversation_id)
         || super::action_escalate::stay_local_from_history(history)
-        || super::action_escalate::casual_chat_from_history(history);
+        || casual_stay;
     pick_stronger(&registry(), current, local)
 }
 
@@ -585,11 +594,25 @@ pub(crate) mod tests {
         );
     }
 
+    struct FakeLocalRt;
+    impl super::super::local::LocalRuntime for FakeLocalRt {
+        fn classify(&self, _t: &str, l: &[&str]) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "label": l[0], "score": 0.9 }))
+        }
+        fn summarize(&self, _t: &str, _m: u32) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "summary": "x" }))
+        }
+        fn difficulty(&self, _t: &str) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "d": 0.4 }))
+        }
+    }
+
     #[test]
     fn gaming_or_contention_skips_bigger_local_for_non_casual_but_keeps_casual_local() {
         let dir = crate::harness::test_dir("escalate-situational");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let _online = nyx_core::offline::force_for_thread(false);
+        let _local = super::super::local::ForceOn::with(Some(std::sync::Arc::new(FakeLocalRt)));
         let r = reg(&[
             ("qwen2.5-coder-4b", SourceKind::Local),
             ("qwen3-coder-14b", SourceKind::Local),
@@ -636,6 +659,64 @@ pub(crate) mod tests {
                 None
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn casual_stall_without_local_models_recovers_to_stronger_cloud_route() {
+        let dir = crate::harness::test_dir("escalate-casual-no-local");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _online = nyx_core::offline::force_for_thread(false);
+        let _gaming = super::super::gaming::ForceGamingGuard::set(Some(false));
+        let _contend = super::super::contention::ForceContendedGuard::set(false);
+        assert!(!local_resident());
+        let r = reg(&[
+            ("grok-4-mini", SourceKind::XaiApi),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        let _reg = RegistryForTests::set(r);
+        let casual = vec![crate::InputItem::Message {
+            role: "user".into(),
+            content: vec![crate::ContentPart::InputText(
+                "hey, how is your day going?".into(),
+            )],
+        }];
+        assert_eq!(
+            stronger_route_for_history("esc-casual-cloud", "grok-4-mini", &casual).as_deref(),
+            Some("grok-4")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn casual_stall_with_local_models_stays_local() {
+        let dir = crate::harness::test_dir("escalate-casual-with-local");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _online = nyx_core::offline::force_for_thread(false);
+        let _gaming = super::super::gaming::ForceGamingGuard::set(Some(false));
+        let _contend = super::super::contention::ForceContendedGuard::set(false);
+        let _local = super::super::local::ForceOn::with(Some(std::sync::Arc::new(FakeLocalRt)));
+        assert!(local_resident());
+        let r = reg(&[
+            ("qwen2.5-coder-4b", SourceKind::Local),
+            ("qwen3-coder-14b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        let _reg = RegistryForTests::set(r);
+        let casual = vec![crate::InputItem::Message {
+            role: "user".into(),
+            content: vec![crate::ContentPart::InputText(
+                "hey, how is your day going?".into(),
+            )],
+        }];
+        assert_eq!(
+            stronger_route_for_history("esc-casual-local", "qwen2.5-coder-4b", &casual).as_deref(),
+            Some("qwen3-coder-14b")
+        );
+        assert_eq!(
+            stronger_route_for_history("esc-casual-local-top", "qwen3-coder-14b", &casual),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
