@@ -9,6 +9,7 @@ import {
 
 const MIN_COOLDOWN_C = 10;
 const MAX_COOLDOWN_C = 100;
+const DEFAULT_COOLDOWN_C = 30;
 
 export function PlateQueueSettings() {
   const inputId = useId();
@@ -52,7 +53,10 @@ export function PlateQueueSettings() {
 
   function handleToggle(enabled: boolean) {
     if (!prefs || saving) return;
-    void savePrefs({ enabled, thresholdC: prefs.thresholdC });
+    void savePrefs({
+      enabled,
+      thresholdC: enabled ? (prefs.thresholdC ?? DEFAULT_COOLDOWN_C) : prefs.thresholdC,
+    });
   }
 
   function handleSubmit(event: FormEvent) {

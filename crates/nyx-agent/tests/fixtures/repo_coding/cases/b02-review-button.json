@@ -1,0 +1,53 @@
+{
+  "about": "The Review action gets no web-research rubric.",
+  "area": "asks",
+  "finding": "B2",
+  "fix": "F2",
+  "recorded": "fail",
+  "repo": "go-ok",
+  "dirty": {
+    "README.md": "# calc v2\n"
+  },
+  "helper": {
+    "steps": [
+      {
+        "call": "report_findings",
+        "args": {
+          "findings": [
+            {
+              "severity": "info",
+              "text": "The README title changed and looks fine."
+            }
+          ]
+        }
+      }
+    ],
+    "reply": "One note."
+  },
+  "turns": [
+    {
+      "ask": "Review the change: start one helper with type review, then tell me what it found.",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "review",
+            "prompt": "Review the change",
+            "description": "look"
+          }
+        }
+      ],
+      "reply": "The review found nothing to fix."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "prompt_lacks": [
+        "Gather sources until enough agree"
+      ]
+    }
+  ]
+}

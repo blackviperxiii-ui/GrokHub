@@ -209,7 +209,7 @@ export function PrintLab({
               />
             </Activity>
           )}
-          {tab === "printers" && <PrintersTab focus={focusPrinter} />}
+          {tab === "printers" && <PrintersTab focus={focusPrinter} onOpenSlicer={() => open("slicer")} />}
           {tab === "filament" && (
             <FilamentTab
               onOpenClone={(name) => {

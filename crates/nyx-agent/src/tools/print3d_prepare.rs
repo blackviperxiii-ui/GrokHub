@@ -51,6 +51,32 @@ type SlicerInstaller =
 static OBSERVER: Mutex<Option<Observer>> = Mutex::new(None);
 static INSTALLER: Mutex<Option<SlicerInstaller>> = Mutex::new(None);
 
+#[cfg(test)]
+thread_local! {
+    static SCOPED_OBSERVER: std::cell::RefCell<Option<Observer>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct OutputObserverGuard {
+    prev: Option<Observer>,
+}
+
+#[cfg(test)]
+impl OutputObserverGuard {
+    pub(super) fn set(observer: Observer) -> Self {
+        let prev = SCOPED_OBSERVER.with(|slot| slot.borrow_mut().replace(observer));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for OutputObserverGuard {
+    fn drop(&mut self) {
+        SCOPED_OBSERVER.with(|slot| *slot.borrow_mut() = self.prev.take());
+    }
+}
+
 /// Registers the desktop's listener for files these tools save.
 pub fn set_output_observer(observer: Observer) {
     *OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(observer);
@@ -67,6 +93,12 @@ type Stamp = (u64, Option<SystemTime>);
 /// run at once don't both announce it.
 static TOLD: Mutex<BTreeMap<PathBuf, Stamp>> = Mutex::new(BTreeMap::new());
 
+#[cfg(test)]
+pub(super) fn forget_told(root: &Path) {
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    told.retain(|path, _| !path.starts_with(root));
+}
+
 /// The library the desktop shows, also inside a helper's turn.
 fn shown_library() -> PathBuf {
     library(&crate::perm::app_config_dir())
@@ -76,33 +108,56 @@ fn stamp(meta: &fs::Metadata) -> Stamp {
     (meta.len(), meta.modified().ok())
 }
 
-fn notify(event: &OutputWritten) {
-    let path = shown_library().join(&event.name);
+fn record_and_notify(root: &Path, event: &OutputWritten, observer_override: Option<&Observer>) {
+    let path = root.join(&event.name);
     if let Ok(meta) = fs::metadata(&path) {
         let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
         told.insert(path, stamp(&meta));
     }
     #[cfg(test)]
-    tests::record(event);
+    {
+        tests::record(event);
+        let scoped = observer_override
+            .cloned()
+            .or_else(|| SCOPED_OBSERVER.with(|slot| slot.borrow().clone()));
+        if let Some(observer) = scoped {
+            observer(event);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = observer_override;
     let observer = OBSERVER.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(observer) = observer {
         observer(event);
     }
 }
 
+fn notify(root: &Path, event: &OutputWritten) {
+    record_and_notify(root, event, None);
+}
+
 /// The sliced files in the library before a tool or a background task runs, to
 /// tell the desktop about one it writes there: a script, a slicer, a download.
 /// It keeps its folder, because a task ends on another thread.
-pub(crate) struct SlicedFiles(Option<(PathBuf, BTreeMap<String, Stamp>)>);
+pub(crate) struct SlicedFiles {
+    state: Option<(PathBuf, BTreeMap<String, Stamp>)>,
+    #[cfg(test)]
+    observer: Option<Observer>,
+}
 
 impl SlicedFiles {
     pub(crate) fn before(tool: &str) -> Self {
         // These say what they saved themselves.
-        Self((!matches!(tool, REPAIR | SLICE)).then(|| {
+        let state = (!matches!(tool, REPAIR | SLICE)).then(|| {
             let root = shown_library();
             let files = Self::list(&root);
             (root, files)
-        }))
+        });
+        Self {
+            state,
+            #[cfg(test)]
+            observer: SCOPED_OBSERVER.with(|slot| slot.borrow().clone()),
+        }
     }
 
     fn list(root: &Path) -> BTreeMap<String, Stamp> {
@@ -121,18 +176,28 @@ impl SlicedFiles {
     }
 
     pub(crate) fn announce(self, tool: &str) {
-        let Some((root, before)) = self.0 else { return };
+        let Some((root, before)) = self.state else {
+            return;
+        };
+        #[cfg(test)]
+        let scoped = self.observer.as_ref();
+        #[cfg(not(test))]
+        let scoped: Option<&Observer> = None;
         for (name, seen) in Self::list(&root) {
             let told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
             let known = told.get(&root.join(&name)) == Some(&seen);
             drop(told);
             if !known && before.get(&name) != Some(&seen) {
-                notify(&OutputWritten {
-                    tool: tool.into(),
-                    source: name.clone(),
-                    name,
-                    prediction_s: None,
-                });
+                record_and_notify(
+                    &root,
+                    &OutputWritten {
+                        tool: tool.into(),
+                        source: name.clone(),
+                        name,
+                        prediction_s: None,
+                    },
+                    scoped,
+                );
             }
         }
     }
@@ -698,12 +763,15 @@ fn repair(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, Strin
     let build = volume(config, args)?;
     let result = repair_library_model(config, name, build, format, ctx.stop, true, None)?;
     if let (Some(source), Some(saved)) = (result["source"].as_str(), result["saved"].as_str()) {
-        notify(&OutputWritten {
-            tool: REPAIR.into(),
-            source: source.into(),
-            name: saved.into(),
-            prediction_s: None,
-        });
+        notify(
+            &library(config),
+            &OutputWritten {
+                tool: REPAIR.into(),
+                source: source.into(),
+                name: saved.into(),
+                prediction_s: None,
+            },
+        );
     }
     Ok(result)
 }
@@ -1027,12 +1095,15 @@ pub fn slice_library_models(
     let filaments = filament_totals(&plates);
     let grams = |f: &FilamentTotal| f.need.grams.map(f64::from);
     let saved = publish(stop, config, &output, source, "sliced", "gcode.3mf")?;
-    notify(&OutputWritten {
-        tool: SLICE.into(),
-        source: source.clone(),
-        name: saved.clone(),
-        prediction_s: prediction_s.map(|s| s.round() as u64),
-    });
+    notify(
+        &library(config),
+        &OutputWritten {
+            tool: SLICE.into(),
+            source: source.clone(),
+            name: saved.clone(),
+            prediction_s: prediction_s.map(|s| s.round() as u64),
+        },
+    );
     Ok(SliceReport {
         engine,
         sources: sources.into_iter().map(|(name, _)| name).collect(),

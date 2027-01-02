@@ -1,0 +1,41 @@
+{
+  "about": "Arithmetic in an inline script is not a hidden push.",
+  "area": "shell",
+  "finding": "B20",
+  "fix": "F11",
+  "recorded": "pass",
+  "repo": "go",
+  "unix_only": true,
+  "files": {
+    "n.txt": "x\n",
+    "r0.txt": "read 0\n",
+    "r1.txt": "read 1\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "sh": "python3 -c 'print(2 * 3)'"
+        },
+        {
+          "read": "r0.txt"
+        },
+        {
+          "sh": "node -e 'console.log(3 * 4)'"
+        },
+        {
+          "read": "r1.txt"
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "ran": [
+        0,
+        2
+      ]
+    }
+  ]
+}

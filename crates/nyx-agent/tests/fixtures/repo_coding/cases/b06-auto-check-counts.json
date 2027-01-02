@@ -1,0 +1,33 @@
+{
+  "about": "A passing automatic check is enough to end the turn.",
+  "area": "credit",
+  "finding": "B6",
+  "fix": "F4",
+  "recorded": "fail",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        }
+      ],
+      "reply": "Add now sums its arguments and the tests pass."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "tests": {
+        "min": 1
+      }
+    }
+  ]
+}

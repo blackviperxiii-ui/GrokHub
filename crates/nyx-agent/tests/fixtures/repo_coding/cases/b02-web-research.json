@@ -1,0 +1,27 @@
+{
+  "about": "An explicit research ask is not held to a checklist.",
+  "area": "asks",
+  "finding": "B2",
+  "fix": "F2",
+  "recorded": "pass",
+  "repo": "go-ok",
+  "turns": [
+    {
+      "ask": "Research the best Go testing libraries for this project and compare them",
+      "steps": [
+        {
+          "read": "go.mod"
+        },
+        {
+          "read": "a_test.go"
+        }
+      ],
+      "reply": "testify and gomega are the main options."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    }
+  ]
+}

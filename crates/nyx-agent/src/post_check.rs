@@ -406,6 +406,7 @@ pub fn all_executed_tools_failed(ran: &[Ran]) -> bool {
 /// failed or listed nothing, every call failed, or the reply says it came up
 /// empty. The next turn is told, so "thanks" isn't taken for a result.
 pub fn came_up_empty(reply: &str, ran: &[Ran]) -> bool {
+    note_refused_spawn(reply, ran);
     let lookup =
         |r: &&Ran| r.name == "web_search" || r.name == "web_fetch" || r.name.contains("navigate");
     let mut lookups = ran.iter().filter(lookup).peekable();
@@ -2971,6 +2972,7 @@ pub fn refusal_verdict(reply: &str) -> RefusalVerdict {
     if s.is_empty()
         || s.len() > REFUSAL_MAX
         || hard_limit_refusal(s)
+        || after_refused_spawn(reply)
         || FACTUAL_LIMITS.iter().any(|m| s.contains(m))
     {
         return RefusalVerdict::NotRefusal;
@@ -3073,11 +3075,41 @@ pub fn capability_refusal_note(offered: &[String], index: &str) -> String {
     body
 }
 
+thread_local! {
+    /// The reply being checked on this thread, when the spawn policy refused
+    /// a helper in its run.
+    static REFUSED_SPAWN_REPLY: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The latest `spawn_subagent` call of the run was refused by the spawn
+/// policy, which marks its refusals in a project chat as denied.
+pub fn spawn_refused(ran: &[Ran]) -> bool {
+    ran.iter()
+        .rev()
+        .find(|r| r.name == "spawn_subagent")
+        .is_some_and(|r| !r.ok && r.error_kind == Some(crate::tools::ToolErrorKind::Denied))
+}
+
+/// Keeps whether `reply` follows a refused spawn for the refusal checks,
+/// which are given no calls. [`came_up_empty`] runs first on every final
+/// reply of a chat and sets or clears it.
+fn note_refused_spawn(reply: &str, ran: &[Ran]) {
+    let kept = spawn_refused(ran).then(|| reply.trim().to_string());
+    REFUSED_SPAWN_REPLY.with(|slot| *slot.borrow_mut() = kept);
+}
+
+fn after_refused_spawn(reply: &str) -> bool {
+    REFUSED_SPAWN_REPLY.with(|slot| slot.borrow().as_deref() == Some(reply.trim()))
+}
+
 /// Like [`unread_data`]: one finding when a capability refusal has a tool or
-/// route, and is not a hard-limit refusal. The detail is the cabin note.
+/// route, and is not a hard-limit refusal or the answer to a refused spawn.
+/// The detail is the cabin note.
 pub fn capability_refusal_finding(reply: &str, offered: &[String], index: &str) -> Option<Finding> {
     if !capability_refusal(reply)
         || hard_limit_refusal(reply)
+        || after_refused_spawn(reply)
         || !tool_route_existed(offered, index)
     {
         return None;

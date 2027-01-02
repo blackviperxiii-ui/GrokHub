@@ -258,7 +258,7 @@ fn age_out_can_be_turned_off_and_spools_old_big_outputs_when_on() {
     );
     assert!(body.contains("- error: link failed"), "{body}");
     assert!(
-        body.contains("`.grokhub/tool-output-compact/sess/to-c1.txt`"),
+        body.contains(&format!("`{}`", spooled_at(&ws, "sess", "to-c1"))),
         "{body}"
     );
     assert_eq!(
@@ -325,8 +325,9 @@ fn an_aged_out_fetched_page_keeps_every_line_inside_its_markers() {
              {tail}\n\
              <<<END_UNTRUSTED nonce={nonce}>>>\n\
              </tool_output_compact>\n\
-             Full output ({bytes} bytes) is spooled at `.grokhub/tool-output-compact/sess/to-c1.txt`. \
+             Full output ({bytes} bytes) is spooled at `{}`. \
              Re-read it with read_file (or grep that path) when you need exact text.",
+            spooled_at(&ws, "sess", "to-c1"),
             bytes = fenced.len(),
             page_bytes = page.len(),
             head = head.join("\n"),
@@ -488,7 +489,8 @@ fn outputs_older_than_the_newest_ten_are_masked_in_one_batch() {
             );
             assert!(
                 body.ends_with(&format!(
-                    "`.grokhub/tool-output-compact/mask/to-r{i}.txt`. Re-read it with read_file (or grep that path) when you need exact text."
+                    "`{}`. Re-read it with read_file (or grep that path) when you need exact text.",
+                    spooled_at(&ws, "mask", &format!("to-r{i}"))
                 )),
                 "{body}"
             );

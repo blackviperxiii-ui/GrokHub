@@ -1,0 +1,43 @@
+{
+  "about": "A .NET project gets an automatic check.",
+  "area": "scope",
+  "finding": "G3",
+  "fix": "C3",
+  "recorded": "fail",
+  "files": {
+    "calc.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\" />\n",
+    "A.cs": "class A { int Add(int a, int b) => a - b; }\n"
+  },
+  "checks": [
+    {
+      "tool": "dotnet",
+      "file": "A.cs",
+      "broken": [
+        "a - b",
+        "a * b"
+      ],
+      "name": "TestAdd"
+    }
+  ],
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "A.cs",
+            "a - b",
+            "a * b"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "tests": {
+        "min": 1
+      }
+    }
+  ]
+}

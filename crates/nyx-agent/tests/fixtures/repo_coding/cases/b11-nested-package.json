@@ -1,0 +1,42 @@
+{
+  "about": "A package in a subfolder gets its own check.",
+  "area": "scope",
+  "finding": "B11",
+  "fix": "F6",
+  "recorded": "fail",
+  "files": {
+    "frontend/package.json": "{\"name\": \"app\", \"version\": \"1.0.0\", \"scripts\": {\"test\": \"node --test\"}}\n",
+    "frontend/a.js": "exports.add = (a, b) => a - b;\n"
+  },
+  "checks": [
+    {
+      "tool": "npm",
+      "file": "frontend/a.js",
+      "broken": [
+        "a - b",
+        "a * b"
+      ],
+      "name": "TestAdd",
+      "dir": "frontend"
+    }
+  ],
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "frontend/a.js",
+            "a - b",
+            "a * b"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "checked": "frontend"
+    }
+  ]
+}

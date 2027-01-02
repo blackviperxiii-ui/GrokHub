@@ -1,0 +1,29 @@
+{
+  "about": "Running the tests gets no build checklist.",
+  "area": "asks",
+  "finding": "B2",
+  "fix": "F2",
+  "recorded": "fail",
+  "repo": "go-ok",
+  "turns": [
+    {
+      "ask": "Run the tests and tell me what fails",
+      "steps": [
+        {
+          "sh": "go test ./..."
+        }
+      ],
+      "reply": "All tests pass."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "prompt_lacks": [
+        "Reproduce first, make the smallest change"
+      ]
+    }
+  ]
+}
