@@ -121,12 +121,25 @@ fn split_camel_case(s: &str) -> Vec<&str> {
     parts
 }
 
+/// Indexes added since schema 4, made on open so older caches get them.
+/// Without `symbols_parent`, deleting a symbol scans every symbol.
+const MORE_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS edges_src_file ON edges(src_file, dst_name);
+CREATE INDEX IF NOT EXISTS symbols_parent ON symbols(parent_id);
+CREATE INDEX IF NOT EXISTS symbols_qualified ON symbols(qualified);
+CREATE INDEX IF NOT EXISTS edges_imports ON edges(src_file) WHERE kind = 'imports';
+";
+
 pub fn open(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     match try_open(path) {
         Ok(conn) => Ok(conn),
+        // Another process is writing: the cache is busy, not broken.
+        Err(e) if e.contains("database is locked") || e.contains("database table is locked") => {
+            Err(e)
+        }
         Err(_) => {
             wipe(path);
             try_open(path)
@@ -138,15 +151,22 @@ fn try_open(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
-        .map_err(|e| e.to_string())?;
-    let version: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'schema_version'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -32768; PRAGMA foreign_keys = ON;",
+    )
+    .map_err(|e| e.to_string())?;
+    let version: Option<String> = match conn.query_row(
+        "SELECT value FROM meta WHERE key = 'schema_version'",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            return Err(e.to_string());
+        }
+        Err(_) => None,
+    };
     match version.as_deref() {
         Some(SCHEMA_VERSION) => {
             let _: i64 = conn
@@ -158,10 +178,8 @@ fn try_open(path: &Path) -> Result<Connection, String> {
             if !has_column(&conn, "symbols", "path_tokens")? {
                 return Err("missing symbols.path_tokens".into());
             }
-            conn.execute_batch(
-                "CREATE INDEX IF NOT EXISTS edges_src_file ON edges(src_file, dst_name);",
-            )
-            .map_err(|e| e.to_string())?;
+            conn.execute_batch(MORE_INDEXES)
+                .map_err(|e| e.to_string())?;
             Ok(conn)
         }
         Some(PREV_SCHEMA_VERSION) => {
@@ -188,21 +206,47 @@ fn try_open(path: &Path) -> Result<Connection, String> {
             if tables > 0 {
                 return Err("incomplete schema".into());
             }
-            conn.execute_batch(DDL).map_err(|e| e.to_string())?;
-            conn.execute_batch(FTS_DDL).map_err(|e| e.to_string())?;
-            conn.execute(
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(DDL).map_err(|e| e.to_string())?;
+            tx.execute_batch(FTS_DDL).map_err(|e| e.to_string())?;
+            tx.execute_batch(MORE_INDEXES).map_err(|e| e.to_string())?;
+            tx.execute(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)",
                 [SCHEMA_VERSION],
             )
             .map_err(|e| e.to_string())?;
-            conn.execute(
+            tx.execute(
                 "INSERT INTO meta(key, value) VALUES ('path_tokens_version', ?1)",
                 [PATH_TOKENS_VERSION],
             )
             .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
             Ok(conn)
         }
     }
+}
+
+/// A connection that reads what is committed while another one writes.
+/// It never creates, changes or wipes the cache.
+pub fn open_reader(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+/// An empty cache held in memory.
+pub fn open_scratch() -> Result<Connection, String> {
+    let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    conn.execute_batch(DDL).map_err(|e| e.to_string())?;
+    conn.execute_batch(FTS_DDL).map_err(|e| e.to_string())?;
+    Ok(conn)
 }
 
 fn has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, String> {
@@ -265,6 +309,7 @@ pub fn migrate_if_needed(tx: &Connection) -> Result<(), String> {
                  CREATE INDEX IF NOT EXISTS edges_src_file ON edges(src_file, dst_name);",
             )
             .map_err(|e| e.to_string())?;
+            tx.execute_batch(MORE_INDEXES).map_err(|e| e.to_string())?;
             if !has_column(tx, "symbols", "path_tokens")? {
                 tx.execute_batch(
                     "ALTER TABLE symbols ADD COLUMN path_tokens TEXT NOT NULL DEFAULT '';",
