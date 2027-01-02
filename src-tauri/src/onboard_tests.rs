@@ -449,7 +449,7 @@ fn a_file_that_is_not_text_is_named_in_review_and_left_alone_by_save() {
 fn two_saves_at_once_both_finish_and_the_old_text_is_kept() {
     let (dir, _g) = finished("two-saves");
     // AMR off: the three files only.
-    fs::write(dir.join("app.json"), "{}\n").unwrap();
+    fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
     let path = dir.join("memory").join("MEMORY.md");
     let prev = dir.join("memory").join("MEMORY.md.prev");
     for round in 0..60 {

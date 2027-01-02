@@ -6,12 +6,14 @@
 //! USER.md. Generated USER.md is only a display copy, never a recall fallback.
 //! Proposed, paused and superseded rows stay out. Every byte is redacted before the cap.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
 use nyx_core::amr::{
-    best_per_category, memory_rows, user_md_view, AmrStore, USER_MD_HEAD, USER_PER_CATEGORY,
+    best_per_category, line_id, memory_rows, user_md_view, AmrError, AmrStore, Node, NodeDraft,
+    NodeType, USER_MD_HEAD, USER_PER_CATEGORY,
 };
 
 /// SOUL.md after redaction, about 1.5 KB.
@@ -118,9 +120,10 @@ fn active_user_lines(config_dir: &Path) -> Vec<String> {
 /// Bring `{config}/memory/USER.md` up to date as the generated, read-only
 /// view of the facts ([`user_md_view`]) while AMR is on. Call it after a
 /// batch of writes. A hand-written (or missing) USER.md is left alone while
-/// no fact would go in, and is copied to `USER.md.prev` (the tab's Restore
-/// copy) before it is first replaced. With AMR off, or a USER.md that is a
-/// link, nothing is written. True when the file changed.
+/// no fact would go in. Before it is first replaced its lines become facts
+/// ([`adopt_user_lines`]) and it is copied to `USER.md.prev` (the tab's
+/// Restore copy); while memory writes are off it waits. With AMR off, or a
+/// USER.md that is a link, nothing is written. True when the file changed.
 pub fn write_user_md(config_dir: &Path) -> Result<bool, String> {
     if !crate::memory::amr_enabled_at(config_dir) {
         return Ok(false);
@@ -130,8 +133,9 @@ pub fn write_user_md(config_dir: &Path) -> Result<bool, String> {
     if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Ok(false);
     }
-    let (rows, _) = memory_rows(&user_store(config_dir));
-    let view = user_md_view(&rows);
+    let store = user_store(config_dir);
+    let (mut rows, _) = memory_rows(&store);
+    let mut view = user_md_view(&rows);
     let current = fs::read_to_string(&path).unwrap_or_default();
     if current == view {
         return Ok(false);
@@ -141,6 +145,28 @@ pub fn write_user_md(config_dir: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     if !generated && !current.trim().is_empty() {
+        let notes = crate::onboard::readable_notes(&dir.join("MEMORY.md"));
+        let adopted = adopt_user_lines(
+            &store,
+            &user_lines(&current),
+            notes.as_deref().unwrap_or_default(),
+            &[],
+            nyx_core::now_ms(),
+        )?;
+        if adopted.waiting {
+            return Ok(false);
+        }
+        if !adopted.notes.is_empty() {
+            let notes = notes.ok_or("MEMORY.md can't take the USER.md lines that are not facts")?;
+            let next = with_user_notes(&notes, &adopted.notes);
+            if !crate::onboard::keep_notes(&dir, &next)? {
+                return Err("MEMORY.md can't take the USER.md lines that are not facts".into());
+            }
+        }
+        if adopted.rows > 0 {
+            rows = memory_rows(&store).0;
+            view = user_md_view(&rows);
+        }
         fs::write(dir.join("USER.md.prev"), &current).map_err(|e| e.to_string())?;
     }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -148,6 +174,280 @@ pub fn write_user_md(config_dir: &Path) -> Result<bool, String> {
     fs::write(&tmp, &view).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// The heading in MEMORY.md over USER.md lines that could not be facts.
+const MOVED_HEADING: &str = "## From USER.md";
+
+/// The most facts one USER.md import adds; later lines go to MEMORY.md.
+const ADOPT_MAX: usize = 100;
+
+/// One line of a USER.md that says something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserLine {
+    /// The words, without bullet or bold marks.
+    text: String,
+    /// Code, a table or a cut-off import: never a fact.
+    verbatim: bool,
+}
+
+/// What [`adopt_user_lines`] did.
+#[derive(Debug, Default)]
+pub(crate) struct Adopted {
+    pub rows: usize,
+    /// Lines for MEMORY.md.
+    pub notes: Vec<String>,
+    /// Memory writes are off and some line would have become a fact.
+    pub waiting: bool,
+}
+
+fn unbullet(line: &str) -> &str {
+    let line = line.trim();
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    let rest = if digits > 0 && digits <= 3 {
+        line[digits..].strip_prefix(['.', ')'])
+    } else {
+        line.strip_prefix(['-', '*', '+', '•'])
+    };
+    match rest {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim(),
+        _ => line,
+    }
+}
+
+/// The lines of a USER.md worth keeping: headings, rules, comments, empty
+/// fields and first-run placeholders are left out.
+pub(crate) fn user_lines(doc: &str) -> Vec<UserLine> {
+    let mut out = Vec::new();
+    let (mut fenced, mut comment) = (false, false);
+    for raw in doc.lines() {
+        let line = raw.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            if !line.is_empty() {
+                out.push(UserLine {
+                    text: line.to_string(),
+                    verbatim: true,
+                });
+            }
+            continue;
+        }
+        if comment || line.starts_with("<!--") {
+            comment = !line.contains("-->");
+            continue;
+        }
+        if line.starts_with('#') || line == USER_MD_HEAD {
+            continue;
+        }
+        let text = unbullet(line)
+            .replace("**", "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let empty_field = text.ends_with(':') && text.chars().count() <= 40;
+        if !text.chars().any(char::is_alphanumeric)
+            || empty_field
+            || text == "Nothing learned yet."
+            || text.ends_with("Edit this.")
+        {
+            continue;
+        }
+        let verbatim = text.starts_with('|') || text.contains("… [truncated ");
+        out.push(UserLine { text, verbatim });
+    }
+    out
+}
+
+impl UserLine {
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// The Personal row Get to know you makes from one of its own USER.md lines.
+fn onboard_row(text: &str) -> Option<String> {
+    let (label, value) = text.split_once(": ")?;
+    Some(match label {
+        "Name" => format!("My name is {value}"),
+        "Call me" => format!("Call me {value}"),
+        "About me" | "I like things done" => value.to_string(),
+        _ => return None,
+    })
+}
+
+/// The ids a USER.md line may already be stored under.
+fn line_ids(text: &str) -> Vec<String> {
+    let mut ids = vec![line_id(text)];
+    ids.extend(onboard_row(text).map(|row| line_id(&row)));
+    ids
+}
+
+fn same_fact_key(text: &str) -> Option<String> {
+    (!nyx_core::amr::canonical_topic(text).is_empty())
+        .then(|| nyx_core::text_quality::dedup_key(text))
+}
+
+/// The lines under [`MOVED_HEADING`] in a MEMORY.md.
+fn moved_notes(memory: &str) -> BTreeSet<String> {
+    let mut inside = false;
+    let mut out = BTreeSet::new();
+    for line in memory.lines().map(str::trim) {
+        if line.starts_with('#') {
+            inside = line == MOVED_HEADING;
+        } else if inside && !line.is_empty() {
+            out.insert(line_id(unbullet(line)));
+        }
+    }
+    out
+}
+
+/// `memory` with `notes` added under [`MOVED_HEADING`].
+pub(crate) fn with_user_notes(memory: &str, notes: &[String]) -> String {
+    let bullets: String = notes.iter().map(|n| format!("- {n}\n")).collect();
+    let base = if nyx_core::learn_notes::is_placeholder(memory) {
+        "# Memory"
+    } else {
+        memory.trim_end()
+    };
+    let last_heading = base.lines().map(str::trim).rfind(|l| l.starts_with('#'));
+    if last_heading == Some(MOVED_HEADING) {
+        format!("{base}\n{bullets}")
+    } else {
+        format!("{base}\n\n{MOVED_HEADING}\n\n{bullets}")
+    }
+}
+
+/// Whether a USER.md line can stand alone as a Personal fact.
+fn fits_as_fact(text: &str) -> bool {
+    use nyx_core::learn_notes::{is_imperative_task_prompt, is_noisy_chat_chatter};
+    text.chars().count() <= nyx_core::onboard_identity::ANSWER_MAX
+        && !nyx_core::text_quality::contains_tier_a_secret(text)
+        && nyx_core::adult_guard::check(text) == nyx_core::adult_guard::Risk::Clean
+        && !is_imperative_task_prompt(text)
+        && !is_noisy_chat_chatter(text)
+        // The same test that keeps directives and chat noise off Personal.
+        && !nyx_core::amr::is_raw_chat_noise_node(&Node {
+            node_type: NodeType::Fact,
+            source: "import".into(),
+            body: text.to_string(),
+            ..Node::default()
+        })
+}
+
+/// Keep the lines of a USER.md before the generated view replaces it. Each
+/// new line becomes a fact in the person's words; one the store already
+/// holds, or that was forgotten, is skipped, and no existing fact is
+/// replaced. Lines that can't be facts, and the `declined` ones, come back
+/// as notes for MEMORY.md. With memory writes off nothing is written.
+pub(crate) fn adopt_user_lines(
+    store: &AmrStore,
+    lines: &[UserLine],
+    memory: &str,
+    declined: &[String],
+    now_ms: u64,
+) -> Result<Adopted, String> {
+    let mut out = Adopted::default();
+    if lines.is_empty() {
+        return Ok(out);
+    }
+    let mut known = moved_notes(memory);
+    let mut alike = BTreeSet::new();
+    for node in store.live_from_source("").0 {
+        if !node.node_type.is_user_model()
+            || nyx_core::amr::is_profile_excluded_source(&node.source)
+        {
+            continue;
+        }
+        let body = node.body.lines().map(str::trim).find(|l| !l.is_empty());
+        let body = body.unwrap_or_default();
+        known.insert(line_id(body));
+        // The form the old notes backend copied a reflected fact in.
+        if let Some(note) = nyx_core::learn_notes::note_from_message(body) {
+            known.insert(line_id(&note.text));
+        }
+        alike.extend(same_fact_key(body));
+    }
+    let declined: BTreeSet<String> = declined.iter().map(|t| line_id(t)).collect();
+    let candidates: String = lines
+        .iter()
+        .flat_map(|l| [Some(l.text.clone()), onboard_row(&l.text)])
+        .flatten()
+        .map(|t| format!("{t}\n"))
+        .collect();
+    let kept: BTreeSet<String> = nyx_core::amr::strip_forgotten(store, &candidates)
+        .lines()
+        .map(line_id)
+        .collect();
+    known.extend(
+        candidates
+            .lines()
+            .map(line_id)
+            .filter(|id| !kept.contains(id)),
+    );
+
+    let stamp = nyx_core::oauth::unix_ms_to_rfc3339(now_ms);
+    for line in lines {
+        let text = line.text.as_str();
+        let ids = line_ids(text);
+        let note = nyx_core::redact_secrets(text);
+        if ids
+            .iter()
+            .any(|id| known.contains(id) || store.has_node(id) || store.is_forgotten(id))
+            || known.contains(&line_id(&note))
+            || matches!(
+                nyx_core::adult_guard::check(text),
+                nyx_core::adult_guard::Risk::Banned(_)
+            )
+        {
+            continue;
+        }
+        let refused = ids.iter().any(|id| declined.contains(id));
+        known.extend(ids);
+        if !refused && !line.verbatim && fits_as_fact(text) {
+            if same_fact_key(text).is_some_and(|k| alike.contains(&k)) {
+                continue;
+            }
+            if !store.memory_writes() {
+                out.waiting = true;
+                continue;
+            }
+            if out.rows < ADOPT_MAX {
+                let mut tags = vec!["added".to_string()];
+                if nyx_core::text_quality::classify_sensitivity(text)
+                    == nyx_core::text_quality::Sensitivity::PersonalSensitive
+                {
+                    tags.push(nyx_core::amr::PRIVATE_SENSITIVE_TAG.into());
+                }
+                let draft = NodeDraft {
+                    id: line_id(text),
+                    node_type: nyx_core::amr::user_model_type(text),
+                    created: stamp.clone(),
+                    updated: stamp.clone(),
+                    source: "user".into(),
+                    confidence: 1.0,
+                    tags,
+                    body: format!("{text}\n"),
+                    sensitivity: nyx_core::amr::sensitivity_for(text),
+                    consent_ref: String::new(),
+                };
+                match store.remember(&draft) {
+                    Ok(_) => {
+                        out.rows += 1;
+                        continue;
+                    }
+                    Err(AmrError::DuplicateId(_)) => continue,
+                    Err(err @ AmrError::Io(_)) => return Err(err.to_string()),
+                    Err(_) => {}
+                }
+            }
+        }
+        known.insert(line_id(&note));
+        out.notes.push(note);
+    }
+    Ok(out)
 }
 
 fn user_store(config_dir: &Path) -> AmrStore {
@@ -236,7 +536,7 @@ mod tests {
             "U".repeat(8_000)
         );
         fs::write(dir.join("memory").join("USER.md"), user).unwrap();
-        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         let block = identity_blocks(&dir);
         let soul = block
             .split("<soul>\n")
@@ -327,16 +627,16 @@ mod tests {
             "display copy still stale"
         );
 
-        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         assert!(!identity_blocks(&dir).contains("keeps a slate board"));
         fs::write(user_md, "keeps a paper chart\n").unwrap();
         assert!(identity_blocks(&dir).contains("keeps a paper chart"));
     }
 
     #[test]
-    fn omitted_backend_uses_user_md_and_writes_off_keeps_an_approved_line() {
+    fn legacy_backend_uses_user_md_and_writes_off_keeps_an_approved_line() {
         let (dir, _guard) = temp_cfg("legacy-user");
-        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         fs::write(dir.join("memory").join("USER.md"), "keeps a paper chart\n").unwrap();
         let block = identity_blocks(&dir);
         assert!(block.contains("keeps a paper chart"), "{block}");
@@ -357,7 +657,7 @@ mod tests {
     #[test]
     fn added_identity_tokens_stay_under_1500_at_p95() {
         let (dir, _guard) = temp_cfg("budget");
-        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         let mut tokens = Vec::new();
         for n in 0..20 {
             let (soul, user) = if n == 0 {
@@ -401,7 +701,7 @@ mod tests {
             .join(format!("gh-id-lat-small-{}", std::process::id()));
         fs::create_dir_all(small.join("memory")).unwrap();
         for dir in [&full, &small] {
-            fs::write(dir.join("app.json"), "{}\n").unwrap();
+            fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         }
         fs::write(full.join("memory").join("SOUL.md"), "S".repeat(8_000)).unwrap();
         fs::write(
@@ -620,7 +920,7 @@ mod tests {
 
     /// AC-10: after the AC-6 writes, `{config}/memory/USER.md` is the facts
     /// under category headings, starting with the "Generated from About you"
-    /// line. The hand-written file it replaces is kept as `USER.md.prev`, and
+    /// line. The hand-written file it replaces adds its line as a fact, is kept as `USER.md.prev`, and
     /// is left alone while no fact would go in. With AMR off nothing is written.
     #[test]
     fn user_md_is_generated_from_the_facts_and_a_hand_written_one_is_kept() {
@@ -647,7 +947,7 @@ mod tests {
              # User\n\n\
              ## Games\n\n- Plays World of Warcraft\n\n\
              ## Hardware\n\n- Has an RTX 4080\n\n\
-             ## About you\n\n- Likes roguelikes\n"
+             ## About you\n\n- Call me Sam\n- Likes roguelikes\n"
         );
         assert_eq!(
             fs::read_to_string(dir.join("memory").join("USER.md.prev")).unwrap(),
@@ -655,7 +955,7 @@ mod tests {
         );
         assert_eq!(write_user_md(&dir), Ok(false), "already up to date");
 
-        fs::write(dir.join("app.json"), "{\"memory_backend\":\"files\"}\n").unwrap();
+        fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         remember_line(&store, &line("Runs every morning"), now).unwrap();
         assert_eq!(write_user_md(&dir), Ok(false));
         assert!(!fs::read_to_string(&user_md)
@@ -663,10 +963,99 @@ mod tests {
             .contains("Runs every morning"));
     }
 
+    fn row_texts(dir: &Path) -> Vec<String> {
+        let mut rows: Vec<String> = memory_rows(&user_store(dir))
+            .0
+            .into_iter()
+            .map(|r| r.text)
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn hand_written_user_lines_become_facts_before_the_file_is_replaced() {
+        let (dir, _guard) = temp_cfg("adopt");
+        fs::write(dir.join("app.json"), "{\"memoryRawTidyDone\":true}\n").unwrap();
+        let user_md = dir.join("memory").join("USER.md");
+        let hand = "# User\n\n- **Name:** Robin\n* Restores vintage radios on weekends\n\
+                    ---\n- Notes:\n- Keeps a slate board\n- Blog: https://example.com/blog\n";
+        fs::write(&user_md, hand).unwrap();
+        let store = user_store(&dir);
+        store.init().unwrap();
+        remember_line(&store, &line("Keeps a slate board"), nyx_core::now_ms()).unwrap();
+
+        assert_eq!(write_user_md(&dir), Ok(true));
+        assert_eq!(
+            row_texts(&dir),
+            [
+                "Keeps a slate board",
+                "Name: Robin",
+                "Restores vintage radios on weekends"
+            ]
+        );
+        let block = identity_blocks(&dir);
+        assert!(
+            block.contains("Restores vintage radios on weekends"),
+            "{block}"
+        );
+        let view = fs::read_to_string(&user_md).unwrap();
+        assert!(view.starts_with(USER_MD_HEAD), "{view}");
+        assert_eq!(nyx_core::greeting_name(&view, ""), "Robin");
+        assert_eq!(
+            fs::read_to_string(dir.join("memory").join("MEMORY.md")).unwrap(),
+            "# Memory\n\n## From USER.md\n\n- Blog: https://example.com/blog\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("memory").join("USER.md.prev")).unwrap(),
+            hand
+        );
+
+        // Restoring the old file brings back neither a forgotten fact nor a
+        // second copy of the moved note.
+        nyx_core::amr::forget_node(
+            &store,
+            &nyx_core::amr::line_id("Restores vintage radios on weekends"),
+            nyx_core::amr::UserForget::from_click(),
+            nyx_core::now_ms(),
+        )
+        .unwrap();
+        fs::write(&user_md, hand).unwrap();
+        assert_eq!(write_user_md(&dir), Ok(true));
+        assert_eq!(row_texts(&dir), ["Keeps a slate board", "Name: Robin"]);
+        assert_eq!(
+            fs::read_to_string(dir.join("memory").join("MEMORY.md")).unwrap(),
+            "# Memory\n\n## From USER.md\n\n- Blog: https://example.com/blog\n"
+        );
+    }
+
+    #[test]
+    fn a_hand_written_user_file_waits_while_memory_writes_are_off() {
+        let (dir, _guard) = temp_cfg("adopt-off");
+        let user_md = dir.join("memory").join("USER.md");
+        fs::write(&user_md, "- Rides a blue bike\n").unwrap();
+        let store = user_store(&dir);
+        store.init().unwrap();
+        remember_line(&store, &line("Keeps a slate board"), nyx_core::now_ms()).unwrap();
+        crate::memory::set_memory_writes(false).unwrap();
+
+        assert_eq!(write_user_md(&dir), Ok(false));
+        assert_eq!(
+            fs::read_to_string(&user_md).unwrap(),
+            "- Rides a blue bike\n"
+        );
+        crate::memory::set_memory_writes(true).unwrap();
+        assert_eq!(write_user_md(&dir), Ok(true));
+        assert_eq!(
+            row_texts(&dir),
+            ["Keeps a slate board", "Rides a blue bike"]
+        );
+    }
+
     #[test]
     fn soul_block_strips_legacy_imperative_prompts_and_keeps_valid_tone() {
         let (dir, _guard) = temp_cfg("soul-sanitize");
-        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         let polluted = "\
 # Soul\n\n\
 - Tone: playful. Light jokes, still helpful.\n\
