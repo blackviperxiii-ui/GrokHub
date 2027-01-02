@@ -18,8 +18,12 @@ use nyx_core::mods::anticheat::Screen;
 use nyx_core::mods::install::{
     self as engine, Installer, Layout, Manifest, ModInfo, Plan, Removal,
 };
+use nyx_core::mods::modrinth::Instance;
 use nyx_core::mods::rail::{installed_mods, ModGame};
-use nyx_core::mods::{archive, managers, Download, Entry, ModFile, ModSummary, Request, Source};
+use nyx_core::mods::{
+    archive, managers, Download, Entry, ModClient, ModFile, ModSummary, Request, Source,
+    SourceError,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -110,13 +114,26 @@ impl Sheet {
                     "Replaces (backed up first)",
                     plan.replaces().map(|f| f.to.clone()).collect(),
                 ));
+                lists.extend(list(
+                    "Turns on in the game's plugin list",
+                    engine::plugins_to_enable(plan),
+                ));
+                let left_off = engine::plugins_left_off(plan).then(|| {
+                    "This mod's plugins won't be turned on, because the game has no plugin list folder yet. Start the game once, then install the mod again or turn its plugins on in the game.".to_string()
+                });
                 SheetView {
                     token,
                     title: format!("{verb} {} {}?", plan.name, plan.version),
                     primary: primary.into(),
                     into: Some(format!("Into {}", plan.root.display())),
                     lists,
-                    notes: plan.offline_only.iter().chain(note).cloned().collect(),
+                    notes: plan
+                        .offline_only
+                        .iter()
+                        .chain(note)
+                        .chain(&left_off)
+                        .cloned()
+                        .collect(),
                 }
             }
             Sheet::Remove {
@@ -562,8 +579,74 @@ pub struct DrawerView {
     pub author: Option<String>,
     /// Web page URL from the source detail when the caller didn't already have it.
     pub page_url: Option<String>,
-    /// The source failed, or Offline only is on.
+    /// The source failed, Offline only is on, or no file fits this Minecraft.
     pub note: Option<String>,
+}
+
+/// The files offered for a mod.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Offered {
+    pub files: Vec<ModFile>,
+    /// The loader and game versions of each file, in the same order.
+    pub fits: Vec<String>,
+    /// Why no file is offered, when none runs in this Minecraft.
+    pub none_fit: Option<String>,
+}
+
+impl Offered {
+    pub fn fits_of(&self, id: &str) -> Option<&str> {
+        let at = self.files.iter().position(|f| f.id == id)?;
+        self.fits
+            .get(at)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// The Minecraft folder whose loader and version narrow the files.
+pub fn minecraft_dir(game: &str) -> Option<PathBuf> {
+    (game == "minecraft")
+        .then(nyx_core::mods::rail::minecraft_dir)
+        .flatten()
+}
+
+/// A mod's files. With a Minecraft folder, each says what it runs on and
+/// only those that folder's instance runs are kept.
+pub fn offered(
+    client: &ModClient,
+    (game, source, id): (&str, Source, &str),
+    minecraft: Option<&Path>,
+    now_ms: u64,
+) -> Result<Offered, SourceError> {
+    let Some(dir) = minecraft.filter(|_| game == "minecraft") else {
+        return Ok(Offered {
+            files: client.files(game, source, id, now_ms)?.value,
+            ..Offered::default()
+        });
+    };
+    let instance = Instance::detect(dir);
+    let builds = client.builds(game, source, id, instance.as_ref(), now_ms)?;
+    let none_fit = instance
+        .filter(|_| builds.is_empty())
+        .map(|i| format!("This mod has no file for {}.", i.label()));
+    Ok(Offered {
+        fits: builds.iter().map(|b| b.fits()).collect(),
+        files: builds.into_iter().map(|b| b.file).collect(),
+        none_fit,
+    })
+}
+
+/// Add what each file runs on to its row.
+pub fn label_rows(rows: &mut [FileRow], offered: &Offered) {
+    for row in rows {
+        if let Some(fits) = offered.fits_of(&row.id) {
+            row.line = if row.line.is_empty() {
+                fits.to_string()
+            } else {
+                format!("{} · {fits}", row.line)
+            };
+        }
+    }
 }
 
 /// The drawer's rows from the source's files and what is installed.
@@ -580,7 +663,7 @@ pub fn drawer_rows(
         .map(|f| FileRow {
             id: f.id.clone(),
             name: if f.name.is_empty() {
-                f.file_name.clone()
+                f.shown_name("Download").to_string()
             } else {
                 f.name.clone()
             },
@@ -637,7 +720,7 @@ pub fn requested_view(
         blocked.is_some(),
         pickup,
     );
-    let line = [r.f.file_name.clone(), file_line(&r.f)]
+    let line = [r.f.shown_name(&r.m.name).to_string(), file_line(&r.f)]
         .into_iter()
         .chain([
             format!("from {}", r.source.label()),
@@ -854,6 +937,20 @@ pub fn remove_sheet(
     })
 }
 
+/// What "I downloaded it" says when the file isn't there.
+pub fn missing_download(p: &Pickup, f: Option<&ModFile>, mod_name: &str) -> String {
+    let name = f.map_or("", |f| f.name.as_str());
+    let fallback = if mod_name.trim().is_empty() {
+        "The download"
+    } else {
+        mod_name
+    };
+    format!(
+        "{} isn't in Downloads yet. Let the download finish, then try again.",
+        nyx_core::mods::source::shown_name(&p.file_name, name, fallback)
+    )
+}
+
 /// The browser download for `p` in `downloads`, if it is there.
 pub fn find_download(downloads: &Path, p: &Pickup) -> Option<PathBuf> {
     nyx_core::mods::pickup::find(downloads, &p.file_name, p.size, p.since)
@@ -941,10 +1038,14 @@ fn file_of(
     id: &str,
     file: &str,
 ) -> Result<ModFile, String> {
-    let got = mods::client(config)
-        .files(game, source, id, nyx_core::now_ms())
-        .map_err(|e| e.line())?;
-    got.value
+    let got = offered(
+        &mods::client(config),
+        (game, source, id),
+        minecraft_dir(game).as_deref(),
+        nyx_core::now_ms(),
+    )
+    .map_err(|e| e.line())?;
+    got.files
         .into_iter()
         .find(|f| f.id == file)
         .ok_or_else(|| "That file isn't on the mod's list any more.".into())
@@ -1007,7 +1108,7 @@ fn plan_job(
                 let Download::Direct(url) = &f.download else {
                     return Err("This file downloads on the site.".into());
                 };
-                say(format!("Downloading {}…", f.file_name));
+                say(format!("Downloading {}…", f.shown_name(mod_ref.1)));
                 let dest = staging.join("download");
                 let req = Request::get(source, url.clone())
                     .header("User-Agent", &nyx_core::mods::modrinth::user_agent());
@@ -1070,12 +1171,17 @@ pub(crate) async fn mods_files(
         let client = mods::client(&dir);
         let now = nyx_core::now_ms();
         let detail = client.detail(&game, src, &id, now);
-        let files = client.files(&game, src, &id, now);
+        let files = offered(
+            &client,
+            (&game, src, &id),
+            minecraft_dir(&game).as_deref(),
+            now,
+        );
         let note = match (&detail, &files) {
             (Err(e), _) | (_, Err(e)) => Some(e.line()),
             _ => None,
         };
-        let files = files.map(|g| g.value).unwrap_or_default();
+        let files = files.unwrap_or_default();
         let detail_val = detail.ok().map(|d| d.value);
         let author = detail_val
             .as_ref()
@@ -1089,17 +1195,20 @@ pub(crate) async fn mods_files(
             .map(|d| d.description)
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(summary);
+        // In the note, which takes the place of the "lists no files" line.
+        let note = note.or_else(|| files.none_fit.clone());
         let blocked = target(&g).err();
         let key = mod_key(src, &id);
         let installed = engine::installed(&dir, Some(&game));
         let pickup = work().pickup.clone();
-        let (rows, needs) = drawer_rows(
-            &files,
+        let (mut rows, needs) = drawer_rows(
+            &files.files,
             (&game, &key),
             &installed,
             blocked.is_some(),
             pickup.as_ref(),
         );
+        label_rows(&mut rows, &files);
         Ok(DrawerView {
             files: rows,
             blocked,
@@ -1193,10 +1302,12 @@ pub(crate) async fn mods_pickup_download(
         let found = nyx_core::mods::pickup::downloads_folder()
             .and_then(|d| find_download(&d, &p))
             .ok_or_else(|| {
-                format!(
-                    "{} isn't in Downloads yet. Let the download finish, then try again.",
-                    p.file_name
-                )
+                let f = p
+                    .file_name
+                    .contains('/')
+                    .then(|| file_of(&dir, &game, src, &id, &file).ok())
+                    .flatten();
+                missing_download(&p, f.as_ref(), &name)
             })?;
         let g = game_of(&game)?;
         let f = file_of(&dir, &game, src, &id, &file)?;

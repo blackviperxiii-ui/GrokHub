@@ -311,10 +311,14 @@ pub(crate) async fn set_pc_models_folder(
 pub(crate) async fn add_pc_printer(
     state: State<'_, ShellState>,
     endpoint: String,
+    api_key: Option<String>,
 ) -> Result<pc_files::FilesHelpers, String> {
     let dir = state.config_dir.clone();
-    off_main(move || pc_files::save_printer(&dir, pc_files_run::identify_printer(&endpoint)?))
-        .await?
+    off_main(move || {
+        let printer = pc_files_run::identify_printer(&endpoint, api_key.as_deref())?;
+        pc_files::save_printer(&dir, printer)
+    })
+    .await?
 }
 
 #[derive(serde::Serialize)]

@@ -269,6 +269,12 @@ fn state() -> &'static Mutex<State> {
     S.get_or_init(Default::default)
 }
 
+/// Whether a model download is running.
+pub(crate) fn downloading() -> bool {
+    HF_BUSY.load(std::sync::atomic::Ordering::SeqCst)
+        || state().lock().unwrap_or_else(|e| e.into_inner()).worker
+}
+
 /// The folder a catalog model downloads into, shared with the cabin.
 pub fn dir_for(config_dir: &Path, m: &LocalModel) -> PathBuf {
     if m.kind == ModelKind::Drafter {

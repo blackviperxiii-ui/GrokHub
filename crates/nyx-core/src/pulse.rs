@@ -1393,16 +1393,21 @@ pub fn diversify_today(
     } else {
         crate::pulse_diversity::VarietyMode::Balanced
     };
-    let lock_in =
-        profile.is_some_and(|p| p.lock_in_pages > 0) || crate::area_taste::locked_in(betas, now_ms);
-    let mut area_count_24h = std::collections::BTreeMap::new();
+    // One draw a day, from what was seen before that day, so reloading the
+    // feed (which notes more impressions) keeps its order.
+    let day = now_ms / TODAY_WINDOW_MS;
+    let day_start = day * TODAY_WINDOW_MS;
+    let mut before = betas.clone();
+    for beta in before.values_mut() {
+        beta.impressions_ms.retain(|t| *t < day_start);
+    }
+    let lock_in = crate::area_taste::locked_in(&before, day_start);
     let mut impressions = std::collections::BTreeMap::new();
     for card in &cards {
         let area = pulse_area(card);
-        *area_count_24h.entry(area.clone()).or_insert(0) += 1;
-        let n = betas
+        let n = before
             .get(&area)
-            .map(|b| b.impressions_in(now_ms, crate::area_taste::IMPRESSION_WINDOW_MS))
+            .map(|b| b.impressions_in(day_start, crate::area_taste::IMPRESSION_WINDOW_MS))
             .unwrap_or(0);
         impressions.insert(area, n);
     }
@@ -1422,21 +1427,18 @@ pub fn diversify_today(
         variety,
         lock_in,
         now_ms,
-        seed: now_ms ^ 0x9e37_79b9,
+        seed: day,
         betas,
-        area_count_24h: &area_count_24h,
         impressions: &impressions,
     };
     let order = crate::pulse_diversity::rerank(cands, &opts);
-    let mut by_id: std::collections::BTreeMap<String, UpdateCard> =
-        cards.into_iter().map(|c| (c.id.clone(), c)).collect();
-    let mut out = Vec::new();
-    for id in order {
-        if let Some(card) = by_id.remove(&id) {
-            out.push(card);
-        }
-    }
-    out.extend(by_id.into_values());
+    let slot: std::collections::BTreeMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    let mut out = cards;
+    out.sort_by_key(|c| slot.get(c.id.as_str()).copied().unwrap_or(usize::MAX));
     out
 }
 
@@ -3627,6 +3629,89 @@ mod tests {
         uniq.dedup();
         assert_eq!(uniq.len(), 3, "top of Today mixes areas: {areas:?}");
         assert_eq!(areas.iter().filter(|a| *a == "programming").count(), 4);
+    }
+
+    fn area_post(id: &str, area: &str, at: u64) -> UpdateCard {
+        let mut c = source_post(id, &format!("site {id}"), at);
+        c.pulse.because = Some(area.into());
+        assert_eq!(pulse_area(&c), area);
+        c
+    }
+
+    fn today_ids(
+        cards: &[UpdateCard],
+        now_ms: u64,
+        profile: &crate::interests::InterestProfile,
+    ) -> Vec<String> {
+        let inputs = PulseInputs {
+            now_ms,
+            ..Default::default()
+        };
+        let (today, _) =
+            feed_day_ranked_for(cards, &inputs, |_| true, std::convert::identity, profile);
+        today.into_iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn the_best_post_stays_first_when_its_area_has_another() {
+        let now = 1_800_000_000_000;
+        let cards = [
+            area_post("p1", "gaming", now - 1),
+            area_post("p2", "tech", now - 2),
+            area_post("p3", "food", now - 3),
+            area_post("p4", "music", now - 4),
+            area_post("p5", "gaming", now - 5),
+        ];
+        let ids = today_ids(&cards, now, &Default::default());
+        assert_eq!(ids, ["p1", "p2", "p3", "p4", "p5"]);
+    }
+
+    #[test]
+    fn a_liked_area_reaches_an_explore_slot_and_holds_for_the_day() {
+        // 2026-11-11 12:00 UTC.
+        let now = 1_794_398_400_000;
+        let areas = [
+            "tech", "gaming", "science", "space", "world", "business", "sports", "linux",
+            "security", "health", "food", "travel", "cars", "music", "books", "finance", "climate",
+            "anime",
+        ];
+        let cards: Vec<UpdateCard> = areas
+            .iter()
+            .enumerate()
+            .map(|(i, a)| area_post(a, a, now - 1_000 - i as u64))
+            .collect();
+        let mut profile = crate::interests::InterestProfile::default();
+        for _ in 0..30 {
+            crate::area_taste::observe_area(&mut profile.area_betas, "anime", 1.0, false, now);
+        }
+        let ids = today_ids(&cards, now, &profile);
+        assert_eq!(ids.len(), 12);
+        assert_eq!(ids[..2], ["tech", "anime"], "{ids:?}");
+        assert_eq!(today_ids(&cards, now + 600_000, &profile), ids);
+
+        let plain = crate::interests::InterestProfile::default();
+        let first = today_ids(&cards, now, &plain);
+        let mut seen = plain.clone();
+        seen.lock_in_pages = 3;
+        for _ in 0..6 {
+            for id in &first {
+                crate::area_taste::note_impression(&mut seen.area_betas, id, now);
+            }
+            crate::area_taste::note_impression(&mut seen.area_betas, "tech", now);
+        }
+        assert_eq!(today_ids(&cards, now + 600_000, &seen), first);
+        let days: std::collections::BTreeSet<Vec<String>> = (0..8)
+            .map(|d| {
+                let at = now + d * 86_400_000;
+                let cards: Vec<UpdateCard> = areas
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| area_post(a, a, at - 1_000 - i as u64))
+                    .collect();
+                today_ids(&cards, at, &plain)
+            })
+            .collect();
+        assert!(days.len() > 1, "each day draws again");
     }
 
     #[test]
