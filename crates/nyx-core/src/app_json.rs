@@ -19,7 +19,8 @@ const PREF_SYNC_META_FILE: &str = "sync-prefs-meta.json";
 /// Explicit safe allowlist of `app.json` preference keys eligible for E2EE
 /// device sync: appearance, personality, and chip/behavior preferences only.
 /// Strictly excludes device hardware, local paths, `preferred_model`,
-/// `AccessMode`, `ConsentLedger`, endpoints, and secrets.
+/// `AccessMode`, `ConsentLedger`, endpoints, secrets, and adults-only
+/// consent. The desktop app keeps some of them in `shell.json`.
 pub const SAFE_APP_PREF_KEYS: &[&str] = &[
     // Appearance
     "theme",
@@ -28,10 +29,7 @@ pub const SAFE_APP_PREF_KEYS: &[&str] = &[
     "imagineWall",
     // Personality
     "personality",
-    "explicitPersonalities",
-    "adultConfirmed",
     "dynamicChat",
-    "quipHeat",
     // Chip / behavior preferences
     "behavior",
     "alwaysCollapseThoughts",
@@ -79,6 +77,185 @@ fn single_voice(map: &mut Map<String, Value>) {
 pub fn is_safe_pref_key(key: &str) -> bool {
     SAFE_APP_PREF_KEYS.contains(&key)
 }
+const SHELL_FILE: &str = "shell.json";
+/// Allowlisted keys the desktop app keeps in `shell.json`.
+pub const SHELL_PREF_KEYS: &[&str] = &[
+    "theme",
+    "reduceMotion",
+    "chatObjectives",
+    "dynamicChat",
+    "behavior",
+    "alwaysCollapseThoughts",
+    "showThinking",
+];
+
+/// Folders whose `shell.json` this process syncs, with the synced keys the
+/// running app has not picked up yet (`None` when no app holds them live).
+static SHELL_DIRS: Mutex<BTreeMap<PathBuf, Option<Vec<String>>>> = Mutex::new(BTreeMap::new());
+
+/// Sync [`SHELL_PREF_KEYS`] through `shell.json` in `config_dir` even before
+/// that file exists. `live`: an app holds the settings in memory, so a save
+/// keeps synced values until [`adopt_synced_shell_prefs`] hands them over.
+pub fn use_shell_prefs(config_dir: &Path, live: bool) {
+    let mut dirs = SHELL_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = dirs.entry(config_dir.to_path_buf()).or_default();
+    if live && slot.is_none() {
+        *slot = Some(Vec::new());
+    }
+}
+
+fn shell_dirs<T>(f: impl FnOnce(&mut BTreeMap<PathBuf, Option<Vec<String>>>) -> T) -> T {
+    f(&mut SHELL_DIRS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn in_shell(key: &str) -> bool {
+    SHELL_PREF_KEYS.contains(&key)
+}
+
+/// `shell.json` when its keys sync from there. An unreadable file is an
+/// error, so nothing writes over it.
+fn read_shell(config_dir: &Path) -> Result<Option<Map<String, Value>>, String> {
+    match std::fs::read_to_string(config_dir.join(SHELL_FILE)) {
+        Ok(text) => match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+            Ok(Value::Object(map)) => Ok(Some(map)),
+            _ => Err(format!(
+                "{SHELL_FILE} isn't readable, so nothing was changed."
+            )),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(shell_dirs(|d| d.contains_key(config_dir)).then(Map::new))
+        }
+        Err(e) => Err(format!("Couldn't read {SHELL_FILE}: {e}")),
+    }
+}
+
+fn write_shell(config_dir: &Path, map: &Map<String, Value>) -> Result<(), String> {
+    let text = serde_json::to_vec_pretty(map).map_err(|e| e.to_string())?;
+    crate::work_file::write_private_atomic(&config_dir.join(SHELL_FILE), &text)
+}
+
+/// A `shell.json` value as the app saves it; `None` when it has the wrong type.
+fn shell_value(key: &str, value: &Value) -> Option<Value> {
+    match key {
+        "theme" => {
+            let theme = value.as_str()?;
+            let known = ["dark", "ops-dark", "oled-black", "soft-charcoal", "light"];
+            Some(Value::from(if known.contains(&theme) {
+                theme
+            } else {
+                "system"
+            }))
+        }
+        "behavior" => {
+            let raw = value.as_object()?;
+            let flag = |k: &str, d: bool| raw.get(k).and_then(Value::as_bool).unwrap_or(d);
+            let text = |k: &str| raw.get(k).and_then(Value::as_str).unwrap_or("").trim();
+            let start = crate::normalize_hm(text("quietStart"), "");
+            let end = crate::normalize_hm(text("quietEnd"), "");
+            let (start, end) = if start.is_empty() || end.is_empty() || start == end {
+                (String::new(), String::new())
+            } else {
+                (start, end)
+            };
+            let life = text("lane").eq_ignore_ascii_case("life");
+            Some(serde_json::json!({
+                "autocomplete": flag("autocomplete", false),
+                "composerGlow": flag("composerGlow", false),
+                "suggestions": flag("suggestions", true),
+                "sendReplyChips": flag("sendReplyChips", false),
+                "quietStart": start,
+                "quietEnd": end,
+                "lane": if life { "life" } else { "coding" },
+            }))
+        }
+        _ => value.as_bool().map(Value::from),
+    }
+}
+
+fn shell_default(key: &str) -> Value {
+    match key {
+        "theme" => Value::from("system"),
+        "behavior" => shell_value(key, &Value::Object(Map::new())).unwrap_or_default(),
+        "dynamicChat" | "showThinking" => Value::from(true),
+        _ => Value::from(false),
+    }
+}
+
+fn shell_pref(map: &Map<String, Value>, key: &str) -> Value {
+    map.get(key)
+        .and_then(|v| shell_value(key, v))
+        .unwrap_or_else(|| shell_default(key))
+}
+
+/// The synced preferences of both files in one map.
+fn prefs_view(app: &Map<String, Value>, shell: Option<&Map<String, Value>>) -> Map<String, Value> {
+    let mut view = app.clone();
+    if let Some(shell) = shell {
+        for key in SHELL_PREF_KEYS {
+            view.insert((*key).to_string(), shell_pref(shell, key));
+        }
+    }
+    view
+}
+
+/// Run `write`, which saves `next` as `shell.json`, under the sync lock and
+/// stamp each synced key it changes. `write` gets the map to save instead
+/// when synced values the app has not picked up must stay.
+pub fn save_shell_prefs(
+    config_dir: &Path,
+    mut next: Map<String, Value>,
+    write: impl FnOnce(Option<&Map<String, Value>>) -> Result<(), String>,
+) -> Result<(), String> {
+    let _in_process = IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = lock_file(config_dir).ok();
+    let before = read_shell(config_dir).ok().flatten().unwrap_or_default();
+    let waiting = shell_dirs(|d| d.get(config_dir).cloned().flatten()).unwrap_or_default();
+    let mut kept = false;
+    for key in &waiting {
+        let synced = shell_pref(&before, key);
+        if shell_pref(&next, key) != synced {
+            next.insert(key.clone(), synced);
+            kept = true;
+        }
+    }
+    write(kept.then_some(&next))?;
+    let pick = |map: &Map<String, Value>| -> Map<String, Value> {
+        SHELL_PREF_KEYS
+            .iter()
+            .map(|k| ((*k).to_string(), shell_pref(map, k)))
+            .collect()
+    };
+    let (before, after) = (pick(&before), pick(&next));
+    if before != after {
+        stamp_pref_edits(config_dir, &snapshot_safe(&before), &after);
+        crate::sync_signal::local_write();
+    }
+    Ok(())
+}
+
+/// The synced `shell.json` values for the running app to take over. Call it
+/// while holding the app's own settings lock, then save them.
+pub fn adopt_synced_shell_prefs(config_dir: &Path) -> Map<String, Value> {
+    let _in_process = IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = shell_dirs(|d| {
+        d.get_mut(config_dir)
+            .and_then(Option::as_mut)
+            .map(std::mem::take)
+    })
+    .unwrap_or_default();
+    if waiting.is_empty() {
+        return Map::new();
+    }
+    let map = read_shell(config_dir).ok().flatten().unwrap_or_default();
+    waiting
+        .into_iter()
+        .map(|k| {
+            let v = shell_pref(&map, &k);
+            (k, v)
+        })
+        .collect()
+}
+
 const LOCK_NAME: &str = "app.json.lock";
 /// A lock file older than this belongs to a writer that died.
 const STALE_LOCK: Duration = Duration::from_secs(10);
@@ -310,12 +487,13 @@ fn export_safe_app_prefs_inner(
     now_ms: u64,
     persist_stamps: bool,
 ) -> Result<Vec<crate::hub_sync::SyncPrefEntry>, String> {
-    if !path(config_dir).is_file() {
+    if !path(config_dir).is_file() && !config_dir.join(SHELL_FILE).is_file() {
         return Ok(Vec::new());
     }
     let _in_process = IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
     let _file = lock_file(config_dir)?;
-    let map = read(config_dir)?;
+    let shell = read_shell(config_dir).ok().flatten();
+    let map = prefs_view(&read(config_dir)?, shell.as_ref());
     let mut meta = read_pref_sync_meta(config_dir);
     let mut meta_dirty = false;
     let mut out = Vec::new();
@@ -328,6 +506,14 @@ fn export_safe_app_prefs_inner(
             continue;
         }
         if *key == "personalLocations" && !bool_or(config_dir, SYNC_PERSONAL_LOCATIONS_KEY, false) {
+            continue;
+        }
+        // `shell.json` always holds every key: an untouched default is no choice.
+        if shell.is_some()
+            && in_shell(key)
+            && !meta.keys.contains_key(*key)
+            && *val == shell_default(key)
+        {
             continue;
         }
         let hash = hex::encode(pref_value_hash(val));
@@ -381,7 +567,12 @@ pub fn merge_safe_app_prefs(
     }
     let _in_process = IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
     let _file = lock_file(config_dir)?;
-    let mut current = read(config_dir)?;
+    let mut app = read(config_dir)?;
+    let (mut shell, shell_ok) = match read_shell(config_dir) {
+        Ok(shell) => (shell, true),
+        Err(_) => (Some(Map::new()), false),
+    };
+    let current = prefs_view(&app, shell.as_ref());
     let mut meta = read_pref_sync_meta(config_dir);
     let mut meta_dirty = false;
     let mut to_apply: Vec<(String, Value, String, u64)> = Vec::new();
@@ -396,7 +587,14 @@ pub fn merge_safe_app_prefs(
         {
             continue;
         }
-        let value = one_voice(&entry.key, &entry.value);
+        let value = if shell.is_some() && in_shell(&entry.key) {
+            match shell_value(&entry.key, &entry.value) {
+                Some(v) if shell_ok => v,
+                _ => continue,
+            }
+        } else {
+            one_voice(&entry.key, &entry.value)
+        };
         let inc_hash_bytes = pref_value_hash(&value);
         let inc_hash = hex::encode(inc_hash_bytes);
 
@@ -413,6 +611,25 @@ pub fn merge_safe_app_prefs(
                 None => (0, crate::sync_clock::Hlc::default()),
             };
             if local_val == &value {
+                // Both chose alike: keep the stamp so a later change back syncs.
+                if shell.is_some() && in_shell(&entry.key) && !meta.keys.contains_key(&entry.key) {
+                    meta.keys.insert(
+                        entry.key.clone(),
+                        PrefSyncStamp {
+                            hash: inc_hash,
+                            updated_ms: entry.updated_ms,
+                            hlc: entry
+                                .hlc
+                                .as_ref()
+                                .map(crate::sync_clock::Hlc::from)
+                                .unwrap_or_else(|| {
+                                    crate::sync_clock::Hlc::from_ms(entry.updated_ms, "")
+                                }),
+                            gone: false,
+                        },
+                    );
+                    meta_dirty = true;
+                }
                 continue;
             }
             if let Some(remote) = entry.hlc.as_ref().map(crate::sync_clock::Hlc::from) {
@@ -429,12 +646,47 @@ pub fn merge_safe_app_prefs(
     }
 
     if !to_apply.is_empty() {
+        let mut app_dirty = false;
+        let mut shell_keys = Vec::new();
         for (k, v, _, _) in &to_apply {
-            current.insert(k.clone(), v.clone());
+            match shell.as_mut() {
+                Some(shell) if in_shell(k) => {
+                    shell.insert(k.clone(), v.clone());
+                    shell_keys.push(k.clone());
+                }
+                _ => {
+                    app.insert(k.clone(), v.clone());
+                    app_dirty = true;
+                }
+            }
         }
-        let text =
-            serde_json::to_string_pretty(&Value::Object(current)).map_err(|e| e.to_string())?;
-        crate::pulse_writer::write_atomic(&path(config_dir), &text)?;
+        if app_dirty {
+            let text =
+                serde_json::to_string_pretty(&Value::Object(app)).map_err(|e| e.to_string())?;
+            crate::pulse_writer::write_atomic(&path(config_dir), &text)?;
+        }
+        if let Some(shell) = shell.as_mut()
+            && !shell_keys.is_empty()
+        {
+            // Without this mark the app reads `showThinking` as its default.
+            if shell.get("showThinkingMigrated") != Some(&Value::from(true))
+                && !shell_keys.iter().any(|k| k == "showThinking")
+                && shell.contains_key("showThinking")
+            {
+                shell.insert("showThinking".into(), Value::from(true));
+            }
+            shell.insert("showThinkingMigrated".into(), Value::from(true));
+            write_shell(config_dir, shell)?;
+            shell_dirs(|d| {
+                if let Some(Some(waiting)) = d.get_mut(config_dir) {
+                    for k in shell_keys {
+                        if !waiting.contains(&k) {
+                            waiting.push(k);
+                        }
+                    }
+                }
+            });
+        }
         for (k, _, h, ts) in &to_apply {
             let hlc = incoming
                 .iter()
@@ -464,9 +716,10 @@ pub fn merge_safe_app_prefs(
 pub fn export_gone_prefs(config_dir: &Path) -> Vec<crate::hub_sync::GonePref> {
     let meta = read_pref_sync_meta(config_dir);
     let map = read(config_dir).unwrap_or_default();
+    let shell = read_shell(config_dir).map_or(true, |s| s.is_some());
     let mut out = Vec::new();
     for key in SAFE_APP_PREF_KEYS {
-        if map.contains_key(*key) {
+        if map.contains_key(*key) || (shell && in_shell(key)) {
             continue;
         }
         if let Some(stamp) = meta.keys.get(*key)
@@ -496,8 +749,9 @@ pub fn merge_gone_prefs(
     let mut current = read(config_dir)?;
     let mut meta = read_pref_sync_meta(config_dir);
     let mut applied = 0usize;
+    let shell = read_shell(config_dir).map_or(true, |s| s.is_some());
     for gone in incoming {
-        if !is_safe_pref_key(&gone.key) {
+        if !is_safe_pref_key(&gone.key) || (shell && in_shell(&gone.key)) {
             continue;
         }
         if gone.key == "personalLocations"
@@ -843,5 +1097,52 @@ mod tests {
         assert_eq!(final_map["theme"], json!("ops-dark"));
         assert_eq!(final_map["personality"], json!(""));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn shell(d: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(d.join("shell.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn shell_prefs_travel_between_shell_files() {
+        let (a, b) = (dir("shell-a"), dir("shell-b"));
+        std::fs::write(
+            a.join("shell.json"),
+            r#"{"theme":"light","reduceMotion":true,"showThinking":true,"adultConfirmed":true,"workspace":"/home/user/a"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            b.join("shell.json"),
+            r#"{"theme":"system","reduceMotion":false,"showThinking":true,"adultConfirmed":false,"workspace":"/home/user/b"}"#,
+        )
+        .unwrap();
+        // Untouched defaults never leave, so a fresh install keeps its peer's choice.
+        assert!(export_safe_app_prefs(&b, 5_000).unwrap().is_empty());
+
+        let sent = export_safe_app_prefs(&a, 1_000).unwrap();
+        let keys: Vec<&str> = sent.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, vec!["theme", "reduceMotion"]);
+        assert_eq!(merge_safe_app_prefs(&b, &sent, 6_000).unwrap(), 2);
+        assert_eq!(
+            shell(&b),
+            json!({"theme":"light","reduceMotion":true,"showThinking":true,"showThinkingMigrated":true,"adultConfirmed":false,"workspace":"/home/user/b"})
+        );
+        assert!(!read(&b).unwrap().contains_key("theme"));
+
+        let entry = |key: &str, value: Value| crate::hub_sync::SyncPrefEntry {
+            key: key.into(),
+            value,
+            updated_ms: 9_000,
+            hlc: None,
+        };
+        let bad = [
+            entry("reduceMotion", json!("yes")),
+            entry("theme", json!(3)),
+            entry("behavior", json!("calm")),
+            entry("adultConfirmed", json!(true)),
+            entry("quipHeat", json!("spicy")),
+        ];
+        assert_eq!(merge_safe_app_prefs(&b, &bad, 9_000).unwrap(), 0);
+        assert_eq!(shell(&b)["reduceMotion"], json!(true));
     }
 }

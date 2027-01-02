@@ -433,10 +433,33 @@ pub fn note_brief(session: &str, brief: &crate::brain::Brief) {
 pub const IMAGE_GENERATE: &str = "image_generate";
 /// The short-video tool.
 pub const VIDEO_GENERATE: &str = "video_generate";
+/// CAD and model-prep Print Lab tools loaded up front for printable 3D model
+/// asks in main chat (excludes printer-control actions). Each tool's own
+/// visibility still applies, so `cad_gen3d` shows only with a backend.
+pub const PRINTABLE_3D_TOOLS: &[&str] = &[
+    "cad_status",
+    "cad_compile",
+    "cad_gen3d",
+    "cad_repair_export",
+    "print_lab_models",
+    "print3d_inspect",
+    "print3d_repair",
+    "print3d_profiles",
+    "print3d_slice",
+    "print3d_ledger_read",
+];
 
-/// Offer `image_generate` / `video_generate` up front (at the volatile tail so
-/// the cached prefix holds) whenever the user asks for a picture or video in
-/// Chat or Hangout, so media tools are never left deferred on media asks.
+/// Sessions that asked for a printable 3D model in main chat, so the 40-tool
+/// ranker and free-mode narrowing keep their CAD/prep tools without affecting
+/// unrelated chats.
+fn printable_3d_sessions() -> std::sync::MutexGuard<'static, crate::lru_map::LruMap<bool>> {
+    static MAP: Mutex<crate::lru_map::LruMap<bool>> = Mutex::new(crate::lru_map::LruMap::new(256));
+    MAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Offer `image_generate` / `video_generate` / printable 3D tools up front (at
+/// the volatile tail so the cached prefix holds) whenever the user asks for a
+/// picture, video, or printable 3D model in Chat or Hangout.
 pub fn ensure_media_tools(session: &str, text: &str) {
     if session.is_empty() {
         return;
@@ -446,6 +469,12 @@ pub fn ensure_media_tools(session: &str, text: &str) {
     }
     if crate::brain::is_video_ask(text) {
         remember_loaded(session, VIDEO_GENERATE);
+    }
+    if crate::route::action_intent::is_printable_3d_model_request(text) {
+        printable_3d_sessions().insert(session, true);
+        for name in PRINTABLE_3D_TOOLS {
+            remember_loaded(session, name);
+        }
     }
 }
 
@@ -475,15 +504,20 @@ pub(crate) fn load_for_ask(session: &str, names: &[&str]) -> Vec<Value> {
 /// The toolsets Print Lab's chat always has.
 const PRINT_LAB_TOOLSETS: [&str; 3] = ["print3d", "blender", "cad"];
 
-/// The tools pinned to `session`: none, except in Print Lab's own chat.
+/// The tools pinned to `session`: Print Lab's full toolsets in Print Lab's own
+/// chat, or [`PRINTABLE_3D_TOOLS`] in a main chat that asked for a printable 3D
+/// model.
 pub(crate) fn pinned_tools(session: &str) -> Vec<&'static str> {
-    if !crate::print_lab_chat::is_print_lab(session) {
-        return Vec::new();
+    if crate::print_lab_chat::is_print_lab(session) {
+        return all_defs()
+            .map(|def| def.name)
+            .filter(|name| toolset_for(name).is_some_and(|set| PRINT_LAB_TOOLSETS.contains(&set)))
+            .collect();
     }
-    all_defs()
-        .map(|def| def.name)
-        .filter(|name| toolset_for(name).is_some_and(|set| PRINT_LAB_TOOLSETS.contains(&set)))
-        .collect()
+    if printable_3d_sessions().get(session).copied().unwrap_or(false) {
+        return PRINTABLE_3D_TOOLS.to_vec();
+    }
+    Vec::new()
 }
 
 /// Offers the pinned tools up front, at the volatile tail like
@@ -815,6 +849,7 @@ fn live_merged_index(frozen: &str) -> String {
             &on_device_session(),
         ))
         .collect();
+    crate::tools::coding::drop_withheld_lines(&on_device_session(), &mut lines);
     lines.sort();
     lines.dedup();
     lines.join("\n")
@@ -1033,6 +1068,9 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
     {
         return ToolOutput::err(super::set::chat_code_tool_refusal(name));
     }
+    if let Some(why) = crate::tools::coding::refusal(&on_device_session(), name) {
+        return ToolOutput::err(why);
+    }
     // The chat may use it, and only the last request went without it.
     if let Some(session) = current_session() {
         let held = held_by_session()
@@ -1047,6 +1085,8 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
     let readonly = offered_gate().filter(|gate| gate.readonly_session);
     if readonly.as_ref().is_none_or(|gate| {
         crate::self_manage::is_read(name)
+            // Held from the list this same read-only gate offered.
+            || crate::local_harness::disclosure::held_readonly(&on_device_session())
             || offered_defs(gate, bound_chat_only())
                 .iter()
                 .any(|d| d.name == name)

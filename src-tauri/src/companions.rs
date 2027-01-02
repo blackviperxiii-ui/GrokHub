@@ -100,6 +100,14 @@ impl Companions {
         c
     }
 
+    /// [`Self::open`] on another port, for tests elsewhere in the app.
+    #[cfg(test)]
+    pub(crate) fn following_lan_setting(config: &Path, port: u16) -> Self {
+        let mut c = Self::open(config);
+        c.port = port;
+        c
+    }
+
     fn with(config: &Path, bind: IpAddr, port: u16, lan: fn() -> Option<IpAddr>) -> Self {
         Companions {
             config: config.to_path_buf(),
@@ -183,6 +191,22 @@ impl Companions {
             }
         }
         Ok(())
+    }
+
+    /// Move a running host to the address the LAN setting now asks for, on
+    /// the same port and with the same pairing code.
+    pub fn rebind(&self) -> Result<(), String> {
+        let bind = self.effective_bind();
+        match lock(&self.host).as_mut() {
+            Some(h) => h.rebind(bind).map_err(|e| {
+                eprintln!("companions: {e}");
+                format!(
+                    "Companions could not open port {} on this computer's network.",
+                    h.port()
+                )
+            }),
+            None => Ok(()),
+        }
     }
 
     /// The key this app's MCP client sends to reach each companion. Every

@@ -84,6 +84,7 @@ import {
 import { copyText } from "./features/clipboard/copyText";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
+import { chipDraft } from "./features/composer-chips/chipDraft";
 import { HiddenChipNote } from "./features/composer-chips/HiddenChipNote";
 import { ChatTabs } from "./ChatTabs";
 import { emptyParked, parkItems, type ParkedRun } from "./features/chat-runs/sessionRuns";
@@ -259,6 +260,7 @@ import {
   visibleReplyText,
 } from "./features/chat/visibleReply";
 import { projectRunRows } from "./features/chat/runGroups";
+import { scrubToolIds } from "./features/chat/scrubToolIds";
 import { applyDoneReply } from "./features/chat/doneReply";
 import { loadPrefillHistory, mayHaveHistory, withHistory } from "./features/chat/prefillHistory";
 import { resendFor, withHint } from "./features/chat/resend";
@@ -573,19 +575,7 @@ function scrubAssistantText(text: string): string {
       .trim();
     return kept || FRIENDLY_BLOCKED;
   }
-  return next.replace(
-    /\b([a-z][a-z0-9_-]*__[a-z][a-z0-9_-]*)\b/g,
-    (id) => {
-      const parts = id.split("__");
-      const rest = parts.slice(1).join("__");
-      const server = parts[0] ?? "";
-      let body = rest;
-      if (server && rest.startsWith(`${server}-`)) body = rest.slice(server.length + 1);
-      else if (server && rest.startsWith(`${server}_`)) body = rest.slice(server.length + 1);
-      const words = body.replace(/[_-]+/g, " ").trim();
-      return words ? words.charAt(0).toUpperCase() + words.slice(1) : id;
-    },
-  );
+  return scrubToolIds(next);
 }
 
 function lastUserAsk(items: Item[]): string {
@@ -2011,7 +2001,7 @@ function ChatInner({
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const attach = useAttachments(conversationId, { remote });
   const hasProject = !remote && !embedded && Boolean(bound && !bound.missing);
-  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, Boolean(embedded || actionsIn));
+  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, Boolean(embedded || actionsIn), actionsIn);
   const [slashAt, setSlashAt] = useState(0);
   // Escape hides the list until the draft changes.
   const [slashShut, setSlashShut] = useState<string | null>(null);
@@ -4068,6 +4058,7 @@ function ChatInner({
       return;
     }
     slashing.current.delete(line);
+    if (effect.kind === "notice" && /^\s*\/(project|room)\b/i.test(line)) noteProjectBound(targetConv);
     if (openNow.current !== targetConv) return;
     onRan?.();
     setAck((now) => (now === SLASH_RUNNING ? null : now));
@@ -4392,7 +4383,7 @@ function ChatInner({
     const typed = draft.trim() !== "";
     if (typed || insert || (chip.id.startsWith("reply-") && !sendReplyChips)) {
       boxUntyped.current = [...boxUntyped.current, chip.value];
-      const next = appendDraft(draft, as && !typed ? `/plan ${chip.value}` : chip.value);
+      const next = chipDraft(draft, as && !typed ? { id: chip.id, value: `/plan ${chip.value}` } : chip);
       setDraft(next);
       window.requestAnimationFrame(() => {
         composerRef.current?.focus();

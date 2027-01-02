@@ -763,7 +763,7 @@ fn collect_printers(
 fn collect_routines(config_dir: &Path) -> Vec<LiveRoutine> {
     #[cfg(desktop)]
     {
-        crate::routines_page::rows(config_dir)
+        crate::routines_page::local_rows(config_dir)
             .into_iter()
             .map(|r| LiveRoutine {
                 name: r.name,
@@ -849,12 +849,9 @@ fn app_update_summary(view: UpdateView, phase: UpdatePhase) -> AppUpdateSummary 
     let (phase_name, target_version, download_pct, note) = match phase {
         UpdatePhase::Idle => ("idle", view.available, None, view.note),
         UpdatePhase::Downloading { version, pct } => ("downloading", Some(version), pct, view.note),
-        UpdatePhase::Ready { version, note } => (
-            "ready",
-            Some(version),
-            Some(100),
-            note.or(view.note),
-        ),
+        UpdatePhase::Ready { version, note } => {
+            ("ready", Some(version), Some(100), note.or(view.note))
+        }
         UpdatePhase::Failed { version, note } => ("failed", version, None, Some(note)),
     };
     AppUpdateSummary {
@@ -1580,6 +1577,7 @@ mod tests {
                 kind: "permission".into(),
                 chat_id: "chat-1".into(),
                 what: "Run build".into(),
+                full_what: "Run build".into(),
                 hard: false,
             },
             Decision {
@@ -1587,6 +1585,7 @@ mod tests {
                 kind: "elicit".into(),
                 chat_id: "chat-2".into(),
                 what: "Pick target branch".into(),
+                full_what: "Pick target branch".into(),
                 hard: false,
             },
         ];
@@ -1791,6 +1790,7 @@ mod tests {
             kind: "permission".into(),
             chat_id: "chat-1".into(),
             what: "Run script".into(),
+            full_what: "Run script".into(),
             hard,
         };
         let fake_telemetry = |name: &str| Err(format!("offline: {name}"));
@@ -2257,6 +2257,7 @@ mod tests {
                     kind: "permission".into(),
                     chat_id: "chat-1".into(),
                     what: "Run build script".into(),
+                    full_what: "Run build script".into(),
                     hard: false,
                 }],
                 helper_ids: HashSet::new(),

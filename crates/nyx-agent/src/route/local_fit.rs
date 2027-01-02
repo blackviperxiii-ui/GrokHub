@@ -8,6 +8,8 @@
 //! 1. Tools: keep the core workspace and web tools, `tool_search` (its
 //!    index cut to the names) and `load_tool_schema`, so a deferred tool can
 //!    still be found and loaded, and any the caller must keep (required fields only).
+//!    A chat also keeps the few tools this turn loaded or asks for, with
+//!    their arguments and shorter descriptions.
 //!    A coding turn also keeps its code navigation, checklist and multi-hunk
 //!    edit tools ([`CODING_CORE_TOOLS`]). With the network down the web
 //!    tools are not core: they go with the rest ([`WEB_TOOLS`]).
@@ -18,7 +20,8 @@
 //! 4. AGENTS.md: at most a quarter of the window, cut at a line, saying so.
 //! 5. History: keep the newest whole turns that fit, and say earlier turns
 //!    were left out.
-//! 6. Still too big: the spare core tools go ([`SPARE_TOOLS`], including
+//! 6. Still too big: this turn's own tools go, least needed first, then the
+//!    spare core tools go ([`SPARE_TOOLS`], including
 //!    `web_fetch` last), then remaining tool schemas shrink to required
 //!    fields, then AGENTS.md gives way.
 //!
@@ -29,6 +32,14 @@
 //! the room free. The prefix the server cached then stays the same from turn
 //! to turn, so it reuses its KV instead of reading the whole prompt again.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+
+use super::local_autoconfig::{self as autoconfig, Ceiling, GovState, LaunchArgs};
+use super::local_ladder::records;
+use super::local_sidecar;
 use crate::client::{ContentPart, InputItem, ResponsesRequest};
 use crate::compact::estimate_input_tokens;
 
@@ -279,19 +290,38 @@ fn fit_from(
     let mut out = req.clone();
     let mut done = Fitted::default();
     let fits = |out: &ResponsesRequest| request_tokens(out) <= budget;
+    let mut kept: Vec<String> = Vec::new();
     if s.tools || !fits(&out) {
         let before = out.tools.len();
         // Offline, a web tool this chat disclosed is no extra worth room either.
         let extras = crate::local_harness::disclosure::kept_extras(&req.conversation_id, &|n| {
             turn.core(n) || (turn.offline && WEB_TOOLS.contains(&n))
         });
-        let extra = |t: &serde_json::Value| {
+        // The most needed one always stays for now; the others only while
+        // together they leave the history its room.
+        let mut spent = 0;
+        for e in extras {
+            if keep.contains(&e.as_str()) {
+                continue;
+            }
+            let Some(t) = out
+                .tools
+                .iter_mut()
+                .find(|t| t["name"].as_str() == Some(&e))
+            else {
+                continue;
+            };
+            brief(t, budget / 16);
+            let size = t.to_string().len() as u64 / 4;
+            if kept.is_empty() || spent + size <= budget / 8 {
+                spent += size;
+                kept.push(e);
+            }
+        }
+        out.tools.retain(|t| {
             t["name"]
                 .as_str()
-                .is_some_and(|n| !keep.contains(&n) && extras.iter().any(|e| e == n))
-        };
-        out.tools.retain(|t| {
-            extra(t)
+                .is_some_and(|n| kept.iter().any(|e| e == n))
                 || t["name"]
                     .as_str()
                     .is_some_and(|name| turn.core(name) || keep.contains(&name))
@@ -299,13 +329,9 @@ fn fit_from(
         done.tools_cut = out.tools.len() < before;
         for t in out.tools.iter_mut() {
             names_only_index(t, &[]);
-            if extra(t) || t["name"].as_str().is_some_and(|name| keep.contains(&name)) {
+            if t["name"].as_str().is_some_and(|name| keep.contains(&name)) {
                 required_only(t);
             }
-        }
-        if !extras.is_empty() && !fits(&out) {
-            out.tools.retain(|t| !extra(t));
-            done.tools_cut = true;
         }
         s.tools = true;
     }
@@ -330,12 +356,27 @@ fn fit_from(
         done.turns_dropped = keep_recent_turns(&mut out, budget, s.dropped);
         s.dropped = done.turns_dropped;
     }
+    // Only the newest turn is left and it still doesn't fit.
+    while !fits(&out)
+        && let Some(name) = kept.pop()
+    {
+        out.tools.retain(|t| t["name"].as_str() != Some(&name));
+        done.tools_cut = true;
+    }
+    // A spare tool the model just loaded by name stays for this turn.
+    let loaded = if s.spare > 0 || !fits(&out) {
+        crate::local_harness::disclosure::loaded_now(&req.conversation_id)
+    } else {
+        Vec::new()
+    };
     for (i, name) in SPARE_TOOLS.iter().enumerate() {
         if i >= s.spare && fits(&out) {
             break;
         }
         let before = out.tools.len();
-        out.tools.retain(|t| t["name"].as_str() != Some(name));
+        if i >= s.spare || !loaded.iter().any(|n| n == name) {
+            out.tools.retain(|t| t["name"].as_str() != Some(name));
+        }
         done.tools_cut |= out.tools.len() < before;
         s.spare = s.spare.max(i + 1);
     }
@@ -429,6 +470,69 @@ fn required_only(tool: &mut serde_json::Value) {
             }
         }
     }
+}
+
+/// A tool this turn needs: every argument stays, since many tools mark the
+/// ones they work with optional. Descriptions shrink to a sentence, and past
+/// `max_tokens` the arguments lose theirs.
+fn brief(tool: &mut serde_json::Value, max_tokens: u64) {
+    if let Some(desc) = tool["description"].as_str() {
+        tool["description"] = lead(desc, 240).into();
+    }
+    if let Some(params) = tool.get_mut("parameters") {
+        brief_schema(params, Some(100));
+    }
+    if tool.to_string().len() as u64 / 4 > max_tokens
+        && let Some(params) = tool.get_mut("parameters")
+    {
+        brief_schema(params, None);
+    }
+}
+
+fn brief_schema(schema: &mut serde_json::Value, max: Option<usize>) {
+    match schema {
+        serde_json::Value::Object(fields) => {
+            if let Some(desc) = fields.get("description").and_then(|d| d.as_str()) {
+                match max {
+                    Some(max) => {
+                        let short = lead(desc, max);
+                        fields.insert("description".into(), short.into());
+                    }
+                    None => {
+                        fields.remove("description");
+                    }
+                }
+            }
+            // An argument may itself be called `description`.
+            fields.values_mut().for_each(|v| brief_schema(v, max));
+        }
+        serde_json::Value::Array(all) => all.iter_mut().for_each(|v| brief_schema(v, max)),
+        _ => {}
+    }
+}
+
+/// `desc` whole when it fits in `max` bytes, else its first sentence (with
+/// the next when that one is only a label, "Tier 1."), cut at a word.
+fn lead(desc: &str, max: usize) -> String {
+    let desc = desc.trim();
+    if desc.len() <= max {
+        return desc.to_string();
+    }
+    let end = desc
+        .match_indices(". ")
+        .map(|(at, _)| at + 1)
+        .find(|end| *end >= 24)
+        .unwrap_or(desc.len());
+    let first = &desc[..end];
+    if first.len() <= max {
+        return first.to_string();
+    }
+    let mut cut = max;
+    while !first.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let cut = first[..cut].rfind(' ').unwrap_or(cut);
+    format!("{}…", first[..cut].trim_end_matches([',', ';', ':', ' ']))
 }
 
 /// The newest user message's text, when it has one.
@@ -906,6 +1010,214 @@ pub(super) fn note_trimmed(head: &mut Vec<InputItem>) {
         role: "system".into(),
         content: vec![ContentPart::InputText(TRIMMED_NOTE.into())],
     });
+}
+
+/// Whether an installed model can read pictures here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Vision {
+    /// It runs with its projector now.
+    Loaded,
+    /// Its projector is installed and a launch with it fits.
+    Installed {
+        projector: PathBuf,
+        /// The context that launch gets.
+        ctx: u64,
+    },
+    /// No projector to load, or no room for it; the reason in words.
+    Unavailable(String),
+}
+
+impl Vision {
+    pub fn sees(&self) -> bool {
+        !matches!(self, Vision::Unavailable(_))
+    }
+}
+
+/// What one installed local model launches with, for the router to decide
+/// on before anything starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchFacts {
+    /// The catalog id, or the `local:<stem>-<hash>` id of an added file.
+    pub id: String,
+    pub path: PathBuf,
+    /// The context and placement it runs with now or would launch with.
+    /// `None` when it can't fit this computer.
+    pub ceiling: Option<Ceiling>,
+    pub vision: Vision,
+    pub loaded: bool,
+}
+
+/// Share of a context, in percent, that content needed at once may fill.
+pub const CEILING_FILL_PCT: u64 = 85;
+
+impl LaunchFacts {
+    /// The launchable context; 0 when the model can't fit.
+    pub fn context(&self) -> u64 {
+        self.ceiling.map_or(0, |c| c.ctx)
+    }
+
+    /// Whether `tokens` the task must see at once fit this model's context.
+    pub fn holds(&self, tokens: u64) -> bool {
+        self.context() > 0 && tokens.saturating_mul(100) <= self.context() * CEILING_FILL_PCT
+    }
+
+    /// Seconds `uncached` prompt tokens take at the measured prefill speed.
+    pub fn prefill_secs(&self, uncached: u64) -> Option<f64> {
+        let speed = self.ceiling?.prefill_tok_s?;
+        Some(uncached as f64 / speed)
+    }
+}
+
+/// How long planned facts are reused while nothing they depend on changes.
+const KEEP_FACTS: Duration = Duration::from_secs(60);
+
+#[derive(PartialEq)]
+struct FactsKey {
+    dir: PathBuf,
+    binary: PathBuf,
+    state: GovState,
+    tier: Option<u32>,
+    loaded: Option<(PathBuf, u32, bool)>,
+    stamps: Vec<Option<SystemTime>>,
+}
+
+type FactsCache = Option<(FactsKey, Instant, BTreeMap<PathBuf, LaunchFacts>)>;
+static FACTS: Mutex<FactsCache> = Mutex::new(None);
+
+/// Forget planned facts, so the next lookup plans again.
+pub fn forget_launch_facts() {
+    *FACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+struct Planner {
+    dir: PathBuf,
+    binary: PathBuf,
+    tune: PathBuf,
+    loaded: Option<(PathBuf, LaunchArgs)>,
+}
+
+impl Planner {
+    fn new(dir: &Path) -> Option<Self> {
+        let tune = autoconfig::tune_dir()?;
+        let binary = local_sidecar::find_binary(dir)?;
+        let loaded = local_sidecar::loaded().and_then(|l| Some((l.model, l.launch?)));
+        let stamp = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let key = FactsKey {
+            dir: dir.to_path_buf(),
+            binary: binary.clone(),
+            state: autoconfig::state(),
+            tier: super::hardware_profiler::ctx_ceiling(),
+            loaded: loaded
+                .as_ref()
+                .map(|(m, l)| (m.clone(), l.ctx, l.projector.is_some())),
+            stamps: vec![
+                stamp(dir.join("models")),
+                stamp(dir.join(nyx_core::local_picker::BENCH_CACHE_FILE)),
+                stamp(tune.clone()),
+                stamp(tune.join(super::local_vision::REFUSED_FILE)),
+            ],
+        };
+        let mut cache = FACTS.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache
+            .as_ref()
+            .is_some_and(|(k, at, _)| *k == key && at.elapsed() < KEEP_FACTS)
+        {
+            *cache = Some((key, Instant::now(), BTreeMap::new()));
+        }
+        Some(Planner {
+            dir: dir.to_path_buf(),
+            binary,
+            tune,
+            loaded,
+        })
+    }
+
+    fn facts(&self, path: &Path) -> Option<LaunchFacts> {
+        let hit = FACTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|(_, _, all)| all.get(path).cloned());
+        if let Some(hit) = hit {
+            return Some(hit);
+        }
+        let running = self
+            .loaded
+            .as_ref()
+            .filter(|(m, _)| m == path)
+            .map(|(_, l)| l);
+        let ceiling = match running {
+            Some(l) => Some(autoconfig::ceiling_of(&self.tune, path, l)),
+            None => autoconfig::launch_ceiling(&self.binary, path)?,
+        };
+        let vision = if running.is_some_and(|l| l.projector.is_some()) {
+            Vision::Loaded
+        } else {
+            match autoconfig::projector_args(&self.binary, path) {
+                Err(e) => Vision::Unavailable(e.to_string()),
+                Ok(v) => match autoconfig::vision_ceiling(&self.binary, path) {
+                    Some(c) => Vision::Installed {
+                        projector: v.file,
+                        ctx: c.ctx,
+                    },
+                    None => Vision::Unavailable(autoconfig::PROJECTOR_NO_ROOM.into()),
+                },
+            }
+        };
+        let facts = LaunchFacts {
+            id: records::id_for_path(&self.dir, path),
+            path: path.to_path_buf(),
+            ceiling,
+            vision,
+            loaded: running.is_some(),
+        };
+        if let Some((_, _, all)) = FACTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            all.insert(path.to_path_buf(), facts.clone());
+        }
+        Some(facts)
+    }
+}
+
+/// What the installed model `id` launches with. `None` when it isn't
+/// installed, the hardware isn't read yet or its header can't be read.
+pub fn launch_facts(config_dir: &Path, id: &str) -> Option<LaunchFacts> {
+    let model = records::resolve(config_dir, id)?;
+    Planner::new(config_dir)?.facts(&model.path)
+}
+
+/// [`launch_facts`] for every installed chat model.
+pub fn installed_launch_facts(config_dir: &Path) -> Vec<LaunchFacts> {
+    let Some(planner) = Planner::new(config_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = local_sidecar::on_disk(config_dir)
+        .into_iter()
+        .filter(|(m, _)| m.is_chat() && !m.is_drafter)
+        .map(|(_, p)| p)
+        .collect();
+    paths.extend(
+        super::local::uncatalogued_files(config_dir)
+            .into_iter()
+            .map(|f| f.path),
+    );
+    paths.iter().filter_map(|p| planner.facts(p)).collect()
+}
+
+/// The largest context any installed model can launch with; 0 with none.
+pub fn largest_context(config_dir: &Path) -> u64 {
+    installed_launch_facts(config_dir)
+        .iter()
+        .map(LaunchFacts::context)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The installed models that can read pictures, the loaded one first.
+pub fn vision_models(config_dir: &Path) -> Vec<LaunchFacts> {
+    let mut all = installed_launch_facts(config_dir);
+    all.retain(|f| f.vision.sees());
+    all.sort_by_key(|f| !f.loaded);
+    all
 }
 
 #[cfg(test)]

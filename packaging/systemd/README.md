@@ -10,16 +10,22 @@ which opens in the tray). It needs no systemd unit.
 `grokhub.service` was enabled, it is turned off and the shell's autostart entry
 is written in its place, so the switch shows as on.
 
-## LAN hub only
+## Fleet links with the app closed
 
-Optional. Use this when a box should keep `/v1` up without the app open.
+Optional. This keeps paired computers connected while the app is closed. Pair
+them in the app first.
 
 ```bash
-mkdir -p ~/.config/systemd/user
-cp packaging/systemd/nyx-hub.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now nyx-hub.service
+nyx-agent --install-fleet-service
+nyx-agent --remove-fleet-service   # turns it off again
 ```
 
-Requires `nyx-hub` on `PATH` (`~/.local/bin` or `/usr/bin`).
-Halt on the tray stops the running turn.
+On Linux this installs `nyx-fleet.service`. The service gives port 18766 back
+while the app is open and takes it again when the app quits.
+
+## Old standalone hub
+
+`nyx-hub.service` runs the standalone `nyx-hub` on the same port and state file
+as the app. While it runs, sharing in the app can't start, so
+`scripts/install.sh --from-source` stops and disables it. The unit file stays
+installed for manual use on a computer that doesn't run the app.

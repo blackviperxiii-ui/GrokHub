@@ -299,6 +299,10 @@ fn unix_secs() -> u64 {
 }
 
 pub(crate) fn unix_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = replay::clock() {
+        return ms;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -695,7 +699,10 @@ impl Sidecar {
             unified: slots.is_some_and(|s| s.kv_unified == Some(true)),
             in_flight: self.in_flight.clone(),
             sees_pictures: self.sees_pictures(),
-            drafting: self.drafting(),
+            drafting: self
+                .launch
+                .as_ref()
+                .is_some_and(super::local_spec::drafts_unchecked),
             routed: self.routed,
             model_name,
         }
@@ -1140,6 +1147,10 @@ fn verify_model_before_launch(model: &Path) -> Result<(), String> {
         && model.is_file()
         && let Err(why) = nyx_core::gguf_scan::scan_file(model)
     {
+        // Ollama's files are only ever read.
+        if nyx_core::local_discover::ollama_blob_path(model) {
+            return Err(why);
+        }
         let root = nyx_core::model_registry::store::models_dir(&nyx_core::paths::config_dir());
         let qroot = if model.starts_with(&root) {
             root.as_path()
@@ -1989,6 +2000,10 @@ pub fn start(paths: &SidecarPaths) -> Result<Sidecar, String> {
 
 /// [`start`] on exactly the engine in `paths`.
 pub(super) fn start_engine(paths: &SidecarPaths) -> Result<Sidecar, String> {
+    #[cfg(test)]
+    if let Some(started) = replay::start(paths, false) {
+        return started;
+    }
     let mut planned = autoconfig::launch_for(&paths.binary, &paths.model)?;
     // The one-shot defaults never load a drafter: before the hardware read
     // is done, read it here and plan again.
@@ -2017,6 +2032,10 @@ pub fn start_vision(paths: &SidecarPaths) -> Result<Sidecar, String> {
 }
 
 fn start_vision_engine(paths: &SidecarPaths) -> Result<Sidecar, String> {
+    #[cfg(test)]
+    if let Some(started) = replay::start(paths, true) {
+        return started;
+    }
     if autoconfig::profile().is_none() {
         crate::device::read_now();
     }
@@ -2828,6 +2847,8 @@ fn paths_stamp(config_dir: &Path) -> PathsStamp {
         config_dir.join("bin"),
         nyx_core::rocm_engine::choice_path(config_dir),
         config_dir.join("local_ai.json"),
+        config_dir.join(nyx_core::model_lifecycle::LEDGER_FILE),
+        config_dir.join(TOO_SLOW_FILE),
         config_dir.join("models"),
         config_dir
             .join("models")
@@ -3130,8 +3151,9 @@ pub fn own_files(config_dir: &Path) -> Vec<PathBuf> {
     own_entries(config_dir)
         .into_iter()
         .filter(|p| {
-            p.extension()
+            (p.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                || nyx_core::local_discover::is_ollama_model(p))
                 && p.is_file()
                 && !helper_gguf(p)
                 && whole_split(p)
@@ -3144,6 +3166,15 @@ pub fn own_files(config_dir: &Path) -> Vec<PathBuf> {
 fn whole_split(path: &Path) -> bool {
     nyx_core::gguf::split_shard_paths(path).is_none_or(|all| {
         all.first().is_some_and(|first| first == path) && all.iter().all(|s| s.is_file())
+    })
+}
+
+/// What a model file is called: its Ollama `name:tag`, else its file name.
+pub fn file_label(path: &Path) -> String {
+    nyx_core::local_discover::ollama_name(path).unwrap_or_else(|| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| path.to_string_lossy().into_owned(), str::to_string)
     })
 }
 
@@ -3213,14 +3244,23 @@ pub fn model_choices(config_dir: &Path) -> Vec<ModelChoice> {
         }
         let _ = path;
     }
+    for (old, path) in pin::stand_ins(config_dir) {
+        let (id, name) = match pin::successor_of(config_dir, &old) {
+            Some(next) if next.id == old.id => (old.id, next.name.to_string()),
+            Some(_) => (old.id, old.name),
+            None if preferred_model(config_dir).as_deref() == Some(old.id.as_str()) => {
+                (old.id, old.name)
+            }
+            None => (path.to_string_lossy().into_owned(), old.name),
+        };
+        if seen.insert(id.clone()) {
+            out.push(ModelChoice { id, name });
+        }
+    }
     for path in own_files(config_dir) {
         let id = path.to_string_lossy().into_owned();
         if seen.insert(id.clone()) {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(id.as_str())
-                .to_string();
+            let name = file_label(&path);
             out.push(ModelChoice { id, name });
         }
     }
@@ -3237,13 +3277,7 @@ pub fn preferred_label(config_dir: &Path) -> Option<String> {
         .into_iter()
         .find(|c| c.id == id || Path::new(&c.id) == Path::new(&id))
         .map(|c| c.name)
-        .or_else(|| {
-            Path::new(&id)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-                .or(Some(id))
-        })
+        .or_else(|| Some(file_label(Path::new(&id))))
 }
 
 /// Auto's home model: downloads and added files scored on merit (size,
@@ -3271,13 +3305,19 @@ fn resolve_model_file(config_dir: &Path) -> Option<PathBuf> {
             push_auto_file(&mut files, &mut seen, path, model);
         }
     }
+    // A model waiting for its replacement keeps its place until then.
+    for (old, path) in pin::stand_ins(config_dir) {
+        if let Some(next) = pin::successor_of(config_dir, &old) {
+            push_auto_file(&mut files, &mut seen, path, Some(next));
+        }
+    }
     for path in own_files(config_dir) {
         let model = super::local_swap::catalog_for(&path).filter(|m| m.is_chat());
         push_auto_file(&mut files, &mut seen, path, model);
     }
     let machine = super::local_autoconfig::launch_profile().map(|lp| lp.picker_profile(None));
     if let Some(p) = nyx_core::local_picker::auto_home_for(machine.as_ref(), &files) {
-        return Some(p);
+        return Some(faster_than(config_dir, &p).unwrap_or(p));
     }
     for dir in dirs.into_iter().flatten() {
         if let Some(p) = first_gguf(&dir) {
@@ -3401,7 +3441,62 @@ pub fn keep_loaded() -> bool {
 static AUTO_SWITCH_TOO_SLOW: AtomicBool = AtomicBool::new(false);
 
 pub fn set_auto_switch_too_slow(on: bool) {
-    AUTO_SWITCH_TOO_SLOW.store(on, Ordering::SeqCst);
+    if AUTO_SWITCH_TOO_SLOW.swap(on, Ordering::SeqCst) != on {
+        clear_paths_cache();
+    }
+}
+
+/// The switch [`maybe_auto_switch_too_slow`] made, under the config folder.
+const TOO_SLOW_FILE: &str = "local/too_slow_switch.json";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct TooSlowSwitch {
+    from: String,
+    to: String,
+}
+
+/// The downloaded file of catalog model `m`.
+fn downloaded_file(config_dir: &Path, m: &LocalModel) -> Option<(PathBuf, PathBuf)> {
+    [
+        user_models_dir_for(config_dir),
+        Some(config_dir.join("models")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|dir| nyx_core::model_download::complete(dir, m))
+    .map(|dir| {
+        let file = nyx_core::model_download::final_path(&dir, m);
+        (dir, file)
+    })
+}
+
+fn catalog_rank(m: &LocalModel) -> Option<usize> {
+    nyx_core::local_setup::local_models()
+        .iter()
+        .position(|x| x.id == m.id)
+}
+
+/// The model the remembered switch moved to, while both are downloaded.
+fn remembered_switch(config_dir: &Path) -> Option<(&'static LocalModel, PathBuf)> {
+    let text = std::fs::read_to_string(config_dir.join(TOO_SLOW_FILE)).ok()?;
+    let switch: TooSlowSwitch = serde_json::from_str(&text).ok()?;
+    let from = nyx_core::local_setup::model_by_id(&switch.from)?;
+    let to = nyx_core::local_setup::model_by_id(&switch.to)?;
+    downloaded_file(config_dir, from)?;
+    let (_, file) = downloaded_file(config_dir, to)?;
+    Some((to, file))
+}
+
+/// The smaller model to use in place of Auto's `home`, while the setting is
+/// on and both models of the remembered switch are still downloaded.
+fn faster_than(config_dir: &Path, home: &Path) -> Option<PathBuf> {
+    if !auto_switch_too_slow() {
+        return None;
+    }
+    let (to, file) = remembered_switch(config_dir)?;
+    // Never trade up: Auto may already have picked something smaller.
+    let home = autoconfig::catalog_model_for(home)?;
+    (catalog_rank(home)? < catalog_rank(to)?).then_some(file)
 }
 
 pub fn auto_switch_too_slow() -> bool {
@@ -3426,42 +3521,46 @@ pub(crate) fn log_first_load_bench(
 }
 
 /// When `auto_switch_too_slow` is enabled and measured decode speed is below
-/// 2.0 tok/s, activate the next smaller downloaded catalog model so subsequent
-/// turns run faster.
+/// 2.0 tok/s, move Auto to the next smaller downloaded catalog model so
+/// subsequent turns run faster. A pinned model stays.
 pub fn maybe_auto_switch_too_slow(
     config_dir: &Path,
     current_model: &Path,
     decode_tok_s: f64,
 ) -> Option<&'static nyx_core::local_setup::LocalModel> {
-    if !should_auto_switch_too_slow(auto_switch_too_slow(), decode_tok_s) {
+    if !should_auto_switch_too_slow(auto_switch_too_slow(), decode_tok_s) || home_forced(config_dir)
+    {
         return None;
     }
     let current = autoconfig::catalog_model_for(current_model)?;
     let mut cursor = current;
     while let Some(smaller) = autoconfig::next_smaller(cursor.id) {
-        for dir in [
-            user_models_dir_for(config_dir),
-            Some(config_dir.join("models")),
-        ]
-        .into_iter()
-        .flatten()
+        if let Some((dir, _)) = downloaded_file(config_dir, smaller)
+            && nyx_core::model_download::activate(&dir, smaller).is_ok()
         {
-            if nyx_core::model_download::complete(&dir, smaller)
-                && nyx_core::model_download::activate(&dir, smaller).is_ok()
-            {
-                clear_paths_cache();
-                health::log_to(
-                    config_dir,
-                    "auto_switch_too_slow",
-                    Some(&format!(
-                        "{} ({decode_tok_s:.2} tok/s < 2.0) -> {}",
-                        current.name, smaller.name
-                    )),
-                    None,
-                );
-                stop_global();
-                return Some(smaller);
+            let smaller_kept = remembered_switch(config_dir)
+                .is_some_and(|(kept, _)| catalog_rank(kept) > catalog_rank(smaller));
+            if !smaller_kept {
+                let switch = TooSlowSwitch {
+                    from: current.id.into(),
+                    to: smaller.id.into(),
+                };
+                let text = serde_json::to_string(&switch).ok()?;
+                let file = config_dir.join(TOO_SLOW_FILE);
+                nyx_core::pulse_writer::write_atomic(&file, &text).ok()?;
             }
+            clear_paths_cache();
+            health::log_to(
+                config_dir,
+                "auto_switch_too_slow",
+                Some(&format!(
+                    "{} ({decode_tok_s:.2} tok/s < 2.0) -> {}",
+                    current.name, smaller.name
+                )),
+                None,
+            );
+            stop_global();
+            return Some(smaller);
         }
         cursor = smaller;
     }
@@ -3508,6 +3607,17 @@ fn secs_since_use_for(running: Option<&Sidecar>) -> u64 {
 pub fn secs_since_use() -> u64 {
     let slot = global_slot().lock().ok();
     secs_since_use_for(slot.as_deref().and_then(Option::as_ref))
+}
+
+/// Seconds since the model was last asked or answered, leaving out the
+/// keep-warm tick.
+pub(super) fn secs_since_request() -> u64 {
+    let slot = global_slot().lock().ok();
+    let side = slot
+        .as_deref()
+        .and_then(Option::as_ref)
+        .map_or(0, |s| s.last_used_secs.load(Ordering::SeqCst));
+    unix_secs().saturating_sub(side.max(LAST_DONE_SECS.load(Ordering::SeqCst)))
 }
 
 fn global_slot() -> &'static Mutex<Option<Sidecar>> {
@@ -3641,7 +3751,10 @@ pub(crate) const DROPPING_DRAFT: &str = "the on-device model is restarting witho
 /// `side` drafts and chats now use tools, so it must restart without its
 /// drafter before it answers.
 fn must_drop_draft(side: &Sidecar) -> bool {
-    side.drafting() && super::local_spec::tools_in_use()
+    side.launch
+        .as_ref()
+        .is_some_and(super::local_spec::drafts_unchecked)
+        && super::local_spec::tools_in_use()
 }
 
 /// A reply is running on a server that drafts.
@@ -3651,7 +3764,8 @@ pub(super) fn drafting_a_reply() -> bool {
             .lock()
             .expect("sidecar global")
             .as_ref()
-            .is_some_and(Sidecar::drafting)
+            .and_then(|s| s.launch.as_ref())
+            .is_some_and(super::local_spec::drafts_unchecked)
 }
 
 enum PromotedPlan {
@@ -4845,10 +4959,16 @@ pub fn wait_for_vision(
                     .iter()
                     .any(|p| super::local_swap::catalog_for(p).is_some_and(|m| m.id == *id))
             };
+            let added = || {
+                super::local_swap::catalog_for(&s.model).is_none()
+                    && !held.contains(&s.model)
+                    && autoconfig::projector_args(&s.binary, &s.model).is_ok()
+            };
             !s.sees_pictures()
-                && autoconfig::vision_view(&s.binary, &on_disk(config_dir))
+                && (autoconfig::vision_view(&s.binary, &on_disk(config_dir))
                     .iter()
                     .any(free)
+                    || added())
         })
     };
     if !needed {
@@ -5042,7 +5162,13 @@ fn swap_plan_for(
                         .any(|p| super::local_swap::catalog_for(p).is_some_and(|m| m.id == *id))
                 })
                 .collect();
-            let Some(p) = super::local_swap::vision_plan(&vnow, &seeing) else {
+            let added = |a: &Path| {
+                !held.iter().any(|h| h == a)
+                    && binary
+                        .as_deref()
+                        .is_some_and(|b| autoconfig::projector_args(b, a).is_ok())
+            };
+            let Some(p) = super::local_swap::vision_plan_added(&vnow, &seeing, &added) else {
                 break;
             };
             // With nothing running, the start walks down by itself.
@@ -5407,7 +5533,7 @@ pub fn tick_scale(config_dir: &Path) {
     // the background, so the next chat doesn't run on the gaming model.
     let after_game = side.stand_in == Some(super::local_swap::StandIn::Gaming)
         && !scale.gaming
-        && local_gov::level() == nyx_core::local_governor::Level::Normal
+        && local_gov::level() >= nyx_core::local_governor::Level::Normal
         && game_settled(unix_ms(), LAST_GAME_MS.load(Ordering::SeqCst));
     let pending = if after_game {
         find_model(config_dir).map(|home| (home, None, super::local_scale::Need::Normal, None))
@@ -5754,7 +5880,7 @@ pub struct Endpoint {
     pub in_flight: Arc<AtomicUsize>,
     /// [`Sidecar::sees_pictures`].
     pub sees_pictures: bool,
-    /// [`Sidecar::drafting`].
+    /// [`Sidecar::drafting`] with a pair that hasn't passed the tool check.
     pub drafting: bool,
     /// True when launched in router mode (`--models-preset`).
     pub routed: bool,
@@ -5949,6 +6075,10 @@ pub(crate) fn try_hybrid_background(
 /// starting, the governor paused it, or the slot is busy: this never waits
 /// and never loads.
 pub(super) fn idle_endpoint() -> Option<(String, String, PathBuf)> {
+    #[cfg(test)]
+    if replay::clock().is_some() {
+        return None;
+    }
     if in_flight() > 0 || STARTING.load(Ordering::SeqCst) || local_gov::paused() {
         return None;
     }
@@ -6222,6 +6352,10 @@ pub fn unload_for_contention(why: &str) -> ContendedStop {
 
 /// A planned server is up: bring back its chat cache (see `local_kv`).
 fn after_kv_load(side: &Sidecar) {
+    #[cfg(test)]
+    if replay::clock().is_some() {
+        return;
+    }
     if let Some(launch) = side.launch.clone() {
         super::local_kv::after_load(super::local_kv::Server {
             base_url: side.base_url(),
@@ -6665,9 +6799,120 @@ pub mod fake_server {
 mod tests;
 
 #[cfg(test)]
+#[path = "local_select_tests.rs"]
+mod select_tests;
+
+#[cfg(test)]
 #[path = "local_sidecar_pin_tests.rs"]
 mod pin_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "local_sidecar_gpu_tests.rs"]
 mod gpu_tests;
+
+/// Tests only: a scripted clock, launch and runtime for the route replay
+/// suite. While one is armed, every start goes through the real selection
+/// and loads a stand-in server.
+#[cfg(test)]
+pub(crate) mod replay {
+    use super::*;
+    use crate::route::local::LocalRuntime;
+
+    /// The launch for a model file, with its projector when asked.
+    pub(crate) type Launch = Arc<dyn Fn(&Path, bool) -> Result<LaunchArgs, String> + Send + Sync>;
+    /// The runtime for an admitted request.
+    pub(crate) type Make = Arc<dyn Fn(Busy) -> Arc<dyn LocalRuntime> + Send + Sync>;
+
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    static STARTS: AtomicU64 = AtomicU64::new(0);
+    static HOOKS: Mutex<Option<(Launch, Make)>> = Mutex::new(None);
+
+    pub(crate) struct Armed;
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            reset();
+            *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            CLOCK.store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn arm(now_ms: u64, launch: Launch, make: Make) -> Armed {
+        CLOCK.store(now_ms, Ordering::SeqCst);
+        *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = Some((launch, make));
+        reset();
+        Armed
+    }
+
+    pub(crate) fn clock() -> Option<u64> {
+        Some(CLOCK.load(Ordering::SeqCst)).filter(|&ms| ms > 0)
+    }
+
+    pub(crate) fn advance(ms: u64) {
+        CLOCK.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    pub(crate) fn runtime() -> Option<Make> {
+        let hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.as_ref().map(|(_, make)| make.clone())
+    }
+
+    pub(super) fn start(paths: &SidecarPaths, vision: bool) -> Option<Result<Sidecar, String>> {
+        let launch = HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(launch, _)| launch.clone())?;
+        Some(launch(&paths.model, vision).map(|args| {
+            let idle = super::super::local_perf::current_defaults().idle_unload_secs;
+            let mut side = tests::idle_child_sidecar(idle, unix_secs());
+            side.token = format!("replay-{}", STARTS.fetch_add(1, Ordering::SeqCst));
+            side.binary = paths.binary.clone();
+            side.model = paths.model.clone();
+            super::super::local::set_ctx_cap(u64::from(args.ctx));
+            side.launch = Some(args);
+            side
+        }))
+    }
+
+    /// Wait for a background load a tick started.
+    pub(crate) fn settle() {
+        let until = Instant::now() + Duration::from_secs(20);
+        while WARMING.load(Ordering::SeqCst) || STARTING.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "background load never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Stop the server and forget everything earlier turns left behind.
+    pub(crate) fn reset() {
+        settle();
+        stop_global();
+        clear_holder();
+        clear_paths_cache();
+        for at in [
+            &LAST_DONE_SECS,
+            &LAST_NEEDED_SECS,
+            &LAST_REPLY_DONE_MS,
+            &LAST_SWAP_SECS,
+            &LAST_GAME_MS,
+            &LAST_PREWARM_LOOK,
+            &CUT_AT_MS,
+        ] {
+            at.store(0, Ordering::SeqCst);
+        }
+        STOP_PENDING.store(false, Ordering::SeqCst);
+        set_last_error(None);
+        *WARM_KIND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *WARM_NEED.lock().unwrap_or_else(|e| e.into_inner()) =
+            super::super::local_scale::Need::Normal;
+        clear_pending_step_up_for_test();
+        *LAST_LOCAL_USE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *PICK_REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_TASK_KIND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_IDLE_UNLOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *VISION_HOLDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *SWAP_BACK_PICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}

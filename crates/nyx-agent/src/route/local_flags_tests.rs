@@ -42,6 +42,9 @@ fn a_model_sharing_the_gpu_sleeps_runs_low_and_submits_short_batches() {
     assert_eq!(
         f,
         RunFlags {
+            family: Vec::new(),
+            draft_tools: false,
+            grown: false,
             fit_off: false,
             poll: Some(0),
             prio: Some(-1),

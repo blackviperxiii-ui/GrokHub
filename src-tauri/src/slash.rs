@@ -404,14 +404,6 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
     },
     ShellCmd {
         desktop_only: true,
-        ..row(
-            "/inhabit",
-            "Hand your soul, skills and goal to a paired computer…",
-            "/inhabit ",
-        )
-    },
-    ShellCmd {
-        desktop_only: true,
         ..row("/room", "Bind a work folder named for a room…", "/room ")
     },
     row("/history", "Open History", "/history"),
@@ -537,15 +529,12 @@ pub enum Effect {
     Shell { check: crate::command_box::Verdict },
 }
 
-/// What `/sync` and `/inhabit` hand to the computers paired with this hub.
+/// What `/sync` hands to the computers paired with this hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "what", rename_all = "camelCase")]
 pub enum HubSend {
     /// Chats, memory, skills, automations and the board, to every one.
     Sync,
-    /// SOUL.md, skill names and the goal pin, for one to claim. `peer` is
-    /// its device id, or the name or id typed after `/inhabit`.
-    Inhabit { peer: String },
 }
 
 /// What `run` needs done outside this module.
@@ -557,7 +546,7 @@ pub enum Action {
     Op(Op),
     /// `/sh <line>` or `$ <line>`: one shell line for the agent to run.
     Shell(String),
-    /// `/sync` or `/inhabit <computer>`: this computer's hub.
+    /// `/sync`: this computer's hub.
     Hub(HubSend),
 }
 
@@ -728,7 +717,7 @@ pub fn hits_with(draft: &str, remote: bool, skills: Option<HitsCtx<'_>>) -> Vec<
     }
     for cabin in nyx_core::filter_slash_hits(t, &[]) {
         let word = cabin.cmd.split_whitespace().next().unwrap_or("");
-        if find(word).is_some() || out.iter().any(|h| h.cmd == cabin.cmd) {
+        if word == "/inhabit" || find(word).is_some() || out.iter().any(|h| h.cmd == cabin.cmd) {
             continue;
         }
         out.push(Hit {
@@ -748,6 +737,21 @@ pub fn hits_with(draft: &str, remote: bool, skills: Option<HitsCtx<'_>>) -> Vec<
     out
 }
 
+/// The command a skill runs by: its name, or the hyphenated form the skill
+/// writer stores (`/clip-trimmer`) when the name isn't one command word.
+pub fn skill_command(name: &str) -> String {
+    let plain = format!("/{name}");
+    if command_word(&plain).is_some_and(|word| word.len() == plain.len()) {
+        return plain;
+    }
+    let slug = nyx_core::skill_dir_name(name);
+    if slug.is_empty() {
+        plain
+    } else {
+        format!("/{slug}")
+    }
+}
+
 fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
     let page = crate::skills::load(cx.config_dir, cx.workspace, cx.home);
     for row in &page.rows {
@@ -760,7 +764,7 @@ fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
         if cx.code_session && row.source == crate::skills::Source::Chat {
             continue;
         }
-        let cmd = format!("/{}", row.name);
+        let cmd = skill_command(&row.name);
         let lower = cmd.to_ascii_lowercase();
         if !lower.starts_with(needle) {
             continue;
@@ -859,6 +863,11 @@ pub fn parse(line: &str, remote: bool) -> Result<Action, String> {
     if word == "/worktree" {
         return Ok(Action::Effect(Effect::Notice {
             text: WORKTREE_GONE.into(),
+        }));
+    }
+    if word == "/inhabit" {
+        return Ok(Action::Effect(Effect::Notice {
+            text: INHABIT_GONE.into(),
         }));
     }
     let Some(cmd) = find(&word) else {
@@ -1045,6 +1054,8 @@ fn more(line: &str, word: &str, rest: &str, remote: bool) -> Option<Result<Actio
 pub const WORKFLOWS_GONE: &str = "Workflows were a grok CLI feature and are not in this app";
 pub const WORKTREE_GONE: &str = "There is no /worktree command. Chats run in the bound project \
      folder; only helpers work in worktrees of their own";
+pub const INHABIT_GONE: &str =
+    "/inhabit is retired. Use /sync to share with your paired computers.";
 pub const PERMISSION_IN_SETTINGS: &str =
     "Permissions are set in Settings → Defaults, under When the AI wants to change things";
 
@@ -1059,12 +1070,6 @@ fn extras(word: &str, rest: &str) -> Option<Result<Action, String>> {
         "/sh" => Some(Ok(Action::Shell(rest.to_string()))),
         "/sync" if !rest.is_empty() => Some(Err("Type /sync on its own.".into())),
         "/sync" => Some(Ok(Action::Hub(HubSend::Sync))),
-        "/inhabit" if rest.is_empty() => Some(Err(
-            "Type the name of a paired computer after /inhabit.".into(),
-        )),
-        "/inhabit" => Some(Ok(Action::Hub(HubSend::Inhabit {
-            peer: rest.to_string(),
-        }))),
         "/deep-research" if rest.is_empty() => {
             Some(Err("Type what to research after /deep-research.".into()))
         }
@@ -2076,56 +2081,59 @@ mod tests {
     }
 
     #[test]
-    fn sync_and_inhabit_ask_this_computers_hub() {
+    fn sync_asks_this_computers_hub() {
         assert_eq!(parse("/sync", false), Ok(Action::Hub(HubSend::Sync)));
         assert_eq!(
             parse("/sync now", false),
             Err("Type /sync on its own.".into())
         );
+        let hit = |remote| {
+            hits("/sync", remote)
+                .into_iter()
+                .find(|h| h.cmd == "/sync")
+                .expect("/sync")
+        };
+        assert_eq!(hit(false).disabled, None);
+        assert_eq!(hit(true).disabled.as_deref(), Some(ON_YOUR_COMPUTER));
         assert_eq!(
-            parse("/inhabit  Desk PC ", false),
-            Ok(Action::Hub(HubSend::Inhabit {
-                peer: "Desk PC".into()
-            }))
+            parse("/sync desk", true),
+            Err("/sync works on your computer.".into())
         );
-        assert_eq!(
-            parse("/inhabit", false),
-            Err("Type the name of a paired computer after /inhabit.".into())
-        );
-        for cmd in ["/sync", "/inhabit"] {
-            let hit = |remote| {
-                hits(cmd, remote)
-                    .into_iter()
-                    .find(|h| h.cmd == cmd)
-                    .expect(cmd)
-            };
-            assert_eq!(hit(false).disabled, None, "{cmd}");
-            assert_eq!(
-                hit(true).disabled.as_deref(),
-                Some(ON_YOUR_COMPUTER),
-                "{cmd}"
-            );
-            assert_eq!(
-                parse(&format!("{cmd} desk"), true),
-                Err(format!("{cmd} works on your computer.")),
-                "{cmd}"
-            );
-        }
         assert!(help().contains("/sync — Sync with paired devices over encrypted mesh"));
-        assert!(help().contains("/inhabit — Hand your soul, skills and goal to a paired computer"));
         assert_eq!(
             apply(Action::Hub(HubSend::Sync), std::path::Path::new(".")),
             Err("That needs this computer's hub.".into())
         );
         // What goes keeps its wire shape.
         assert_eq!(
-            serde_json::to_value(HubSend::Inhabit { peer: "d-1".into() }).unwrap(),
-            serde_json::json!({ "what": "inhabit", "peer": "d-1" })
+            serde_json::to_value(HubSend::Sync).unwrap(),
+            serde_json::json!({ "what": "sync" })
         );
         assert_eq!(
             serde_json::from_value::<HubSend>(serde_json::json!({ "what": "sync" })).unwrap(),
             HubSend::Sync
         );
+    }
+
+    #[test]
+    fn inhabit_left_the_menu_and_points_at_sync() {
+        for remote in [false, true] {
+            for draft in ["/in", "/inhabit"] {
+                let listed: Vec<String> = hits(draft, remote).into_iter().map(|h| h.cmd).collect();
+                assert!(!listed.iter().any(|c| c == "/inhabit"), "{listed:?}");
+            }
+            for line in ["/inhabit", "/inhabit  Desk PC ", "/INHABIT desk"] {
+                assert_eq!(
+                    parse(line, remote),
+                    Ok(Action::Effect(Effect::Notice {
+                        text: "/inhabit is retired. Use /sync to share with your paired computers."
+                            .into()
+                    })),
+                    "{line}"
+                );
+            }
+        }
+        assert!(!help().contains("/inhabit"));
     }
 
     #[test]

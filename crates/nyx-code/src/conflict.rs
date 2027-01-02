@@ -142,8 +142,8 @@ fn named(key: &str, instead: &str) -> String {
     format!("This repository's own git config sets {key}; {instead} from your terminal.")
 }
 
-/// Refuses when the repository's own git config names a program that reading
-/// or writing a file would run.
+/// Refuses when the repository's own git config names an unusual program or
+/// transport.
 fn refuse_untrusted(top: &Path) -> Result<(), String> {
     match ship_tree::untrusted_config(top) {
         Ok(None) => Ok(()),

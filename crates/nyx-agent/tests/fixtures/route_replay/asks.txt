@@ -1,0 +1,175 @@
+# Labeled single asks. Format: <domain> <level> [flag...] | <text>
+# Flags: tools, img=<n>, ctx=<tokens> (earlier history), doc=<tokens> (attached file the agent reads)
+
+# chat
+chat light | hey, how's it going?
+chat light | I had a long day at work and just want to unwind
+chat light | what's your favorite movie?
+chat light | lol that was hilarious
+chat light | tell me a joke about cats
+chat light | what is the capital of Australia?
+chat light | how many ounces are in a cup?
+chat light | good morning!
+chat light | what should I cook tonight?
+chat light | any fun facts about octopuses?
+chat light | I'm bored, entertain me
+chat light | how tall is Mount Everest?
+chat light | what's a good name for a goldfish?
+chat light | give me a riddle
+chat light | who painted the Mona Lisa?
+chat light | how do you say thank you in Japanese?
+chat light | what's the best way to keep basil fresh?
+chat light | recommend a cozy book for the weekend
+chat light | is a tomato a fruit?
+chat light | how long should I boil an egg for a soft yolk?
+chat light | what's your take on pineapple on pizza?
+chat light | suggest a board game for four people
+chat light img=1 | what kind of dog is in this photo?
+chat light img=1 | what plant is this?
+chat standard | explain how a refrigerator works
+chat standard | what's the difference between TCP and UDP?
+chat standard | why is the sky blue?
+chat standard | how do vaccines train the immune system?
+chat standard | explain inflation like I'm fifteen
+chat standard | what caused the fall of the Roman Empire?
+chat standard | how does noise cancelling work in headphones?
+chat standard | give me some tips for getting better sleep
+chat standard img=1 | describe what's happening in this picture
+
+# writing
+writing light | write a short birthday message for my sister
+writing light | rewrite this email to sound more polite: send me the file now
+writing light | translate 'where is the train station' into Spanish
+writing light | give me a packing list for a weekend camping trip
+writing light | fix the typos in this sentence: teh meeting is tomorow at noon
+writing light | come up with five names for a bakery
+writing light | write a haiku about autumn rain
+writing light | make this shorter: I just wanted to reach out to let you know that I will be late
+writing light | write a thank you note for a neighbor who watered my plants
+writing standard | summarize the plot of Hamlet in five sentences
+writing standard | write a cover letter for a junior data analyst role
+writing standard | draft a polite email declining a job offer
+writing standard | write a product description for a stainless steel water bottle
+writing standard | design a logo idea for a coffee shop
+writing standard | write a two minute toast for my best friend's wedding
+writing standard | outline a blog post about starting a vegetable garden
+writing standard | write a short story about a lighthouse keeper who finds a message in a bottle
+writing standard | draft a newsletter announcing our new opening hours
+writing standard | use the best model to review my cover letter
+writing standard | write a LinkedIn summary for a teacher moving into instructional design
+writing heavy | write a 2000 word persuasive essay on whether cities should ban cars downtown, with counterarguments
+writing heavy | write the opening chapter of a mystery novel set on a night train, with foreshadowing for a twist ending
+writing heavy | draft a full grant proposal for a community library literacy program with goals, budget narrative and evaluation plan
+writing heavy | write a screenplay scene where two estranged brothers reconcile without ever mentioning their fight
+writing heavy | edit my 3000 word memoir draft for voice, pacing and structure and explain each change
+writing extreme | write a complete stage play in three acts about a family running a failing vineyard, with distinct voices for eight characters
+
+# agentic
+agentic light tools | remind me to call mom tomorrow at 5pm
+agentic light tools | what's the weather like today?
+agentic light tools | set a timer for 20 minutes
+agentic light tools | what time is it in Tokyo right now?
+agentic light tools | add milk and eggs to my shopping list
+agentic light tools | how much disk space do I have left?
+agentic light tools | turn the volume down to 30 percent
+agentic light tools | open my downloads folder
+agentic light tools | search the web for the latest news on the Mars rover
+agentic light tools | what's on my calendar tomorrow?
+agentic standard tools | look through my downloads folder and organize the PDFs by date
+agentic standard tools | check my calendar and find a free hour this week
+agentic standard tools | create a spreadsheet of my monthly expenses
+agentic standard tools | find the largest files on my computer and list the top ten
+agentic standard tools | rename all the photos in my vacation folder with the date they were taken
+agentic standard tools | look up the current price of a Raspberry Pi 5 at three stores
+agentic standard tools | find duplicate files in my documents folder
+agentic standard tools | convert every PNG in this folder to JPEG
+agentic standard tools | check which apps are using the most memory and why my laptop is slow
+agentic standard tools | read the last five emails from my landlord and summarize them
+agentic standard tools | add a meeting with the design team next Tuesday at 10am and invite them
+agentic standard tools img=1 | put the events from this flyer screenshot on my calendar
+agentic heavy tools | research the best budget mechanical keyboards and compare three of them
+agentic heavy tools | go through my inbox, find every receipt, and add them to a table
+agentic heavy tools | research ten competitors for a meal kit startup, gather their pricing from the web and build a comparison report
+agentic heavy tools | audit my home network, list every connected device, check for open ports and write up the risks
+agentic heavy tools | collect this quarter's invoices from my email and drive, reconcile them against the bank export and flag mismatches
+agentic heavy tools | plan and book a full itinerary: compare flights, hotels and trains for four cities and put holds on my calendar
+agentic extreme tools | migrate my entire photo library of 40000 files to a new drive, deduplicate, fix metadata, verify checksums and report anything lost
+
+# code
+code light | write a python function that reverses a string
+code light | what does this regex do: ^[a-z]+\d*$
+code light | how do I center a div with CSS?
+code light | what's the git command to undo the last commit but keep the changes?
+code light | write a SQL query that counts rows per country
+code light | how do I read a file line by line in Rust?
+code light | convert this for loop to a list comprehension: for x in xs: out.append(x*2)
+code light | what is the difference between let and const in JavaScript?
+code standard | fix the bug in src/main.rs where the loop never ends
+code standard | why does my rust code fail with error[E0382]: borrow of moved value
+code standard | add a dark mode toggle to the settings page and update the tests
+code standard | write a bash script that backs up my documents folder every night
+code standard | debug why my docker container keeps exiting immediately
+code standard | write unit tests for the parse_date function in utils.py
+code standard | add input validation to the signup form in SignupForm.tsx
+code standard | write a Python script that merges all CSV files in a folder and drops duplicates
+code standard | explain this stack trace: TypeError: Cannot read properties of undefined (reading 'map')
+code standard | create a Dockerfile for a Node.js app with a multi-stage build
+code standard | implement binary search in C++ and handle duplicates
+code standard img=1 | find the bug in this screenshot of my code
+code heavy | implement a REST API in Go with pagination, auth middleware and unit tests
+code heavy | refactor the order module to remove the circular dependency between billing and inventory
+code heavy | find the memory leak in our Node service that grows by 50MB an hour under load
+code heavy | port this synchronous Python crawler to asyncio with rate limiting and retries
+code heavy | write a recursive descent parser for arithmetic expressions with variables and error recovery in Rust
+code heavy | add optimistic locking to the inventory update path and write a concurrency test
+code heavy | migrate our test suite from Jest to Vitest across the monorepo and fix the failures
+code heavy | implement an LRU cache in C with O(1) operations, thread safety and no leaks
+code extreme | Refactor the payment service and the ledger across every crate in the repo, migrate the database schema without downtime, and fix the race condition in the worker pool
+code extreme | implement a Raft consensus module in Rust with leader election, log replication, snapshots and deterministic simulation tests
+code extreme | rewrite our garbage collector to be incremental and concurrent without breaking any existing programs
+code extreme | build a query optimizer for our toy database with cost-based join ordering and statistics
+
+# reasoning
+reasoning light | if I have 3 apples and buy 2 dozen more, how many do I have?
+reasoning light | what's 15 percent of 240?
+reasoning light | which is heavier, a pound of feathers or a pound of bricks?
+reasoning light | a train leaves at 3:40 and the trip takes 2 hours 35 minutes, when does it arrive?
+reasoning standard | plan a three day trip to the coast with a rough itinerary
+reasoning standard | help me plan my week so I can study for an exam and still go to the gym
+reasoning standard | compare renting vs buying a car for a two year stay
+reasoning standard | should I put my savings in an index fund or pay off my credit card?
+reasoning standard | I have a headache and a stiff neck, what could it be?
+reasoning standard | is it legal to record a phone call without consent?
+reasoning standard | think hard about whether I should learn Rust or Go next
+reasoning standard | a bat and a ball cost 1.10 in total, the bat costs 1.00 more than the ball, how much is the ball?
+reasoning standard | what are the pros and cons of a standing desk?
+reasoning standard | how much should I save each month to have 20000 in five years at 4 percent interest?
+reasoning standard | solve for x: 3x + 7 = 2x + 15
+reasoning standard img=1 | what trend does this chart show?
+reasoning heavy | prove that there are infinitely many primes of the form 4k+3
+reasoning heavy | derive the closed form of the Fibonacci sequence from its recurrence
+reasoning heavy | analyze whether our startup should raise a seed round or bootstrap, modeling runway under three revenue scenarios
+reasoning heavy | three boxes are labeled apples, oranges and mixed, all labels are wrong. Prove the minimum strategy and generalize to n boxes
+reasoning heavy | evaluate the trolley problem from utilitarian, deontological and virtue ethics views and defend one
+reasoning heavy | compute the expected number of rolls of a fair die to see all six faces, then for seeing each face twice
+reasoning heavy | should we shard our Postgres database or move to a distributed store? We have 4TB and 20k writes per second
+reasoning heavy | is it safe to expose my home server to the internet over SSH, and how should I harden it?
+reasoning extreme | design a distributed rate limiter that handles a million requests per second across regions, with tradeoffs
+reasoning extreme | analyze the root cause of intermittent latency spikes in our microservices and propose a migration plan
+reasoning extreme | prove that the halting problem is undecidable and explain what that implies for static analysis of real programs
+reasoning extreme | design the consistency model for a multi-region banking ledger and argue its behavior under network partitions
+
+# long context
+long_context light ctx=12000 | what did we decide earlier in this conversation?
+long_context light doc=6000 | give me a one paragraph summary of this article
+long_context standard doc=12000 | summarize the key points of this report and list the action items
+long_context standard ctx=20000 | based on everything we discussed above, draft the final agenda
+long_context standard doc=10000 | pull every date and deadline out of this contract into a table
+long_context standard doc=14000 | what are the main differences between the two proposals in this document?
+long_context standard ctx=16000 | remind me what I said about the budget earlier
+long_context heavy doc=24000 | review this entire lease agreement and flag every clause that is unusual or risky for a tenant
+long_context heavy doc=28000 | read this full research paper and critique its methodology, statistics and conclusions
+long_context heavy ctx=40000 | go back over our whole conversation and find every place where my requirements contradict each other
+long_context heavy doc=40000 | analyze these server logs and reconstruct the timeline of the outage
+long_context extreme doc=100000 | compare all twelve quarterly filings in this document and identify every change in accounting policy and its effect
+long_context extreme doc=120000 | read this whole codebase dump and map every path user input can take to the database

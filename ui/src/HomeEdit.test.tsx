@@ -149,7 +149,7 @@ describe("Tiles Hub", () => {
 
     const gallery = await screen.findByLabelText("Tile gallery");
     const clipsCard = within(gallery).getByRole("article", { name: "Clips & Captures" });
-    expect(within(clipsCard).getByLabelText("Preview of Clips & Captures")).toBeInTheDocument();
+    expect(within(clipsCard).getByRole("group", { name: "Example preview of Clips & Captures" })).toBeInTheDocument();
 
     // Header size pills replace dropdowns.
     const sizes = within(clipsCard).getByRole("group", { name: "Clips & Captures sizes" });
@@ -208,9 +208,9 @@ describe("Tiles Hub", () => {
     // Switch preset -> Undo restores previous preset.
     await user.click(screen.getByRole("button", { name: "Streamer/Social" }));
     expect(screen.getByRole("button", { name: "Streamer/Social" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: "Undo preset" }).closest('[role="status"]')).toHaveTextContent(/Switched to Streamer\/Social/);
+    expect(screen.getByRole("button", { name: "Undo" }).closest('[role="status"]')).toHaveTextContent(/Switched to Streamer\/Social/);
 
-    await user.click(screen.getByRole("button", { name: "Undo preset" }));
+    await user.click(screen.getByRole("button", { name: "Undo" }));
     expect(screen.getByRole("button", { name: "Command Center" })).toHaveAttribute("aria-pressed", "true");
 
     // Unsaved edit -> Cancel asks with consequence-labeled buttons.

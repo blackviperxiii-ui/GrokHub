@@ -367,3 +367,503 @@ fn typed_prose_and_chained_commands_delete_nothing() {
     assert!(!fx.ws.join("proj").exists());
     assert!(fx.ws.join("docs").exists());
 }
+
+fn prepare(fx: &Fixture, command: &str) -> crate::harness::BackupManifest {
+    crate::harness::prepare_tool_backup(
+        &fx.cfg,
+        Some(&fx.ws),
+        crate::harness::HardClass::Delete,
+        "run_terminal_command",
+        &json!({ "command": command }).to_string(),
+    )
+    .unwrap_or_else(|e| panic!("{command}: {e}"))
+}
+
+fn seed(root: &Path, rel: &str) -> PathBuf {
+    let path = rel.split('/').fold(root.to_path_buf(), |p, c| p.join(c));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, format!("bytes of {rel}")).unwrap();
+    path
+}
+
+/// `path` as seen from the home folder, so a test reads `$HOME` without
+/// writing into it.
+fn from_home(path: &Path) -> String {
+    let home = PathBuf::from(
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .unwrap(),
+    );
+    let mut out = "../".repeat(home.components().count());
+    let rest: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    out.push_str(&rest.join("/"));
+    out
+}
+
+#[test]
+fn undo_restores_deletes_named_by_globs_variables_cd_and_lists() {
+    let fx = Fixture::new("expand");
+    let far = fx.folder("far");
+    // SAFETY: a variable only this test reads.
+    unsafe { std::env::set_var("NYX_BACKUP_TEST_DIR", &far) };
+    let home_rel = from_home(&far);
+    let cases: Vec<(String, &Path, Vec<&str>)> = vec![
+        ("rm *.log".into(), &fx.ws, vec!["a.log", "b.log"]),
+        (
+            "rm -f cache/*".into(),
+            &fx.ws,
+            vec!["cache/one", "cache/two/x"],
+        ),
+        ("rm logs/run-?.txt".into(), &fx.ws, vec!["logs/run-1.txt"]),
+        ("rm x{1,2}.txt".into(), &fx.ws, vec!["x1.txt", "x2.txt"]),
+        (
+            format!("rm -rf $HOME/{home_rel}/stuff"),
+            &far,
+            vec!["stuff/a"],
+        ),
+        (format!("cd $HOME/{home_rel} && rm x"), &far, vec!["x"]),
+        (
+            "rm ${NYX_BACKUP_TEST_DIR}/braced.txt".into(),
+            &far,
+            vec!["braced.txt"],
+        ),
+        (
+            r#"Remove-Item "$env:NYX_BACKUP_TEST_DIR\App\cache" -Recurse"#.into(),
+            &far,
+            vec!["App/cache/c"],
+        ),
+        ("cd sub && rm data.txt".into(), &fx.ws, vec!["sub/data.txt"]),
+        ("cd sub\nrm next.txt".into(), &fx.ws, vec!["sub/next.txt"]),
+        (
+            "pushd sub; rm pushed.txt; popd".into(),
+            &fx.ws,
+            vec!["sub/pushed.txt"],
+        ),
+        (
+            "Set-Location sub; Remove-Item ps.txt".into(),
+            &fx.ws,
+            vec!["sub/ps.txt"],
+        ),
+        (
+            "Remove-Item p.one,q.two".into(),
+            &fx.ws,
+            vec!["p.one", "q.two"],
+        ),
+        (
+            "Remove-Item -ErrorAction SilentlyContinue -Path r.one, s.two".into(),
+            &fx.ws,
+            vec!["r.one", "s.two"],
+        ),
+        (
+            "rm -f quiet.txt 2> /dev/null".into(),
+            &fx.ws,
+            vec!["quiet.txt"],
+        ),
+        (
+            "Get-ChildItem *.tmp | Remove-Item".into(),
+            &fx.ws,
+            vec!["g1.tmp", "g2.tmp"],
+        ),
+        (
+            "Get-ChildItem deep -Recurse -Filter *.bak | Remove-Item -Force".into(),
+            &fx.ws,
+            vec!["deep/er/g.bak"],
+        ),
+    ];
+    for (command, root, files) in cases {
+        let paths: Vec<PathBuf> = files.iter().map(|f| seed(root, f)).collect();
+        let backup = prepare(&fx, &command);
+        assert!(
+            backup.entries.iter().all(|e| e.existed),
+            "{command}: {:?}",
+            backup.entries
+        );
+        for path in &paths {
+            fs::remove_file(path).unwrap();
+        }
+        undo_backup(&fx.cfg, &backup.action_id, UndoAsk::from_click()).unwrap();
+        for (path, rel) in paths.iter().zip(&files) {
+            assert_eq!(read(path), format!("bytes of {rel}"), "{command}");
+        }
+    }
+
+    // Undo of a delete never removes a file made later.
+    let backup = prepare(&fx, "cd sub && rm later.txt");
+    fs::write(fx.ws.join("later.txt"), "mine").unwrap();
+    fs::write(fx.ws.join("sub").join("later.txt"), "mine too").unwrap();
+    let _ = undo_backup(&fx.cfg, &backup.action_id, UndoAsk::from_click());
+    assert_eq!(read(&fx.ws.join("later.txt")), "mine");
+    assert_eq!(read(&fx.ws.join("sub").join("later.txt")), "mine too");
+}
+
+#[test]
+fn a_chained_delete_backs_up_only_what_it_deletes() {
+    let fx = Fixture::new("chain");
+    let old = seed(&fx.ws, "proj/old.txt");
+    let main = seed(&fx.ws, "proj/main.rs");
+    let out = turn_in(
+        &fx.ws,
+        &conv("chain"),
+        vec![shell("d1", "cd proj && rm old.txt")],
+    );
+    assert!(!old.exists(), "{out}");
+    let saved: Vec<PathBuf> = list_backups(&fx.cfg)[0]
+        .entries
+        .iter()
+        .map(|e| PathBuf::from(&e.original_path))
+        .collect();
+    assert_eq!(saved, vec![old.clone()]);
+    fs::write(&main, "edited later").unwrap();
+    fx.undo_newest().unwrap();
+    assert_eq!(read(&old), "bytes of proj/old.txt");
+    assert_eq!(read(&main), "edited later");
+
+    let gone = seed(&fx.ws, "proj/deep/x.tmp");
+    let backup = prepare(&fx, "find . -name '*.tmp' -delete");
+    let saved: Vec<PathBuf> = backup
+        .entries
+        .iter()
+        .map(|e| PathBuf::from(&e.original_path))
+        .collect();
+    assert_eq!(saved, vec![gone]);
+}
+
+#[test]
+fn a_failure_later_in_a_chain_keeps_the_delete_and_its_backup() {
+    let fx = Fixture::new("chainfail");
+    let a = seed(&fx.ws, "a");
+    let out = turn_in(
+        &fx.ws,
+        &conv("chainfail"),
+        vec![shell("d1", "rm a && exit 3")],
+    );
+    assert!(!a.exists(), "{out}");
+    assert!(!out.contains("Auto-restored"), "{out}");
+    assert_eq!(fx.undo_newest().unwrap().restored_paths, 1);
+    assert_eq!(read(&a), "bytes of a");
+}
+
+#[test]
+fn the_agents_own_delete_tools_run_and_land_in_the_change_ledger() {
+    use crate::harness::{ChangeKind, ChangeLedger};
+    use crate::self_manage::{run, SelfCtx};
+    let fx = Fixture::new("selfdel");
+    let ctx = SelfCtx::new(&fx.cfg);
+    let made = run(
+        &ctx,
+        "skill_create",
+        &json!({ "name": "weekly-report", "instructions": "open report.md", "reason": "asked" }),
+        &mut |_| None,
+    );
+    assert!(!made.failed, "{}", made.text);
+    let made = run(
+        &ctx,
+        "automation_create",
+        &json!({ "instructions": "sweep the inbox", "every": "1h", "reason": "asked" }),
+        &mut |_| None,
+    );
+    assert!(!made.failed, "{}", made.text);
+    let id = made
+        .text
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("created ")
+        .to_string();
+    let skill = fx.cfg.join("skills").join("weekly-report").join("SKILL.md");
+    assert!(skill.exists());
+
+    let out = turn_in(
+        &fx.ws,
+        &conv("selfdel"),
+        vec![
+            call(
+                "s1",
+                "skill_delete",
+                &json!({ "name": "weekly-report", "reason": "stale" }).to_string(),
+            ),
+            call(
+                "a1",
+                "automation_delete",
+                &json!({ "id": id, "reason": "stale" }).to_string(),
+            ),
+        ],
+    );
+    assert!(!skill.exists(), "{out}");
+    assert!(out.contains(&format!("deleted {id}")), "{out}");
+    let ops = |ledger: ChangeLedger| -> Vec<String> {
+        ledger
+            .all()
+            .iter()
+            .map(|c| c.op.as_str().to_string())
+            .collect()
+    };
+    assert_eq!(ops(ChangeLedger::load(&fx.cfg)), ["create", "delete"]);
+    assert_eq!(
+        ops(ChangeLedger::load_kind(&fx.cfg, ChangeKind::Automation)),
+        ["create", "delete"]
+    );
+    for tool in ["connection_remove", "scheduler_delete", "connection_delete"] {
+        let backup = crate::harness::prepare_tool_backup(
+            &fx.cfg,
+            Some(&fx.ws),
+            crate::harness::HardClass::Delete,
+            tool,
+            r#"{"name":"x","task_id":"y"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            backup.strategy,
+            crate::harness::BackupStrategy::ChangeLedgerRecord,
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn a_deleted_branch_goes_and_undo_brings_it_back() {
+    let fx = Fixture::new("branch");
+    git_repo(&fx.ws);
+    git(&fx.ws, &["branch", "old"]);
+    let tip = git(&fx.ws, &["rev-parse", "old"]);
+    git(&fx.ws, &["commit", "--allow-empty", "-m", "newer"]);
+    let head = git(&fx.ws, &["rev-parse", "HEAD"]);
+    let on = git(&fx.ws, &["rev-parse", "--abbrev-ref", "HEAD"]);
+
+    let out = turn_in(
+        &fx.ws,
+        &conv("branch"),
+        vec![shell("d1", "git branch -d old")],
+    );
+    assert_eq!(
+        git(&fx.ws, &["branch", "--list", "old"]).trim(),
+        "",
+        "{out}"
+    );
+    fx.undo_newest().unwrap();
+    assert_eq!(git(&fx.ws, &["rev-parse", "old"]), tip);
+    assert_eq!(git(&fx.ws, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&fx.ws, &["rev-parse", "--abbrev-ref", "HEAD"]), on);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_delete_with_an_unknown_target_runs_behind_the_workspace_checkpoint() {
+    let fx = Fixture::new("unknown");
+    let gone = seed(&fx.ws, "gone.txt");
+    let id = conv("unknown");
+    let out = turn_in(
+        &fx.ws,
+        &id,
+        vec![shell("d1", r#"rm -f "$(printf gone.txt)""#)],
+    );
+    assert!(!gone.exists(), "{out}");
+    let backup = list_backups(&fx.cfg).remove(0);
+    assert_eq!(serde_json::to_value(&backup).unwrap()["partial"], true);
+    let step = crate::file_checkpoint::list_steps(&id)[0].step;
+    crate::file_checkpoint::restore_step(&id, step).unwrap();
+    assert_eq!(read(&gone), "bytes of gone.txt");
+    prepare(&fx, "Clear-RecycleBin -Force");
+}
+
+#[test]
+fn powershell_registry_forms_take_a_registry_backup() {
+    use crate::harness::{backup_strategy_for, extract_registry_key, BackupStrategy, HardClass};
+    for (class, command) in [
+        (
+            HardClass::SystemAdmin,
+            r"Set-ItemProperty -Path 'HKCU:\Software\Demo' -Name A -Value 1",
+        ),
+        (
+            HardClass::SystemAdmin,
+            r"New-ItemProperty 'HKCU:\Software\Demo' -Name A -Value 1",
+        ),
+        (
+            HardClass::SystemAdmin,
+            r"Set-ItemProperty -Path:HKCU:\Software\Demo -Name A -Value 1",
+        ),
+        (
+            HardClass::Delete,
+            r"Remove-Item HKCU:\Software\Demo -Recurse",
+        ),
+        (
+            HardClass::Delete,
+            r"Remove-Item -Path 'HKCU:\Software\Demo'",
+        ),
+    ] {
+        let args = json!({ "command": command }).to_string();
+        assert_eq!(
+            extract_registry_key(&args).as_deref(),
+            Some(r"HKCU\Software\Demo"),
+            "{command}"
+        );
+        assert_eq!(
+            backup_strategy_for(class, &args),
+            BackupStrategy::RegistryExport,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn undo_of_a_placeholder_backup_says_there_is_nothing_to_restore() {
+    let fx = Fixture::new("placeholder");
+    let backup = crate::harness::snapshot_restore_point(
+        &fx.cfg,
+        "before reboot",
+        crate::harness::HardClass::IrreversibleOs,
+        "run_terminal_command",
+        "reboot",
+    )
+    .unwrap();
+    let err = undo_backup(&fx.cfg, &backup.action_id, UndoAsk::from_click()).unwrap_err();
+    assert!(err.contains("nothing to restore"), "{err}");
+    assert_eq!(list_backups(&fx.cfg)[0].restored_ms, None);
+}
+
+#[test]
+fn power_and_disk_commands_follow_one_policy_on_every_platform() {
+    let fx = Fixture::new("policy");
+    let verdict = |attended: bool, command: &str| {
+        gate::decide_with(
+            &chat(gate::PermMode::Always, attended, false),
+            "run_terminal_command",
+            &json!({ "command": command }).to_string(),
+            true,
+            None,
+            &fx.ws,
+            None,
+        )
+    };
+    for (command, ask) in [
+        ("sudo reboot", "Reboot the machine at 3am"),
+        ("shutdown /r /t 0", "Restart the computer after updates"),
+        ("Restart-Computer -Force", "Please restart the PC"),
+        ("sudo shutdown -h now", "Shut down the server tonight"),
+        ("Format-Volume -DriveLetter E", "Format the E drive"),
+        ("diskpart /s wipe.txt", "Run diskpart on the spare disk"),
+        ("sudo fdisk /dev/sdb", "Repartition /dev/sdb"),
+        ("sudo parted /dev/sdb mklabel gpt", "Partition /dev/sdb"),
+    ] {
+        assert_eq!(
+            verdict(true, command),
+            gate::Decision::Run,
+            "attended {command}"
+        );
+        for other in [
+            "Check the build logs",
+            "Install the updates",
+            "Don't reboot tonight",
+        ] {
+            let _ask = crate::harness::provenance::ask_for_test(other);
+            assert!(
+                matches!(verdict(false, command), gate::Decision::Refuse(_)),
+                "unattended {command} after {other}"
+            );
+        }
+        let _ask = crate::harness::provenance::ask_for_test(ask);
+        assert_eq!(
+            verdict(false, command),
+            gate::Decision::Run,
+            "{command} after {ask}"
+        );
+    }
+    // A harmless first part hides nothing.
+    let _ask = crate::harness::provenance::ask_for_test("Tidy the folder");
+    assert!(matches!(
+        verdict(false, "rm a.txt; sudo reboot"),
+        gate::Decision::Refuse(_)
+    ));
+    assert_eq!(verdict(false, "sudo fdisk -l"), gate::Decision::Run);
+}
+
+#[test]
+fn an_unattended_turn_types_a_reboot_only_when_its_job_asks() {
+    let fx = Fixture::new("typedreboot");
+    let typed = |tag: &str, ask: &str, attended: bool| {
+        let desk = Spy {
+            calls: AtomicUsize::new(0),
+            halted: false,
+            locked: false,
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let step = call(
+            "t1",
+            "type",
+            &json!({ "text": "sudo fdisk /dev/sdb" }).to_string(),
+        );
+        let (_, history, _) = drive(
+            &script_calls(vec![vec![step]]),
+            &fx.ws,
+            &conv(tag),
+            ask,
+            chat(gate::PermMode::Always, attended, true),
+            Some(&desk),
+            &permits,
+            None,
+        );
+        (desk.calls.load(Ordering::SeqCst), tool_outputs(&history))
+    };
+    let (n, out) = typed("os-here", "set up the spare disk", true);
+    assert_eq!(n, 1, "{out:?}");
+    let (n, out) = typed("os-away", "check the logs", false);
+    assert_eq!(n, 0, "{out:?}");
+    let (n, out) = typed("os-asked", "partition the spare disk", false);
+    assert_eq!(n, 1, "{out:?}");
+}
+
+#[test]
+fn empty_runs_evict_no_rewind_history() {
+    use crate::file_checkpoint as fcp;
+    let fx = Fixture::new("emptyruns");
+    let file = seed(&fx.ws, "a.txt");
+    fcp::begin_step("real").unwrap();
+    fcp::before_write(&file).unwrap();
+    for n in 0..25 {
+        let id = format!("empty-{n}");
+        fcp::checkpoint_mark_turn(&id).unwrap();
+        fcp::begin_step(&id).unwrap();
+    }
+    fcp::begin_step("next").unwrap();
+    fcp::before_write(&file).unwrap();
+    assert_eq!(fcp::list_steps("real").len(), 1);
+    fcp::clear_active_for_tests();
+}
+
+#[test]
+fn files_an_edited_gitignore_reveals_are_not_counted_as_created() {
+    use crate::file_checkpoint as fcp;
+    let fx = Fixture::new("ignore");
+    let ignore = fx.ws.join(".gitignore");
+    fs::write(&ignore, "*.secret\nout/\n").unwrap();
+    let kept = seed(&fx.ws, "a.secret");
+    let nested = seed(&fx.ws, "out/b.txt");
+    fcp::begin_step("ign").unwrap();
+    assert_eq!(fcp::before_shell(&fx.ws, "make"), 1);
+    fs::write(&ignore, "").unwrap();
+    seed(&fx.ws, "made.txt");
+    let changed: Vec<(String, String)> = fcp::checkpoint_changes("ign", &fx.ws)
+        .into_iter()
+        .map(|c| (c.path, c.status))
+        .collect();
+    assert_eq!(
+        changed,
+        [
+            (".gitignore".to_string(), "modified".to_string()),
+            ("made.txt".to_string(), "added".to_string())
+        ]
+    );
+    fcp::checkpoint_undo_all("ign", &fx.ws).unwrap();
+    assert_eq!(read(&kept), "bytes of a.secret");
+    assert_eq!(read(&nested), "bytes of out/b.txt");
+    fcp::clear_active_for_tests();
+}

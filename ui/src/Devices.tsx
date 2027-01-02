@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { PRODUCT_NAME } from "./brand";
 import "./features/settings/Settings.css";
 import "./features/fleet/Fleet.css";
 import {
@@ -464,10 +465,9 @@ export function JoinCard({
 }
 
 export const COMPANIONS_NOTE =
-  "A companion is a phone or another computer that lends this app what it has: its camera, screen, location, text messages, voice, a panel to show things on, and its own MCP servers and skills. It lends only what you allow here, and each use asks first like any other tool.";
-export const COMPANIONS_OFF = "Off. Start companions to pair a phone or another computer.";
-export const COMPANION_STEP = "On the companion, run:";
-export const NO_OFFERS = "It offers nothing yet. On the companion, run nyx-hub node offer camera,location (or what it should lend).";
+  "A companion is another computer that lends this app what it has: its screen, camera, voice, a panel to show things on, and its own MCP servers and skills. It lends only what you allow here, and each use asks first like any other tool.";
+export const COMPANIONS_OFF = "Off. Start companions to pair another computer.";
+export const COMPANION_STEP = `On the other computer, which needs ${PRODUCT_NAME} installed, run:`;
 export const COMPANION_REFRESH_MS = 5_000;
 
 /** What each offer is called on the page. */
@@ -490,9 +490,53 @@ const PLATFORMS: Record<string, string> = {
   windows: "Windows",
 };
 
+/**
+ * How to start the companion command on each system a release installs on.
+ * `nyx-agent node` hands over to the bundled hub. The Windows app has no
+ * console, so there the command starts the hub in the same folder directly.
+ */
+const NODE_COMMANDS = {
+  linux: {
+    label: "Linux",
+    program: "nyx-agent",
+    hint: "If that computer runs a downloaded AppImage, use the AppImage's path in place of nyx-agent.",
+  },
+  windows: {
+    label: "Windows",
+    program: `& "$env:LOCALAPPDATA\\${PRODUCT_NAME}\\nyx-hub.exe"`,
+    hint: `Run it in PowerShell. If ${PRODUCT_NAME} is installed somewhere else, use that folder.`,
+  },
+  macos: {
+    label: "macOS",
+    program: `"/Applications/${PRODUCT_NAME}.app/Contents/MacOS/nyx-agent"`,
+    hint: "If you installed with the install script, the app is in ~/Applications.",
+  },
+};
+type NodeSystem = keyof typeof NODE_COMMANDS;
+const NODE_SYSTEMS = Object.keys(NODE_COMMANDS) as NodeSystem[];
+
+function isNodeSystem(os: string): os is NodeSystem {
+  return (NODE_SYSTEMS as string[]).includes(os);
+}
+
+/** The other computer most likely runs what this one does. */
+function hostSystem(): NodeSystem {
+  const agent = navigator.userAgent;
+  if (/Windows/i.test(agent)) return "windows";
+  if (/Mac OS|Macintosh/i.test(agent)) return "macos";
+  return "linux";
+}
+
+/** What to type on a companion that offers nothing, with offers it can lend. */
+function noOffers(platform: string): string {
+  const program = isNodeSystem(platform) ? NODE_COMMANDS[platform].program : "nyx-hub";
+  const offers = platform === "android" ? "camera,location" : "screen,skills";
+  return `It offers nothing yet. On the companion, run ${program} node offer ${offers} (or what it should lend).`;
+}
+
 /** What the person types on the companion to pair it. */
-export function pairCommand(view: Companions): string {
-  return `nyx-hub node pair ${view.address || "<this computer's address>"} ${view.code}`;
+export function pairCommand(view: Companions, system: NodeSystem = "linux"): string {
+  return `${NODE_COMMANDS[system].program} node pair ${view.address || "<this computer's address>"} ${view.code}`;
 }
 
 /** "Android · Online · Paired 5 min ago". */
@@ -539,7 +583,7 @@ export function CompanionRow({
       <div className="card-title">{companion.name}</div>
       <div className="card-status">{companionLine(companion, now)}</div>
       {companion.offers.length === 0 ? (
-        <div className="card-detail-line">{NO_OFFERS}</div>
+        <div className="card-detail-line">{noOffers(companion.platform)}</div>
       ) : (
         <fieldset className="companion-offers">
           <legend>It may lend</legend>
@@ -596,6 +640,7 @@ export function CompanionsCard({ shown = true }: { shown?: boolean }) {
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [system, setSystem] = useState<NodeSystem>(hostSystem);
   const { note, ok, fail, clear } = useNote();
   const genRef = useRef(0);
   const mountedRef = useRef(false);
@@ -677,18 +722,32 @@ export function CompanionsCard({ shown = true }: { shown?: boolean }) {
               </button>
             </div>
             <div className="card-detail-line">{COMPANION_STEP}</div>
+            <div className="card-buttons" role="group" aria-label="The other computer's system">
+              {NODE_SYSTEMS.map((os) => (
+                <button
+                  key={os}
+                  type="button"
+                  className={system === os ? "primary" : "quiet"}
+                  aria-pressed={system === os}
+                  onClick={() => setSystem(os)}
+                >
+                  {NODE_COMMANDS[os].label}
+                </button>
+              ))}
+            </div>
             <div className="device-copy-row">
-              <code className="card-detail-line">{pairCommand(view)}</code>
+              <code className="card-detail-line">{pairCommand(view, system)}</code>
               <button
                 type="button"
                 className="quiet"
                 aria-label="Copy pairing command"
                 disabled={busy}
-                onClick={() => void copyWithNote(pairCommand(view), "Copied pairing command.", ok, fail)}
+                onClick={() => void copyWithNote(pairCommand(view, system), "Copied pairing command.", ok, fail)}
               >
                 {COPY_SHARE}
               </button>
             </div>
+            <div className="card-status">{NODE_COMMANDS[system].hint}</div>
           </>
         )}
         <StatusLine note={note} />

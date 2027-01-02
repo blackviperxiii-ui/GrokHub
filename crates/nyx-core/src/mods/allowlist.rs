@@ -291,7 +291,7 @@ pub const ALLOWLIST: &[Entry] = &[
         id: "wow",
         name: "World of Warcraft",
         steam_app_id: None,
-        bnet_products: &["wow", "wow_classic", "wow_classic_era"],
+        bnet_products: &["wow", "wow_classic", "wow_classic_era", "wowf"],
         protection: Protection::UserMode("Warden"),
         sources: &[CurseForge],
         allowed: &[Mode::Singleplayer, Mode::Online],

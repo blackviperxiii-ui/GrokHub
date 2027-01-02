@@ -22,6 +22,8 @@ use crate::home_matter;
 #[serde(rename_all = "camelCase")]
 pub struct HubModeView {
     pub enabled: bool,
+    /// False when no Matter controller can run, so no device can be added.
+    pub matter_available: bool,
     /// Exact PC-on notice (always present so Settings can keep it).
     pub notice: String,
     /// `"join"` or `"primary"` from the last detect.
@@ -42,6 +44,7 @@ impl Default for HubModeView {
     fn default() -> Self {
         Self {
             enabled: false,
+            matter_available: false,
             notice: HUB_NOTICE.into(),
             default_offer: hub_mode::OFFER_PRIMARY.into(),
             fabrics: Vec::new(),
@@ -110,6 +113,7 @@ fn view_from_parts(
     let matter = home_matter::view_from_scan(scan);
     HubModeView {
         enabled: settings.enabled,
+        matter_available: true,
         notice: HUB_NOTICE.into(),
         default_offer: matter.default_path,
         fabrics: matter.fabrics,
@@ -146,7 +150,21 @@ pub fn view(config_dir: &Path) -> HubModeView {
     let ha_on = ha.enabled && !ha.base_url.trim().is_empty();
     let service = service_installed();
     let (scan, note) = browse_lan();
-    view_from_parts(&settings, &scan, ha_on, service, note)
+    with_matter(
+        view_from_parts(&settings, &scan, ha_on, service, note),
+        home_matter::controller_available(config_dir),
+    )
+}
+
+fn with_matter(view: HubModeView, available: bool) -> HubModeView {
+    if available {
+        return view;
+    }
+    HubModeView {
+        matter_available: false,
+        notice: hub_mode::HUB_NOTICE_NO_MATTER.into(),
+        ..view
+    }
 }
 
 /// Flip hub mode. Does not auto-install the login service; the UI offers it.
@@ -205,6 +223,31 @@ mod tests {
         assert_eq!(v.notice, HUB_NOTICE);
         assert!(!v.enabled);
         assert_eq!(v.default_offer, "primary");
+    }
+
+    #[test]
+    fn the_view_says_whether_devices_can_be_added() {
+        let parts = || {
+            view_from_parts(
+                &HubModeSettings { enabled: true },
+                &LanScan::default(),
+                false,
+                false,
+                String::new(),
+            )
+        };
+        let shown = with_matter(parts(), true);
+        assert!(shown.matter_available);
+        assert_eq!(shown.notice, HUB_NOTICE);
+
+        let hidden = with_matter(parts(), false);
+        assert!(!hidden.matter_available);
+        assert_eq!(
+            hidden.notice,
+            "Hub mode needs this PC on. If the PC sleeps, shuts down or you sign out, your home automations stop, and so does any Thread border router that this PC runs. Apple Home, Google Home and Home Assistant keep working on their own."
+        );
+        let json = serde_json::to_value(&hidden).unwrap();
+        assert_eq!(json["matterAvailable"], false);
     }
 
     #[test]

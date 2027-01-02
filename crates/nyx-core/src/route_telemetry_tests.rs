@@ -78,6 +78,7 @@ fn sample_event(ts: i64, fp: &str, task_class: &str) -> TelemetryEvent {
         estimated_frontier_tokens_saved: 0,
         estimated_cost_saved_usd: 0.0,
         free_quota_band: None,
+        detail: TurnDetail::default(),
     }
 }
 
@@ -523,7 +524,7 @@ fn a_v1_database_gains_the_cost_columns_and_keeps_its_rows() {
     drop(old);
 
     let store = TelemetryStore::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     let rows = store.recent(10).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].event.task_class, "plan");
@@ -671,4 +672,423 @@ fn the_free_bar_stays_in_bounds_however_often_it_is_tuned() {
     assert_eq!(free_bar(68, -40), 28);
     assert_eq!(free_bar(30, -40), 20);
     assert_eq!(free_bar(78, 10), 80);
+}
+
+fn full_detail() -> TurnDetail {
+    TurnDetail {
+        conversation_id: Some(conversation_hash("chat-1")),
+        turn_index: Some(4),
+        turn_success: Some(true),
+        resident_model_before: Some("model-a".into()),
+        swapped: Some(true),
+        swap_cost_ms: Some(6_000),
+        difficulty_score: Some(0.65),
+        knn_confidence: Some(0.75),
+        knn_confidence_calibrated: Some(0.5),
+        ctx_fill_pct: Some(85.0),
+        retry_count: Some(2),
+        user_correction: Some(false),
+        has_image: Some(true),
+        needs_tools: Some(false),
+        loop_detected: Some(true),
+        test_or_lint_passed: Some(false),
+        served_model: Some("model-b".into()),
+        routed_model: Some("model-c".into()),
+        fallback_reason: Some("context_exceeded".into()),
+        local_tried: vec!["model-a".into(), "model-b".into()],
+        task_level: Some("heavy".into()),
+        under_powered: Some(true),
+        active_ms: Some(30_000),
+    }
+}
+
+fn turn_event(ts: i64, chat: &str, index: u32, model: &str) -> TelemetryEvent {
+    let mut e = sample_event(ts, "fp", "chat:default");
+    e.detail = TurnDetail {
+        conversation_id: Some(conversation_hash(chat)),
+        turn_index: Some(index),
+        turn_success: Some(true),
+        user_correction: Some(false),
+        served_model: Some(model.into()),
+        routed_model: Some(model.into()),
+        swap_cost_ms: Some(0),
+        active_ms: Some(1_000),
+        ..TurnDetail::default()
+    };
+    e
+}
+
+fn v2_database(path: &Path) -> Connection {
+    let old = Connection::open(path).unwrap();
+    old.execute_batch(SCHEMA_V1).unwrap();
+    old.execute_batch(SCHEMA_V2).unwrap();
+    old.execute_batch(
+        "INSERT INTO routing_telemetry (timestamp, hardware_tier, hardware_fingerprint, os_backend,
+             task_class, route_target, route_stage, route_reason_code, was_warm, prompt_tokens,
+             ttft_ms, tg_tps, tool_failures, auto_escalated, user_override, contention_state,
+             route_lane, origin_lane, task_kind, model_id, estimated_frontier_tokens_saved,
+             estimated_cost_saved_usd, free_quota_band)
+         VALUES (10, 2, 'fp', 'linux/cuda', 'debug', 'local', 3, 'stage3:fits', 1, 700,
+             120, 33.5, 1, 0, NULL, 'idle', 'local', NULL, 'short_edit', 'model-a', 900, 0.25, NULL),
+                (20, 1, 'fp', 'windows/vulkan', 'plan', 'frontier', 4, 'stage4:tool_errors', 0, 800,
+             NULL, NULL, 3, 1, 'retry_frontier', 'contended_game', 'free_cloud', 'local',
+             'plan', 'vendor/m:free', 0, 0.0, 'limited');",
+    )
+    .unwrap();
+    old
+}
+
+#[test]
+fn a_v2_database_keeps_every_value_and_reads_new_columns_as_null() {
+    let tmp = TempDir::new("v3");
+    let path = tmp.0.join("old.sqlite");
+    drop(v2_database(&path));
+
+    let store = TelemetryStore::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 3);
+    let rows = store.recent(10).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            StoredTelemetryRow {
+                id: 2,
+                event: TelemetryEvent {
+                    timestamp: 20,
+                    hardware_tier: HardwareTier::Tier1,
+                    hardware_fingerprint: "fp".into(),
+                    os_backend: "windows/vulkan".into(),
+                    task_class: "plan".into(),
+                    route_target: RouteTarget::Frontier,
+                    route_stage: RouteStage::Stage4RuntimeEscalation,
+                    route_reason_code: "stage4:tool_errors".into(),
+                    was_warm: false,
+                    prompt_tokens: 800,
+                    ttft_ms: None,
+                    tg_tps: None,
+                    tool_failures: 3,
+                    auto_escalated: true,
+                    user_override: Some(UserOverride::RetryFrontier),
+                    contention_state: ContentionState::ContendedGame,
+                    route_lane: RouteLane::FreeCloud,
+                    origin_lane: Some(RouteLane::Local),
+                    task_kind: "plan".into(),
+                    model_id: "vendor/m:free".into(),
+                    estimated_frontier_tokens_saved: 0,
+                    estimated_cost_saved_usd: 0.0,
+                    free_quota_band: Some(QuotaBand::Limited),
+                    detail: TurnDetail::default(),
+                },
+            },
+            StoredTelemetryRow {
+                id: 1,
+                event: TelemetryEvent {
+                    timestamp: 10,
+                    hardware_tier: HardwareTier::Tier2,
+                    hardware_fingerprint: "fp".into(),
+                    os_backend: "linux/cuda".into(),
+                    task_class: "debug".into(),
+                    route_target: RouteTarget::Local,
+                    route_stage: RouteStage::Stage3StickyWarm,
+                    route_reason_code: "stage3:fits".into(),
+                    was_warm: true,
+                    prompt_tokens: 700,
+                    ttft_ms: Some(120),
+                    tg_tps: Some(33.5),
+                    tool_failures: 1,
+                    auto_escalated: false,
+                    user_override: None,
+                    contention_state: ContentionState::Idle,
+                    route_lane: RouteLane::Local,
+                    origin_lane: None,
+                    task_kind: "short_edit".into(),
+                    model_id: "model-a".into(),
+                    estimated_frontier_tokens_saved: 900,
+                    estimated_cost_saved_usd: 0.25,
+                    free_quota_band: None,
+                    detail: TurnDetail::default(),
+                },
+            },
+        ]
+    );
+    let columns: Vec<String> = COLUMNS
+        .split(',')
+        .skip(24)
+        .map(|c| format!("{} IS NULL", c.trim()))
+        .collect();
+    assert_eq!(columns.len(), 23);
+    let empty: i64 = store
+        .conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM routing_telemetry WHERE {}",
+                columns.join(" AND ")
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(empty, 2);
+}
+
+#[test]
+fn fresh_and_v1_databases_reach_v3_and_reopening_changes_nothing() {
+    let tmp = TempDir::new("v3-paths");
+    let v1 = tmp.0.join("v1.sqlite");
+    Connection::open(&v1)
+        .unwrap()
+        .execute_batch(SCHEMA_V1)
+        .unwrap();
+    for path in [tmp.0.join("fresh.sqlite"), v1] {
+        let store = TelemetryStore::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 3);
+        let mut e = sample_event(5, "fp", "debug");
+        e.detail = full_detail();
+        store.insert(&e).unwrap();
+        let schema = |s: &TelemetryStore| -> i64 {
+            s.conn
+                .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = schema(&store);
+        drop(store);
+
+        let again = TelemetryStore::open(&path).unwrap();
+        assert_eq!(again.schema_version().unwrap(), 3);
+        assert_eq!(schema(&again), before);
+        assert_eq!(again.recent(5).unwrap()[0].event, e);
+
+        again
+            .conn
+            .execute_batch("PRAGMA user_version = 4;")
+            .unwrap();
+        drop(again);
+        let err = TelemetryStore::open(&path).err().unwrap();
+        assert!(
+            err.contains("telemetry database schema v4 is newer than supported v3"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_v3_migration_rolls_back() {
+    let tmp = TempDir::new("v3-rollback");
+    let path = tmp.0.join("old.sqlite");
+    let old = v2_database(&path);
+    old.execute_batch("ALTER TABLE routing_telemetry ADD COLUMN active_ms INTEGER;")
+        .unwrap();
+    drop(old);
+
+    assert!(TelemetryStore::open(&path).is_err());
+    let conn = Connection::open(&path).unwrap();
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    let added: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('routing_telemetry')
+             WHERE name = 'conversation_id'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(added, 0);
+}
+
+#[test]
+fn conversation_ids_are_hashed_and_old_json_still_reads() {
+    assert_eq!(
+        conversation_hash("chat-1"),
+        "094cca951685f288442db705e8dfc246c029a4de62267d3c00ff2ffc38c8a878"
+    );
+    assert_eq!(ctx_fill_pct(850, Some(1_000)), Some(85.0));
+    assert_eq!(ctx_fill_pct(850, None), None);
+    assert_eq!(ctx_fill_pct(850, Some(0)), None);
+
+    let e = sample_event(5, "fp", "debug");
+    let mut json = serde_json::to_value(&e).unwrap();
+    json.as_object_mut().unwrap().remove("detail");
+    assert_eq!(serde_json::from_value::<TelemetryEvent>(json).unwrap(), e);
+}
+
+#[test]
+fn a_correction_queued_right_after_an_insert_marks_only_that_row() {
+    let tmp = TempDir::new("v3-correct");
+    let path = tmp.0.join(DB_FILE);
+    let writer = AsyncTelemetryWriter::open(&path, None).unwrap();
+    assert!(writer.enqueue(turn_event(1, "a", 0, "m")));
+    assert!(writer.enqueue(turn_event(2, "a", 1, "m")));
+    assert!(writer.enqueue(turn_event(3, "b", 0, "m")));
+    assert!(writer.mark_correction(conversation_hash("a")));
+    assert!(writer.enqueue(turn_event(4, "a", 2, "m")));
+    assert!(writer.flush());
+
+    let rows = TelemetryStore::open(&path).unwrap().turns_since(0).unwrap();
+    let marks: Vec<_> = rows
+        .iter()
+        .map(|r| (r.event.detail.user_correction, r.event.detail.turn_success))
+        .collect();
+    let fine = (Some(false), Some(true));
+    assert_eq!(marks, vec![fine, (Some(true), Some(false)), fine, fine]);
+}
+
+#[test]
+fn a_full_queue_drops_a_correction_without_blocking() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let writer = AsyncTelemetryWriter {
+        tx,
+        dropped: Arc::new(AtomicU64::new(0)),
+        worker: None,
+    };
+    assert!(writer.enqueue(turn_event(1, "a", 0, "m")));
+    assert!(!writer.mark_correction(conversation_hash("a")));
+    assert!(!writer.enqueue(turn_event(2, "a", 1, "m")));
+    assert_eq!(writer.dropped(), 2);
+    drop(rx);
+}
+
+#[test]
+fn settling_a_turn_touches_only_its_rows() {
+    let mut store = TelemetryStore::open_in_memory().unwrap();
+    let mut online = turn_event(4, "a", 1, "cloud");
+    online.route_target = RouteTarget::Frontier;
+    for e in [
+        turn_event(1, "a", 0, "m"),
+        turn_event(2, "a", 1, "m"),
+        turn_event(3, "a", 1, "m"),
+        online,
+    ] {
+        store.insert(&e).unwrap();
+    }
+    store
+        .settle_turn(&TurnSettle {
+            conversation_id: conversation_hash("a"),
+            turn_index: 1,
+            struck_out: true,
+            test_or_lint_passed: Some(false),
+            loop_detected: true,
+        })
+        .unwrap();
+    let seen: Vec<_> = store
+        .turns_since(0)
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            let d = r.event.detail;
+            (d.turn_success, d.test_or_lint_passed, d.loop_detected)
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (Some(true), None, None),
+            (Some(false), None, None),
+            (Some(false), None, None),
+            (Some(true), Some(false), Some(true)),
+        ]
+    );
+}
+
+#[test]
+fn v3_rows_are_pruned_forgotten_and_tuned_beside_old_ones() {
+    let tmp = TempDir::new("v3-keep");
+    let path = tmp.0.join(DB_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let old = v2_database(&path);
+    old.execute_batch(
+        "UPDATE routing_telemetry SET task_class = 'chat:default', auto_escalated = 1;",
+    )
+    .unwrap();
+    drop(old);
+    let store = TelemetryStore::open(&path).unwrap();
+    for i in 0..8 {
+        let mut e = turn_event(100 + i, "a", i as u32, "m");
+        e.auto_escalated = true;
+        store.insert(&e).unwrap();
+    }
+    let p = plan(HardwareTier::Tier2, "fp", Some(50.0));
+    let outcome = run_tuner_if_due(
+        &store,
+        &tmp.0.join(THRESHOLDS_FILE),
+        &p,
+        &TunerConfig::default(),
+        50_000,
+        true,
+    )
+    .unwrap()
+    .expect("two old and eight new rows are enough to tune");
+    assert_eq!(outcome.thresholds.effective("chat:default"), 70);
+
+    assert_eq!(store.prune(1_000, 895, 100).unwrap().expired_deleted, 7);
+    assert_eq!(store.turns_since(0).unwrap().len(), 3);
+    drop(store);
+    forget_learned(&tmp.0).unwrap();
+    assert_eq!(TelemetryStore::open(&path).unwrap().count().unwrap(), 0);
+}
+
+#[test]
+fn the_report_counts_turns_per_conversation_inside_its_window() {
+    let store = TelemetryStore::open_in_memory().unwrap();
+    let day = 86_400_000;
+    let now = 30 * day;
+    let at = (now - day) as i64;
+    store
+        .insert(&turn_event((now - 8 * day) as i64, "a", 0, "x"))
+        .unwrap();
+    store.insert(&sample_event(at, "fp", "debug")).unwrap();
+    let online = |index, reason: &str| {
+        let mut e = turn_event(at, "a", index, "cloud");
+        e.route_target = RouteTarget::Frontier;
+        e.detail.fallback_reason = Some(reason.into());
+        e
+    };
+    let mut first = turn_event(at, "a", 1, "x");
+    first.detail.routed_model = Some("local:small".into());
+    first.detail.swap_cost_ms = Some(500);
+    let mut heavy = turn_event(at, "a", 3, "x");
+    heavy.detail.routed_model = Some("y".into());
+    heavy.detail.under_powered = Some(true);
+    let mut held = turn_event(at, "a", 5, "x");
+    held.detail.served_model = None;
+    held.detail.turn_success = Some(false);
+    let mut other = turn_event(at, "b", 0, "y");
+    other.detail.under_powered = Some(false);
+    for e in [
+        first,
+        turn_event(at, "a", 1, "x"),
+        other,
+        online(2, "beyond_local"),
+        heavy,
+        online(4, USER_CHOICE),
+        held,
+        online(6, "stage2:difficulty"),
+    ] {
+        store.insert(&e).unwrap();
+    }
+    let rate = |count, of| Rate { count, of };
+    assert_eq!(
+        store.report(now, REPORT_DAYS).unwrap(),
+        RouteReport {
+            conversations: 2,
+            turns: 7,
+            switch_rate: rate(3, 7),
+            bounce_rate: rate(2, 7),
+            fallback_rate: rate(2, 6),
+            fallback_reasons: BTreeMap::from([
+                ("beyond_local".to_string(), 1),
+                ("stage2:difficulty".to_string(), 1),
+            ]),
+            coded_fallbacks: rate(1, 2),
+            under_powered_rate: rate(1, 2),
+            mismatch_rate: rate(1, 6),
+            swap_time_share: rate(500, 8_000),
+            success_rate: rate(6, 7),
+        }
+    );
+    assert_eq!(
+        fallback_code(["ask:debug", "fallback:hardware_busy"]),
+        Some("hardware_busy")
+    );
+    assert_eq!(fallback_code(["stage2:context"]), None);
 }

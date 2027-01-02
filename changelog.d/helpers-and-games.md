@@ -1,0 +1,5 @@
+- PC helpers: "Sleep when idle" waits while an agent task or a model, engine or update download is running.
+- Game watcher: finished Counter-Strike 2 and Dota 2 matches World of Warcraft keys and boss pulls, and Path of Exile, Elite Dangerous, Minecraft and Rocket League sessions post recaps to Pulse, and the daily rhythm counts when games were last played.
+- Mods: Minecraft offers only files for your mod loader and game version, and shows both on each file.
+- Mods: Skyrim, Fallout 4 and Starfield plugins are turned on when installed and taken back out on uninstall.
+- Mods: newer Nexus Mods files are named readably in chat and when a download is missing.

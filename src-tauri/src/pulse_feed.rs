@@ -44,6 +44,8 @@ const DECODE_MAX_PX: u32 = 8192;
 const DECODE_MAX_ALLOC: u64 = 128 * 1024 * 1024;
 /// The image cache is cleaned at most this often.
 const PRUNE_EVERY_MS: u64 = 24 * 3_600_000;
+/// Digests are checked this often, with or without a model client.
+const DIGESTS_EVERY_MS: u64 = 15 * 60_000;
 /// Most images [`fill_images`] downloads in one tick.
 const FILL_PER_TICK: usize = 6;
 /// Only cards posted this recently get their images downloaded later.
@@ -72,6 +74,8 @@ static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
 const WAKE_DEBOUNCE_MS: u64 = 5_000;
 /// When this process last cleaned the image cache (0: not yet).
 static LAST_PRUNE_MS: AtomicU64 = AtomicU64::new(0);
+/// When this process last checked the digests (0: not yet).
+static LAST_DIGESTS_MS: AtomicU64 = AtomicU64::new(0);
 /// Makes each image temp file name unique within this process.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Held while [`fit_image`] decodes, so at most one full-size image is live.
@@ -1173,7 +1177,8 @@ fn ask_with_effort(
 }
 
 /// The background clock: checks every minute (or when woken) and runs the
-/// writer when it is due. Skips without a sign-in or with Pulse off.
+/// writer when it is due. The writer skips without a sign-in; digests run
+/// either way. Nothing runs with Pulse off.
 pub fn start(
     config_dir: PathBuf,
     client: impl Fn() -> Result<(Box<dyn ModelClient>, String), String> + Send + 'static,
@@ -1181,7 +1186,7 @@ pub fn start(
     std::thread::spawn(move || {
         let mut just_opened = true;
         loop {
-            tick(&config_dir, &client, just_opened);
+            tick(&config_dir, &client, just_opened, nyx_core::now_ms());
             just_opened = false;
             let (flag, cv) = &WAKE;
             let woke = flag.lock().unwrap_or_else(|e| e.into_inner());
@@ -1197,40 +1202,67 @@ fn tick(
     config_dir: &Path,
     client: &impl Fn() -> Result<(Box<dyn ModelClient>, String), String>,
     just_opened: bool,
+    now: u64,
 ) {
     if !crate::capabilities::current().pulse {
         return;
     }
-    let now = nyx_core::now_ms();
     if now.saturating_sub(LAST_PRUNE_MS.load(Ordering::Relaxed)) >= PRUNE_EVERY_MS {
         LAST_PRUNE_MS.store(now, Ordering::Relaxed);
         prune_images(config_dir, now);
     }
+    post_recovered(config_dir, now);
     fill_images(config_dir, net().as_ref(), now);
     let state = state(config_dir);
     let quiet = quiet_now(config_dir, &state, now);
     crate::pulse_weather::tick(config_dir, now, just_opened, quiet);
     #[cfg(desktop)]
     crate::pulse_models::discovery::tick(config_dir, now, quiet);
-    if !pw::writer_due(&state, now, just_opened, quiet) {
+    let writer = if pw::writer_due(&state, now, just_opened, quiet) {
+        client().ok()
+    } else {
+        None
+    };
+    let last = LAST_DIGESTS_MS.load(Ordering::Relaxed);
+    let digests = writer.is_some()
+        || ((last > now || ps::check_due(last, now, DIGESTS_EVERY_MS, just_opened))
+            && crate::pulse_digests::ready(config_dir, now));
+    if !digests {
         return;
     }
-    let Ok((client, model)) = client() else {
-        return;
-    };
     one_run(|| {
-        let games = played_games(config_dir, nyx_core::steam::detect_root().as_deref());
-        let _ = run_once_with_games(
-            config_dir,
-            &model,
-            client.as_ref(),
-            net().as_ref(),
-            &games,
-            now,
-        );
-        let _ = run_ideas(config_dir, &model, client.as_ref(), now);
+        if let Some((client, model)) = writer {
+            let games = played_games(config_dir, nyx_core::steam::detect_root().as_deref());
+            let _ = run_once_with_games(
+                config_dir,
+                &model,
+                client.as_ref(),
+                net().as_ref(),
+                &games,
+                now,
+            );
+            let _ = run_ideas(config_dir, &model, client.as_ref(), now);
+        }
+        LAST_DIGESTS_MS.store(now, Ordering::Relaxed);
         let _ = crate::pulse_digests::run_due(config_dir, now);
     });
+    post_recovered(config_dir, now);
+}
+
+/// One card per store in `config_dir` that would not load and was moved
+/// aside. Notes for files elsewhere, or for a copy already gone (a scratch
+/// folder), are dropped. A note the feed can't take yet waits for the next
+/// tick.
+fn post_recovered(config_dir: &Path, now_ms: u64) {
+    for r in nyx_core::recovered::drain() {
+        if !r.path.starts_with(config_dir) || !r.aside.exists() {
+            continue;
+        }
+        let card = nyx_core::recovered_card(&r, now_ms);
+        if crate::pulse::add_post(config_dir, card).is_err() {
+            nyx_core::recovered::note(&r.path, &r.aside, r.restored);
+        }
+    }
 }
 
 /// Runs `run` unless a run is already going. The flag clears even when `run`
@@ -1547,6 +1579,122 @@ mod tests {
     }
 
     const NOW: u64 = 1_800_000_000_000;
+    /// Wednesday 2026-11-11 08:00 UTC.
+    const WED_8AM: u64 = 1_794_384_000_000;
+
+    fn no_client() -> Result<(Box<dyn ModelClient>, String), String> {
+        Err("Sign in to Grok.".into())
+    }
+
+    fn briefs(config: &Path) -> Vec<nyx_core::UpdateCard> {
+        crate::pulse::cards(config)
+            .expect("cards")
+            .into_iter()
+            .filter(|c| c.source_id.starts_with("day-brief:"))
+            .collect()
+    }
+
+    #[test]
+    fn digests_post_without_a_model_client() {
+        let d = dirs("no-client");
+        note_offset_min(&d.config, 0).expect("clock");
+        let mut seed = nyx_core::automation_done_card(
+            "backup:weekly",
+            "Weekly backup finished",
+            "Saved 12 GB.",
+            WED_8AM - 60_000,
+        );
+        seed.source_id = "backup:weekly".into();
+        store(&d.config, &[seed]);
+
+        tick(&d.config, &no_client, true, WED_8AM);
+        let posted = briefs(&d.config);
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].title, "Start my day");
+        let details = posted[0].details.clone().unwrap_or_default();
+        assert!(details.contains("Weekly backup finished"), "{details}");
+        assert_eq!(state(&d.config).last_run_ms, 0, "the writer stays due");
+    }
+
+    #[test]
+    fn digests_keep_their_own_clock_and_quiet_hours() {
+        let d = dirs("digest-clock");
+        note_offset_min(&d.config, 0).expect("clock");
+        std::fs::write(
+            d.config.join(crate::settings::FILE),
+            r#"{"behavior":{"quietStart":"01:00","quietEnd":"06:00"}}"#,
+        )
+        .expect("shell.json");
+        tick(&d.config, &no_client, true, WED_8AM - 5 * 3_600_000);
+        assert!(crate::pulse::cards(&d.config).expect("cards").is_empty());
+
+        // Another app holds the lease: the check waits for the next tick.
+        let lease = nyx_core::scheduler_lease::SchedulerLease {
+            owner: nyx_core::scheduler_lease::LeaseOwner::Cabin,
+            pid: 1,
+            beat_ms: WED_8AM - 60_000,
+        };
+        nyx_core::scheduler_lease::write_lease(&d.config, &lease).expect("lease");
+        tick(&d.config, &no_client, false, WED_8AM - 60_000);
+        assert!(briefs(&d.config).is_empty());
+        std::fs::remove_file(nyx_core::scheduler_lease::lease_path(&d.config)).expect("lease");
+
+        // The writer ran a minute ago, so only the digest clock is due.
+        with_state(&d.config, |s| s.last_run_ms = WED_8AM - 60_000).expect("state");
+        tick(&d.config, &no_client, false, WED_8AM);
+        assert_eq!(briefs(&d.config).len(), 1);
+
+        let forget = || {
+            store(&d.config, &[]);
+            std::fs::remove_file(d.config.join(nyx_core::day_brief::FILE_NAME)).expect("day");
+        };
+        forget();
+        tick(&d.config, &no_client, false, WED_8AM + 60_000);
+        assert!(briefs(&d.config).is_empty(), "not due a minute later");
+        tick(&d.config, &no_client, false, WED_8AM + 15 * 60_000);
+        assert_eq!(briefs(&d.config).len(), 1);
+    }
+
+    #[test]
+    fn a_set_aside_file_gets_one_card() {
+        let d = dirs("recovered");
+        note_offset_min(&d.config, 0).expect("clock");
+        let hub = d.config.join("hub-state.json");
+        std::fs::write(&hub, "{not json").expect("hub state");
+        assert!(nyx_core::load_hub_state(&hub).is_none());
+        let aside = std::fs::read_dir(&d.config)
+            .expect("dir")
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().contains("hub-state.json.corrupt-"))
+            .expect("kept copy");
+        let other = dirs("recovered-elsewhere");
+        let elsewhere = other.config.join("app.json");
+        std::fs::write(&elsewhere, "{not json").expect("other file");
+        nyx_core::recovered::quarantine(&elsewhere, nyx_core::recovered::RESTORED_DEFAULTS)
+            .expect("moved");
+        let scratch = d.config.join("amr-trial-1").join("note.md");
+        nyx_core::recovered::note(&scratch, &scratch, nyx_core::recovered::LEFT_OUT);
+
+        tick(&d.config, &no_client, true, WED_8AM);
+        tick(&d.config, &no_client, false, WED_8AM + 60_000);
+        let page = crate::pulse::load(&d.config, None, WED_8AM + 60_000).expect("page");
+        let shown: Vec<_> = page
+            .feed
+            .iter()
+            .filter(|p| p.title.ends_with("was unreadable"))
+            .collect();
+        assert_eq!(shown.len(), 1, "{:?}", page.feed);
+        assert_eq!(shown[0].title, "Hub pairing file was unreadable");
+        assert_eq!(shown[0].source, "Recovered file");
+        assert_eq!(
+            shown[0].summary,
+            format!(
+                "Restored defaults, kept a copy at {}.",
+                nyx_core::recovered::home_short(&aside)
+            )
+        );
+    }
 
     /// Replies in order; records each request's text.
     struct Script {

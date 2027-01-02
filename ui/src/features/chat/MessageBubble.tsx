@@ -8,6 +8,7 @@ import { displayText } from "../../md";
 import { splitSources } from "../../replySources";
 import { SourceChips } from "../../SourceChips";
 import { Loading } from "../loading/Loading";
+import { LongReplyToggle } from "./LongReply";
 
 const MessageActionBar = lazy(() =>
   import("./EmojiPicker").then((m) => ({ default: m.MessageActionBar })),
@@ -205,14 +206,18 @@ export const AssistantBubble = memo(function AssistantBubble({
 }) {
   "use memo";
   const longPress = useLongPressReveal();
+  const [expanded, setExpanded] = useState(false);
   const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
   if (!streaming && !text.trim() && (!unverified || unverified.length === 0)) {
     return null;
   }
-  // Capped like the cabin's bubble, so a runaway stream can't stall the page.
-  const shown = displayText(text);
   // A list is only trailing once the reply stops, so it splits after the stream.
-  const split = streaming ? null : splitSources(shown);
+  const split = streaming ? null : splitSources(text);
+  const body = split ? split.answer : text;
+  // Capped so a runaway stream can't stall the page. Actions get the full text.
+  const capped = displayText(body);
+  const long = capped.length < body.length;
+  const shown = expanded ? body : capped;
   return (
     <div
       className={`msg-block assistant${highlighted ? " msg-jump-highlight" : ""}${longPress.open ? " actions-open" : ""}`}
@@ -242,27 +247,22 @@ export const AssistantBubble = memo(function AssistantBubble({
               <span>{unverified.join(", ")}</span>
             </div>
           )}
-          {split ? (
-            <>
-              {split.answer && <Markdown text={split.answer} />}
-              <SourceChips sources={split.sources} />
-            </>
-          ) : (
-            <Markdown text={shown} streaming={streaming} />
-          )}
+          {split ? shown && <Markdown text={shown} /> : <Markdown text={shown} streaming={streaming} />}
+          {long && <LongReplyToggle expanded={expanded} onToggle={() => setExpanded((was) => !was)} />}
+          {split && <SourceChips sources={split.sources} />}
           {onMenu && <MoreButton onMenu={onMenu} />}
         </div>
         {!streaming && msgId && onReply && onToggleReaction && (
           <Suspense fallback={<Loading />}>
             <MessageActionBar
               activeEmojis={activeEmojis}
-              onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
+              onReply={() => onReply({ id: msgId, role: "assistant", text })}
               onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-              onCopy={onCopy ? () => onCopy(msgId, shown) : undefined}
-              onCopyThoughts={onCopyThoughts ? () => onCopyThoughts(msgId, shown) : undefined}
+              onCopy={onCopy ? () => onCopy(msgId, text) : undefined}
+              onCopyThoughts={onCopyThoughts ? () => onCopyThoughts(msgId, text) : undefined}
               onRegenerate={
                 onRegenerate
-                  ? (direction) => onRegenerate(msgId, shown, direction)
+                  ? (direction) => onRegenerate(msgId, text, direction)
                   : undefined
               }
             />

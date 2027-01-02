@@ -232,7 +232,7 @@ describe("PrintLab", () => {
     expect(await screen.findByRole("status")).toHaveTextContent(
       "Split into 2 parts and 2 connectors. Saved in print-lab/splits/bar.",
     );
-    expect(api.printLabSplit).toHaveBeenCalledExactlyOnceWith("bar.stl");
+    expect(api.printLabSplit).toHaveBeenCalledExactlyOnceWith("bar.stl", [350, 350, 350]);
     expect(vi.mocked(api.printLabBlenderPreviews).mock.calls.length).toBeGreaterThan(previewCalls);
   });
 

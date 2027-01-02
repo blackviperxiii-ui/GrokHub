@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import fixtures from "./md.fixtures.json";
-import { codeTokens, displayText, mdBlocks, mdLines, mdLinkOk, mdSpans, TEXT_FILE_CAP } from "./md";
+import { codeTokens, displayText, mdBlocks, mdInnerSpans, mdLines, mdLinkOk, mdPlain, mdSpans, TEXT_FILE_CAP, type MdSpan } from "./md";
+
+type NestedSpan = MdSpan & { inner?: NestedSpan[] };
+
+function nested(spans: MdSpan[], depth = 0): NestedSpan[] {
+  return spans.map((span) => {
+    const inner = mdInnerSpans(span, depth);
+    return inner.length > 0 ? { ...span, inner: nested(inner, depth + 1) } : span;
+  });
+}
 
 // md.fixtures.json is the Rust parser's output (src-tauri/src/md_fixtures.rs),
 // so these fail when the port drifts from nyx_core::md.
@@ -13,7 +22,7 @@ describe("the TypeScript parser matches the core parser", () => {
   for (const [n, c] of fixtures.cases.entries()) {
     it(`blocks and spans, case ${n}: ${JSON.stringify(c.input).slice(0, 48)}`, () => {
       expect(mdBlocks(c.input)).toEqual(c.blocks);
-      expect(mdLines(c.input).map(mdSpans)).toEqual(c.spans);
+      expect(mdLines(c.input).map((line) => nested(mdSpans(line)))).toEqual(c.spans);
     });
   }
 
@@ -74,6 +83,18 @@ describe("md", () => {
       expect(mdLinkOk(bad)).toBe(false);
     }
     expect(mdSpans("[x](javascript:alert(1))")).toEqual([{ kind: "text", text: "[x](javascript:alert(1))" }]);
+  });
+
+  it("drops nested markers from plain text", () => {
+    expect(mdPlain("Run **`npm install`** now")).toBe("Run npm install now");
+    expect(mdPlain("**[docs](https://x.ai)**")).toBe("docs");
+    expect(mdPlain("[**docs**](https://x.ai)")).toBe("docs");
+    expect(mdPlain("***both***")).toBe("both");
+    expect(mdPlain("*see **this** here*")).toBe("see this here");
+    expect(mdPlain("**see *this***")).toBe("see this");
+    expect(mdSpans("**use `a**b` here**")).toEqual([{ kind: "bold", text: "use `a**b` here" }]);
+    expect(mdPlain("`**literal**`")).toBe("**literal**");
+    expect(mdPlain("https://x.ai/a*b*c")).toBe("https://x.ai/a*b*c");
   });
 
   it("caps a reply at TEXT_FILE_CAP bytes without splitting a character", () => {

@@ -171,7 +171,13 @@ pub(super) fn handle_empty_reply(
         if let Some(lint) = state.edit_verify.lint_banner() {
             banner = format!("{banner}\n\n{lint}");
         }
-        prepend_banner(history, on_event, last_assistant, banner, &mut state.overlap_prior);
+        prepend_banner(
+            history,
+            on_event,
+            last_assistant,
+            banner,
+            &mut state.overlap_prior,
+        );
         on_event(LoopEvent::Findings(
             crate::edit_verify::exhausted_findings_card(
                 &command,
@@ -222,7 +228,13 @@ pub(super) fn handle_empty_reply(
             Some(crate::route::refusal_retry::Plan::RetryLocal) => {
                 state.refusal_retried = true;
                 crate::route::refusal_retry::hold(input.conversation_id);
-                drop_refused_draft(history, state.step_start, on_event, last_assistant, &mut state.overlap_prior);
+                drop_refused_draft(
+                    history,
+                    state.step_start,
+                    on_event,
+                    last_assistant,
+                    &mut state.overlap_prior,
+                );
                 return EmptyReplyOutcome::ContinueStep;
             }
             Some(crate::route::refusal_retry::Plan::NoLocal) => {
@@ -434,7 +446,12 @@ pub(super) fn handle_empty_reply(
                     if !state.unbacked_noted && kept.ran.iter().all(|r| r.ok) {
                         state.unbacked_noted = true;
                         crate::route::ladder::note_low_check();
-                        drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
+                        drop_failed_draft(
+                            history,
+                            on_event,
+                            last_assistant,
+                            &mut state.overlap_prior,
+                        );
                         history.push(cabin_note(crate::drive::UNBACKED_DONE_NOTE));
                         return EmptyReplyOutcome::ContinueStep;
                     }
@@ -499,7 +516,111 @@ pub(super) fn handle_empty_reply(
             }
         }
     }
-    if state.close_continued {
+    let mut honesty_replaced = false;
+    let can_retry = input.max_turns == 0 || state.turns < input.max_turns;
+    if input.depth == 0 && !drive_blocked {
+        let all_failed = crate::post_check::all_executed_tools_failed(&kept.ran);
+        let local_turn = on_local(input)
+            || state.step_on_device
+            || state
+                .step_model
+                .as_deref()
+                .is_some_and(crate::route::local::is_local);
+        // (c) Paraphrase / context-echo guard
+        let is_paraphrase = {
+            let ctx_blocks = turn_context_blocks(input.system, history, state.ask_at);
+            nyx_core::is_prompt_paraphrase(last_assistant, user_text, &ctx_blocks)
+        };
+        if is_paraphrase {
+            if !state.paraphrase_retried && can_retry {
+                state.paraphrase_retried = true;
+                if all_failed {
+                    state.all_failed_retried = true;
+                }
+                crate::route::ladder::note_low_check();
+                drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
+                let note = if all_failed {
+                    PARAPHRASE_ALL_FAILED_RETRY_NOTE
+                } else {
+                    PARAPHRASE_RETRY_NOTE
+                };
+                history.push(cabin_note(note));
+                return EmptyReplyOutcome::ContinueStep;
+            }
+            let replacement = if all_failed {
+                crate::post_check::all_failed_plain_reply(user_text, &kept.ran)
+            } else {
+                paraphrase_fallback_reply(user_text)
+            };
+            replace_reply(
+                history,
+                on_event,
+                last_assistant,
+                &mut state.overlap_prior,
+                replacement,
+            );
+            honesty_replaced = true;
+        }
+
+        // (b) All-tools-failed guard
+        if !honesty_replaced
+            && local_turn
+            && !state.heavy_skill_active
+            && all_failed
+            && !crate::post_check::reply_admits_tool_failure(last_assistant)
+        {
+            if !state.all_failed_retried && can_retry {
+                state.all_failed_retried = true;
+                crate::route::ladder::note_low_check();
+                drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
+                history.push(cabin_note(ALL_FAILED_RETRY_NOTE));
+                return EmptyReplyOutcome::ContinueStep;
+            }
+            let replacement = crate::post_check::all_failed_plain_reply(user_text, &kept.ran);
+            replace_reply(
+                history,
+                on_event,
+                last_assistant,
+                &mut state.overlap_prior,
+                replacement,
+            );
+            honesty_replaced = true;
+        }
+
+        // (d) Unbacked memory-claim guard
+        if !honesty_replaced {
+            if let Some(finding) =
+                crate::post_check::memory_claim(last_assistant, &kept.ran, kept.preference_saved)
+            {
+                if !state.memory_claim_retried && can_retry {
+                    state.memory_claim_retried = true;
+                    crate::route::ladder::note_low_check();
+                    drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
+                    history.push(cabin_note(&finding.detail));
+                    return EmptyReplyOutcome::ContinueStep;
+                }
+                let stripped = crate::post_check::strip_memory_claim_sentences(last_assistant);
+                let replacement = if !stripped.trim().is_empty() {
+                    stripped
+                } else if all_failed {
+                    honesty_replaced = true;
+                    crate::post_check::all_failed_plain_reply(user_text, &kept.ran)
+                } else {
+                    "Nothing was saved to memory this turn.".to_string()
+                };
+                replace_reply(
+                    history,
+                    on_event,
+                    last_assistant,
+                    &mut state.overlap_prior,
+                    replacement,
+                );
+            }
+        }
+    }
+    if honesty_replaced {
+        // Skip close_check / judge when we already replaced the reply with an honest fallback.
+    } else if state.close_continued {
         if !state.close_surfaced && crate::close_check::lists_still_open(input.conversation_id) {
             if let Some(body) = crate::close_check::steps_card(&state.close_steps) {
                 on_event(LoopEvent::Findings(body));
@@ -545,9 +666,12 @@ pub(super) fn handle_empty_reply(
     }
     if !state.stop_hook_active {
         let workspace_buf = state.workspace(input.workspace).to_path_buf();
-        if let Some(reason) =
-            crate::hooks::on_stop(input.conversation_id, workspace_buf.as_path(), "Stop", false)
-        {
+        if let Some(reason) = crate::hooks::on_stop(
+            input.conversation_id,
+            workspace_buf.as_path(),
+            "Stop",
+            false,
+        ) {
             state.stop_hook_active = true;
             drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
             history.push(cabin_note(&format!("Stop hook blocked the turn: {reason}")));
@@ -563,7 +687,7 @@ pub(super) fn handle_empty_reply(
     }
     // Last of the checks that can send the run back, so it grades the
     // answer that would go out.
-    if !state.judge_done {
+    if !state.judge_done && !honesty_replaced {
         if let Some(outcome) = run_judge(
             input,
             history,
@@ -601,7 +725,13 @@ pub(super) fn handle_empty_reply(
         .collect();
     if !unverified.is_empty() {
         let banner = unverified.join("\n");
-        prepend_banner(history, on_event, last_assistant, banner.clone(), &mut state.overlap_prior);
+        prepend_banner(
+            history,
+            on_event,
+            last_assistant,
+            banner.clone(),
+            &mut state.overlap_prior,
+        );
         if !last_assistant.trim_start().starts_with(&banner) {
             let trimmed = last_assistant.trim();
             final_reply = if trimmed.is_empty() {
@@ -668,7 +798,13 @@ pub(super) fn handle_empty_reply(
         }
         banners.extend(state.edit_verify.lint_banner());
         if !banners.is_empty() {
-            prepend_banner(history, on_event, &final_reply, banners.join("\n\n"), &mut state.overlap_prior);
+            prepend_banner(
+                history,
+                on_event,
+                &final_reply,
+                banners.join("\n\n"),
+                &mut state.overlap_prior,
+            );
         }
     }
     visible_stream::polish_final_assistant(
@@ -689,7 +825,14 @@ pub(super) fn handle_empty_reply(
             on_event,
         );
     }
-    if drive_blocked || unread_line {
+    if input.depth == 0 {
+        crate::voice_session::note_reply(
+            input.conversation_id,
+            &final_reply,
+            crate::post_check::came_up_empty(&final_reply, &kept.ran),
+        );
+    }
+    if drive_blocked || unread_line || honesty_replaced {
         state.completion_failed = true;
     }
     EmptyReplyOutcome::Finish(StopReason::EndTurn, state.stop_hook_active)
@@ -760,7 +903,13 @@ fn run_judge(
             state.judge_done = true;
             state.completion_failed = true;
             let banner = crate::judge::unmet_banner(&unmet, state.judge_rounds);
-            prepend_banner(history, on_event, last_assistant, banner, &mut state.overlap_prior);
+            prepend_banner(
+                history,
+                on_event,
+                last_assistant,
+                banner,
+                &mut state.overlap_prior,
+            );
             None
         }
         crate::judge::Verdict::Unmet(unmet) => {
@@ -1025,6 +1174,7 @@ fn note_check(
     cmd: &crate::edit_verify::VerifyCommand,
     out: &crate::tools::ToolOutput,
 ) {
+    crate::route::telemetry::note_check(!out.failed);
     ran.push(crate::post_check::Ran::new(
         "run_terminal_command",
         &serde_json::json!({ "command": cmd.command }).to_string(),
@@ -1270,3 +1420,87 @@ pub(super) fn attach_post_edit_lsp_diagnostics(
         history.push(cabin_note(&note));
     }
 }
+
+const PARAPHRASE_RETRY_NOTE: &str = "Your reply repeated or paraphrased background system or environment notes instead of answering the user's latest message. Answer the user's latest request directly in plain words.";
+const PARAPHRASE_ALL_FAILED_RETRY_NOTE: &str = "Your reply repeated or paraphrased background system or environment notes instead of answering the user's latest message, and every tool call this turn failed. Say plainly that the steps failed and what you were trying to do.";
+const ALL_FAILED_RETRY_NOTE: &str = "Every tool call you ran this turn failed. Do not give an unrelated answer or pretend it worked. Say plainly that the steps failed and what you were trying to do.";
+
+fn turn_context_blocks<'a>(
+    system: &'a str,
+    history: &'a [InputItem],
+    ask_at: usize,
+) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    if !system.trim().is_empty() {
+        blocks.push(system);
+    }
+    const INTERNAL_TAGS: &[&str] = &[
+        "<cabin-note>",
+        "<standing_rules>",
+        "<memory-context>",
+        "<learned-context>",
+        "<background-notice>",
+    ];
+    for (idx, item) in history.iter().enumerate() {
+        let InputItem::Message { role, content } = item else {
+            continue;
+        };
+        if role != "user" {
+            continue;
+        }
+        for part in content {
+            let ContentPart::InputText(text) = part else {
+                continue;
+            };
+            if idx >= ask_at {
+                if let Some((volatile, _)) = crate::prefix_cache::split_user_turn(text) {
+                    if !volatile.trim().is_empty() {
+                        blocks.push(volatile);
+                    }
+                }
+            }
+            let trimmed = text.trim_start();
+            if INTERNAL_TAGS.iter().any(|tag| trimmed.starts_with(tag)) {
+                blocks.push(text.as_str());
+            }
+        }
+    }
+    blocks
+}
+
+fn paraphrase_fallback_reply(user_text: &str) -> String {
+    let ask: String = user_text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect();
+    if ask.is_empty() {
+        "I couldn't put together a direct answer yet. Tell me if you'd like me to try again or take a different approach.".to_string()
+    } else {
+        format!(
+            "I couldn't put together a direct answer for \"{ask}\" yet. Tell me if you'd like me to try again or take a different approach."
+        )
+    }
+}
+
+fn replace_reply(
+    history: &mut Vec<InputItem>,
+    on_event: &mut dyn FnMut(LoopEvent),
+    last_assistant: &mut String,
+    overlap_prior: &mut Option<String>,
+    replacement: String,
+) {
+    drop_failed_draft(history, on_event, last_assistant, overlap_prior);
+    on_event(LoopEvent::Text(replacement.clone()));
+    history.push(InputItem::Message {
+        role: "assistant".into(),
+        content: vec![ContentPart::InputText(replacement.clone())],
+    });
+    *last_assistant = replacement;
+}
+
+#[cfg(test)]
+#[path = "finalize_honesty_tests.rs"]
+mod finalize_honesty_tests;

@@ -1,7 +1,7 @@
 //! `/learn <source>`: gather a URL, folder, PDF, or chat into a skill draft,
 //! Confirm in chat, then save through the scanner and ChangeLedger.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use nyx_agent::harness::Origin;
@@ -43,9 +43,12 @@ fn keep(draft: LearnDraft, reason: String) -> u64 {
 const GONE: &str = "That skill draft is gone. Send /learn again.";
 
 /// Run `/learn` skill sources (not reflect). Returns a Confirm or Notice.
+/// `anywhere`: a path may lie outside `workspace`, as one typed on this
+/// computer may.
 pub fn run(
     config_dir: &Path,
     workspace: &Path,
+    anywhere: bool,
     chat_id: Option<&str>,
     rest: &str,
 ) -> Result<Effect, String> {
@@ -53,18 +56,19 @@ pub fn run(
     match source {
         LearnSource::Reflect => Err("internal: reflect belongs to Op::Learn".into()),
         LearnSource::Save(n) => save(config_dir, n),
-        other => offer(config_dir, workspace, chat_id, other),
+        other => offer(config_dir, workspace, anywhere, chat_id, other),
     }
 }
 
 fn offer(
     config_dir: &Path,
     workspace: &Path,
+    anywhere: bool,
     chat_id: Option<&str>,
     source: LearnSource,
 ) -> Result<Effect, String> {
     let origin = origin_for(&source).to_string();
-    let (title, body) = gather(config_dir, workspace, chat_id, &source)?;
+    let (title, body) = gather(config_dir, workspace, anywhere, chat_id, &source)?;
     let draft = draft_from_gathered(&title, &body, &origin)?;
     let slash = draft.skill.slash.clone();
     let name = draft.skill.name.clone();
@@ -127,6 +131,7 @@ fn save(config_dir: &Path, n: u64) -> Result<Effect, String> {
 fn gather(
     config_dir: &Path,
     workspace: &Path,
+    anywhere: bool,
     chat_id: Option<&str>,
     source: &LearnSource,
 ) -> Result<(String, String), String> {
@@ -160,6 +165,14 @@ fn gather(
                 .to_string();
             Ok((title, text))
         }
+        LearnSource::Path(raw) if anywhere => {
+            let home = nyx_core::paths::user_home();
+            let path = typed_path(workspace, home.as_deref(), &raw.to_string_lossy());
+            let cant = |e: std::io::Error| format!("Can't read {}: {e}", path.display());
+            // Resolved, so `.` and `..` still name the folder.
+            let real = path.canonicalize().map_err(cant)?;
+            nyx_core::gather_path_text(&real).map_err(cant)
+        }
         LearnSource::Path(raw) => {
             let confined = nyx_agent::confine_workspace(workspace, &raw.to_string_lossy())?;
             let (title, body) = nyx_core::gather_path_text(&confined).map_err(|e| e.to_string())?;
@@ -169,10 +182,34 @@ fn gather(
     }
 }
 
+/// A path as typed: quotes around it dropped, `~` in the home folder, and a
+/// relative one in `workspace`.
+fn typed_path(workspace: &Path, home: Option<&Path>, raw: &str) -> PathBuf {
+    let raw = raw.trim();
+    let raw = ['"', '\'']
+        .iter()
+        .find_map(|q| raw.strip_prefix(*q)?.strip_suffix(*q))
+        .unwrap_or(raw);
+    match (Path::new(raw).strip_prefix("~"), home) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => workspace.join(raw),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nyx_core::SkillMd;
+
+    #[test]
+    fn a_typed_path_starts_at_home_or_in_the_workspace() {
+        let (ws, home) = (Path::new("/work"), Path::new("/home/user"));
+        let at = |raw| typed_path(ws, Some(home), raw);
+        assert_eq!(at("~/notes/a.md"), Path::new("/home/user/notes/a.md"));
+        assert_eq!(at("'my notes'"), Path::new("/work/my notes"));
+        assert_eq!(at("~notes"), Path::new("/work/~notes"));
+        assert_eq!(at("/srv/docs"), Path::new("/srv/docs"));
+    }
 
     #[test]
     fn only_newest_drafts_wait_for_yes() {

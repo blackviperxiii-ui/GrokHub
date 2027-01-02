@@ -26,6 +26,14 @@ impl Window {
         }
     }
 
+    /// [`Self::new`] for a launch whose context measured prefill grew to
+    /// `grown`: the chat may use that much past the tier's ceiling.
+    pub(crate) fn granted(tier: Tier, n_ctx: u64, fixed: u64, grown: u64) -> Self {
+        let mut w = Self::new(tier, n_ctx, fixed);
+        w.tokens = w.tokens.max(n_ctx.min(grown));
+        w
+    }
+
     pub(crate) fn limit(&self) -> u64 {
         let at = self.tokens * u64::from(self.tier.compact_at_pct()) / 100;
         // Past this the window fit starts dropping older turns.
@@ -172,7 +180,12 @@ pub(crate) fn note(id: &str, tier: Tier, n_ctx: u64, fitted: &ResponsesRequest) 
         call_timeout: None,
         text_format: None,
     };
-    let mut next = Window::new(tier, n_ctx, crate::route::local_fit::request_tokens(&head));
+    let mut next = Window::granted(
+        tier,
+        n_ctx,
+        crate::route::local_fit::request_tokens(&head),
+        crate::route::local_autoconfig::grown_ctx_now(),
+    );
     super::with_session(id, |s| {
         if let Some(prev) = s.window.filter(|p| p.tokens == next.tokens) {
             next.floor = prev.floor;
@@ -267,6 +280,21 @@ mod tests {
             });
         }
         h
+    }
+
+    #[test]
+    fn a_grown_context_is_used_past_the_tier_ceiling() {
+        assert_eq!(Window::granted(Tier::T0, 32_768, 500, 0).tokens, 8_192);
+        let w = Window::granted(Tier::T0, 32_768, 500, 32_768);
+        assert_eq!((w.tokens, w.limit()), (32_768, 22_937));
+        assert_eq!(
+            Window::granted(Tier::T1, 65_536, 500, 16_384).tokens,
+            32_768
+        );
+        assert_eq!(
+            Window::granted(Tier::T0, 16_384, 500, 32_768).tokens,
+            16_384
+        );
     }
 
     #[test]

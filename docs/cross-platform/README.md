@@ -460,8 +460,9 @@ described in [the archive](../archive/code-tab.md).
   of a branch protected in Settings → Code; a force-push; deleting a branch;
   a Ship push, or the agent's `git push origin HEAD`, from a detached HEAD;
   a push with no `origin` remote; and the agent
-  merging a pull request or merging into a protected branch
-  (`crates/nyx-code/src/chat_merge.rs`). A host other than GitHub is refused
+  merging a pull request or merging another branch into a protected one
+  (`crates/nyx-code/src/chat_merge.rs`). Updating a protected branch from its
+  own upstream runs, and so does bringing in a helper's work. A host other than GitHub is refused
   until it is turned on. A PR opens on GitHub only.
 - Git hooks do not run on the app's own push, commit and new-branch calls
   (`nyx_core::git_cmd`). A rejected push is reported, never retried.

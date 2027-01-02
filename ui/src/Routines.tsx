@@ -17,6 +17,7 @@ import { ConfirmRow } from "./ui";
 import { ago } from "./ago";
 import { errorText } from "./errorText";
 import { startPoll } from "./features/poll/startPoll";
+import { RemoteJobs } from "./features/remote-jobs/RemoteJobs";
 import { SyncConflictBadge } from "./features/sync/SyncConflictBadge";
 import { findConflictForItem, useSyncConflicts } from "./features/sync/useSyncConflicts";
 import "./features/workboard/Workboard.css";
@@ -76,7 +77,7 @@ export function runsOnLine(row: RoutineRow): string | null {
  * `active`: the Automations tab is showing. It loads on each visit and polls
  * only while active and the window is visible. */
 export function Routines({ active = true }: { active?: boolean } = {}) {
-  const [rows, setRows] = useState<RoutineRow[] | null>(null);
+  const [allRows, setRows] = useState<RoutineRow[] | null>(null);
   const [hidden, setHidden] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -233,7 +234,9 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
     setAsking(next);
   }
 
-  if (hidden || (rows === null && !loadError)) return null;
+  if (hidden || (allRows === null && !loadError)) return null;
+  const rows = allRows && allRows.filter((row) => !row.remoteKind);
+  const remoteRows = (allRows ?? []).filter((row) => row.remoteKind);
 
   return (
     <section className="routines" aria-label="Routines">
@@ -462,6 +465,7 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
           );
         })}
       </ul>
+      <RemoteJobs rows={remoteRows} />
     </section>
   );
 }

@@ -1,0 +1,17 @@
+.remote-jobs {
+  margin-top: 24px;
+  min-width: 0;
+}
+
+.remote-jobs .card-title,
+.remote-jobs-about {
+  overflow-wrap: anywhere;
+}
+
+.remote-jobs-about {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+}

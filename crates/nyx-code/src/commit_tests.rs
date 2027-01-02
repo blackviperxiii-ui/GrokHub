@@ -392,15 +392,12 @@ fn a_folder_that_is_no_repository_is_one_sentence_and_no_checks() {
 #[test]
 fn a_program_named_in_the_repositorys_own_config_stops_the_read() {
     let fx = ready("sshcommand");
-    git(
-        &fx.project,
-        &["config", "core.sshCommand", "ssh -i /home/user/key"],
-    );
+    git(&fx.project, &["config", "core.gitProxy", "proxy"]);
     assert_eq!(
         status(&fx),
         ShipStatus {
             blocked: vec![
-                "This repository's own git config sets core.sshcommand; commit from your terminal."
+                "This repository's own git config sets core.gitproxy; commit from your terminal."
                     .into()
             ],
             checks: None,
@@ -580,6 +577,11 @@ fn with_no_default_branch_on_record_only_a_branch_the_app_made_takes_a_commit() 
     git(
         &fx.project,
         &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
+    git(&fx.project, &["branch", "-m", "main", "trunk"]);
+    git(
+        &fx.project,
+        &["update-ref", "-d", "refs/remotes/origin/main"],
     );
     let got = status(&fx);
     assert_eq!(
@@ -1507,7 +1509,7 @@ fn a_shape_hit_the_person_allowed_is_named_in_the_confirm_and_stays_allowed_in_t
 }
 
 #[test]
-fn a_secrets_file_a_held_secret_and_a_shape_hit_in_a_session_commit_are_never_allowed() {
+fn a_secrets_file_a_held_secret_and_a_tree_key_for_a_session_commit_are_never_allowed() {
     let fx = fixture("never-allowed");
     write(&fx, ".env", "PORT=3000\n");
     reviewed(&fx, 0);
@@ -1659,4 +1661,188 @@ fn the_committed_message_is_the_one_the_confirm_names() {
         "Fix it\n\nWhy it was wrong."
     );
     assert_eq!(git(&fx.project, &["log", "-1", "--format=%s"]), "Fix it");
+}
+
+/// A review of the change since `base`, as the review helper records it.
+fn reviewed_from(fx: &Fixture, base: &str) {
+    let snap = ship_tree::snapshot(&fx.project).unwrap();
+    let commits = ship_tree::commits_since(&snap.top, base, &snap.head).unwrap();
+    let review = Review {
+        project: snap.top.to_string_lossy().into_owned(),
+        base: base.to_string(),
+        head: snap.head.clone(),
+        commits: commits.into_iter().map(|commit| commit.sha).collect(),
+        tree: snap.tree.clone(),
+        at_ms: REVIEWED_AT,
+        plan_given: true,
+        body: "Findings from this run\n\n- Info: README:1 nothing needs fixing".into(),
+        blockers: 0,
+        cut: false,
+        waived: Vec::new(),
+    };
+    record(fx, "review.json", &serde_json::to_string(&review).unwrap());
+}
+
+#[test]
+fn a_rebase_onto_a_rewritten_upstream_starts_again_where_the_branch_leaves_it() {
+    let fx = bare_fixture("rebased");
+    write(&fx, "up.txt", "one\n");
+    let old = commit(&fx, "up.txt", "upstream one");
+    git(
+        &fx.project,
+        &["update-ref", "refs/remotes/origin/main", &old],
+    );
+    git(&fx.project, &["switch", "-c", "work/one"]);
+    begin(&fx);
+    write(&fx, "mine.txt", "mine\n");
+    commit(&fx, "mine.txt", "mine");
+
+    // Upstream replaced its commit and added another.
+    git(&fx.project, &["switch", "main"]);
+    write(&fx, "up.txt", "rewritten\n");
+    git(&fx.project, &["commit", "-a", "--amend", "-m", "rewritten"]);
+    write(&fx, "up2.txt", "two\n");
+    let upstream = commit(&fx, "up2.txt", "upstream two");
+    git(
+        &fx.project,
+        &["update-ref", "refs/remotes/origin/main", &upstream],
+    );
+    git(&fx.project, &["rebase", "--onto", "main", &old, "work/one"]);
+    let mine = head(&fx);
+    write(&fx, "src/a.txt", "one\n");
+    reviewed_from(&fx, &upstream);
+
+    let got = status(&fx);
+    assert_eq!(got.blocked, Vec::<String>::new());
+    let plan = got.commit.expect("a plan");
+    assert_eq!(
+        plan.commits,
+        [CommitRow {
+            sha: mine,
+            subject: "mine".into()
+        }]
+    );
+    let confirm = plan.confirm.expect("a confirm");
+    assert!(
+        confirm.ends_with(", 1 earlier commit, no tests run"),
+        "{confirm}"
+    );
+    commit_of(&fx, &Draft::default(), true, Some(&confirm)).unwrap();
+    assert_eq!(shipped(&fx).expect("a record").base, upstream);
+    let _config = ConfigGuard::set(&fx.cfg);
+    assert_eq!(
+        review::base_for(&fx.session).unwrap().expect("a base").head,
+        upstream
+    );
+}
+
+#[test]
+fn more_than_200_commits_pulled_from_upstream_do_not_count() {
+    let fx = fixture("pulled");
+    let mut stream = String::new();
+    for n in 1..=201 {
+        let subject = format!("c{n}");
+        stream.push_str(&format!(
+            "commit refs/remotes/origin/main\ncommitter t <t@example.com> 1700000000 +0000\n\
+             data {}\n{subject}\n",
+            subject.len()
+        ));
+        if n == 1 {
+            stream.push_str(&format!("from {}\n", head(&fx)));
+        }
+    }
+    git_in(&fx.project, &["fast-import", "--quiet"], &stream);
+    git(&fx.project, &["merge", "--ff-only", "origin/main"]);
+    let upstream = head(&fx);
+    write(&fx, "src/a.txt", "one\n");
+    reviewed_from(&fx, &upstream);
+    let confirm = confirm_of(&fx, &Draft::default());
+    assert!(
+        confirm.ends_with("\"Change made in this session\", no tests run"),
+        "{confirm}"
+    );
+}
+
+#[test]
+fn with_no_default_branch_on_record_main_or_master_stands_in() {
+    let fx = ready("fallback");
+    git(
+        &fx.project,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
+    assert_eq!(status(&fx).blocked, Vec::<String>::new());
+    git(&fx.project, &["branch", "-m", "main", "master"]);
+    git(
+        &fx.project,
+        &["update-ref", "-d", "refs/remotes/origin/main"],
+    );
+    assert_eq!(status(&fx).blocked, Vec::<String>::new());
+}
+
+#[test]
+fn a_shape_hit_in_a_session_commit_is_allowed_by_that_commit() {
+    let fx = fixture("allowed-commit");
+    write(
+        &fx,
+        "src/k.txt",
+        "a\ntoken = \"sk-abcdefghijklmnopqrstuv\"\n",
+    );
+    let earlier = commit(&fx, "src/k.txt", "add");
+    write(&fx, "src/a.txt", "one\n");
+    reviewed(&fx, 0);
+    let allowed = draft("x", &[&allow_key("src/k.txt:2", &earlier)]);
+    let confirm = confirm_of(&fx, &allowed);
+    assert!(
+        confirm.ends_with(", 1 earlier commit, 1 flagged line allowed, no tests run"),
+        "{confirm}"
+    );
+    let done = commit_of(&fx, &allowed, true, Some(&confirm)).unwrap();
+    assert_eq!(done.status.blocked, ["There is nothing to commit."]);
+    assert_eq!(
+        shipped(&fx).expect("a record").allowed,
+        [AllowedLine {
+            commit: earlier,
+            place: "src/k.txt:2".into()
+        }]
+    );
+}
+
+#[test]
+fn a_repository_with_its_own_ssh_key_and_filter_takes_a_commit() {
+    let fx = ready("own-config");
+    git(&fx.project, &["config", "core.sshCommand", "ssh -i key"]);
+    git(&fx.project, &["config", "filter.lfs.clean", "cat"]);
+    let confirm = confirm_of(&fx, &Draft::default());
+    let done = commit_of(&fx, &Draft::default(), true, Some(&confirm)).unwrap();
+    assert_eq!(done.status.shipped, Some(head(&fx)));
+}
+
+#[test]
+fn a_submodule_takes_a_commit() {
+    let mut fx = bare_fixture("submodule");
+    let outer = fx.base.join("outer");
+    std::fs::create_dir_all(&outer).unwrap();
+    git(&outer, &["init", "-b", "main"]);
+    git(
+        &outer,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            fx.project.to_str().unwrap(),
+            "inner",
+        ],
+    );
+    fx.project = outer.join("inner");
+    git(&fx.project, &["config", "user.email", "test@example.com"]);
+    git(&fx.project, &["config", "user.name", "test"]);
+    git(&fx.project, &["config", "commit.gpgsign", "false"]);
+    git(&fx.project, &["switch", "-c", "work/one"]);
+    begin(&fx);
+    write(&fx, "src/a.txt", "one\n");
+    reviewed(&fx, 0);
+    let confirm = confirm_of(&fx, &draft("Inside", &[]));
+    commit_of(&fx, &draft("Inside", &[]), true, Some(&confirm)).unwrap();
+    assert_eq!(git(&fx.project, &["log", "-1", "--format=%s"]), "Inside");
 }

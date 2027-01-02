@@ -114,6 +114,33 @@ pub fn download_hf(
     fetch: &dyn Fetch,
     on: &mut dyn FnMut(Progress),
 ) -> Result<HfDownloaded, String> {
+    download_hf_controlled(dir, repo, path, fetch, &Control::default(), on)
+}
+
+/// Delete a downloaded model's files: `entry` and every other part of its
+/// split series, with any `.part`.
+pub fn remove_hf(entry: &Path) -> Result<(), String> {
+    let files = crate::gguf::split_shard_paths(entry).unwrap_or_else(|| vec![entry.into()]);
+    for file in files {
+        let _ = fs::remove_file(super::part_of(&file));
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Couldn't remove {}: {e}", file.display())),
+        }
+    }
+    Ok(())
+}
+
+/// [`download_hf`], stopped by `ctl`. A cancel removes every `.part`.
+pub fn download_hf_controlled(
+    dir: &Path,
+    repo: &str,
+    path: &str,
+    fetch: &dyn Fetch,
+    ctl: &Control,
+    on: &mut dyn FnMut(Progress),
+) -> Result<HfDownloaded, String> {
     let repo = repo.trim().trim_matches('/');
     let path = path.trim().trim_start_matches('/');
     if !repo.contains('/') || path.is_empty() || !path.to_ascii_lowercase().ends_with(".gguf") {
@@ -188,8 +215,20 @@ pub fn download_hf(
         });
     }
 
+    let stopped = || {
+        if ctl.cancelled() {
+            drop_parts(dir, files.iter().map(String::as_str));
+            return Err(outcome_text(Outcome::Cancelled, &files[0]));
+        }
+        if ctl.paused() {
+            return Err(outcome_text(Outcome::Paused { done: 0 }, &files[0]));
+        }
+        Ok(())
+    };
+
     // Part 1 carries the chat template, so its header is read first.
     for it in &missing {
+        stopped()?;
         let url = resolve_url(repo, it.remote);
         if let Err(err) = preflight_gguf_url(fetch, &url, it.file, GgufExpect::Llm, None) {
             if matches!(err, Outcome::Unsafe { .. }) {
@@ -199,7 +238,7 @@ pub fn download_hf(
         }
     }
 
-    let ctl = Control::default();
+    stopped()?;
     let mut staged = Vec::new();
     for it in &missing {
         if files.len() > 1 {
@@ -210,15 +249,18 @@ pub fn download_hf(
             });
         }
         let fin = dir.join(it.file);
-        match fetch_file(&fin, dir, it, it.file, None, fetch, &ctl, on) {
+        match fetch_file(&fin, dir, it, it.file, None, fetch, ctl, on) {
             Ok(_) => staged.push(fin),
             Err(o) => {
-                if matches!(o, Outcome::Unsafe { .. }) {
+                if matches!(o, Outcome::Cancelled | Outcome::Unsafe { .. }) {
                     drop_parts(dir, files.iter().map(String::as_str));
                 }
                 return Err(outcome_text(o, it.file));
             }
         }
+    }
+    if ctl.cancelled() {
+        stopped()?;
     }
     staged.sort_by_key(|f| *f == entry);
     publish(&staged).map_err(|o| outcome_text(o, &files[0]))?;
