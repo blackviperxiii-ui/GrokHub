@@ -12,18 +12,18 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": NAME,
-        "description": "Look up a symbol in the local code graph: definition, callers, callees, impact, or file outline, with line-numbered source. Supports Rust, TS/TSX, JS/JSX, Python, Go, Java, C, C++, C#, Ruby, PHP, and Bash. Unsupported languages (use grep/read_file): Kotlin, Swift, Dart, Scala, Elixir, Haskell, Lua, Zig, SQL, HTML/CSS.",
+        "description": "Look up a symbol in the local code graph: definition, callers, callees, impact, ranked concept search, or file outline, with line-numbered source. Supports Rust, TS/TSX, JS/JSX, Python, Go, Java, C, C++, C#, Ruby, PHP, and Bash. Unsupported languages (use grep/read_file): Kotlin, Swift, Dart, Scala, Elixir, Haskell, Lua, Zig, SQL, HTML/CSS.",
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Symbol name, qualified name (Foo::bar), or keywords. Required for all modes except outline."
+                    "description": "Symbol name, qualified name (Foo::bar), or keywords. For mode=search, a few words about what the code does. Required for all modes except outline."
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["auto", "symbol", "callers", "callees", "impact", "outline"],
-                    "description": "auto (default) shows definition, callers, callees, and impact; outline lists symbols in path (requires path; query optional)."
+                    "enum": ["auto", "symbol", "callers", "callees", "impact", "search", "outline"],
+                    "description": "auto (default) shows definition, callers, callees, and impact; search ranks symbols by words in their names, doc comments, bodies and paths; outline lists symbols in path (requires path; query optional)."
                 },
                 "path": {
                     "type": "string",
@@ -245,3 +245,7 @@ mod tests {
 #[cfg(test)]
 #[path = "code_explore_index_tests.rs"]
 mod index_tests;
+
+#[cfg(test)]
+#[path = "code_explore_search_tests.rs"]
+mod search_tests;

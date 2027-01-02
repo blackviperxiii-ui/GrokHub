@@ -5,6 +5,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+use super::search::{self, Found};
 use super::sync::SyncStats;
 
 const CEILING: usize = 20_000;
@@ -18,6 +19,7 @@ pub enum ExploreMode {
     Callees,
     Impact,
     Outline,
+    Search,
 }
 
 impl ExploreMode {
@@ -28,6 +30,7 @@ impl ExploreMode {
             "callees" => Self::Callees,
             "impact" => Self::Impact,
             "outline" => Self::Outline,
+            "search" => Self::Search,
             _ => Self::Auto,
         }
     }
@@ -97,38 +100,30 @@ pub fn render(
     let budget = budget_chars(stats.files, req.max_chars);
     let match_cap = match_cap(stats.files);
     let snippet_lines = snippet_cap(stats.files);
-    let mut out = String::new();
-
-    if stats.indexed + stats.changed + stats.removed + stats.skipped > 0 {
-        if stats.skipped > 0 {
-            out.push_str(&format!(
-                "Sync: indexed {}, changed {}, removed {}, skipped {}\n",
-                stats.indexed, stats.changed, stats.removed, stats.skipped
-            ));
-        } else {
-            out.push_str(&format!(
-                "Sync: indexed {}, changed {}, removed {}\n",
-                stats.indexed, stats.changed, stats.removed
-            ));
-        }
-    }
-    if stats.capped {
-        out.push_str(&format!(
-            "Sync: truncated to {} of {} files, ranked by focus, modification time, and Git history.\n",
-            stats.files, stats.total_files
-        ));
-    }
+    let mut out = sync_lines(stats);
 
     if req.mode == ExploreMode::Outline {
         return outline(conn, req, budget, &mut out);
     }
+    if req.mode == ExploreMode::Search {
+        let found = search::find(conn, &req.query, req.path.as_deref())?;
+        return Ok(render_search(workspace, req, stats, &found));
+    }
 
     let mut hits = lookup(conn, &req.query, req.path.as_deref())?;
+    if req.mode == ExploreMode::Auto
+        && (hits.is_empty()
+            || (req.query.trim().contains(char::is_whitespace)
+                && hits[0].bm25.is_some()
+                && !all_terms_match(conn, &req.query, req.path.as_deref())?))
+    {
+        let found = search::find(conn, &req.query, req.path.as_deref())?;
+        if !found.is_empty() {
+            return Ok(render_search(workspace, req, stats, &found));
+        }
+    }
     if hits.is_empty() {
-        out.push_str(&format!(
-            "No symbol matched `{}`. Try grep with that query.\n",
-            req.query.trim()
-        ));
+        out.push_str(&no_match(req));
         return Ok(clip(out, budget));
     }
     hits.sort_by(|a, b| match (a.bm25, b.bm25) {
@@ -206,6 +201,91 @@ pub fn render(
     Ok(clip(out, budget))
 }
 
+fn sync_lines(stats: &SyncStats) -> String {
+    let mut out = String::new();
+    if stats.indexed + stats.changed + stats.removed + stats.skipped > 0 {
+        if stats.skipped > 0 {
+            out.push_str(&format!(
+                "Sync: indexed {}, changed {}, removed {}, skipped {}\n",
+                stats.indexed, stats.changed, stats.removed, stats.skipped
+            ));
+        } else {
+            out.push_str(&format!(
+                "Sync: indexed {}, changed {}, removed {}\n",
+                stats.indexed, stats.changed, stats.removed
+            ));
+        }
+    }
+    if stats.capped {
+        out.push_str(&format!(
+            "Sync: truncated to {} of {} files, ranked by focus, modification time, and Git history.\n",
+            stats.files, stats.total_files
+        ));
+    }
+    out
+}
+
+fn no_match(req: &ExploreRequest) -> String {
+    format!(
+        "No symbol matched `{}`. Try grep with that query.\n",
+        req.query.trim()
+    )
+}
+
+/// Ranked concept matches, each with the start of its doc comment.
+pub fn render_search(
+    workspace: &Path,
+    req: &ExploreRequest,
+    stats: &SyncStats,
+    found: &[Found],
+) -> String {
+    let budget = budget_chars(stats.files, req.max_chars);
+    let mut out = sync_lines(stats);
+    if found.is_empty() {
+        out.push_str(&no_match(req));
+        return clip(out, budget);
+    }
+    let cap = match_cap(stats.files).clamp(8, 12);
+    out.push_str("Matches:\n");
+    for hit in found.iter().take(cap) {
+        out.push_str(&format!(
+            "{}:{}-{}  {}  {}  {}\n",
+            hit.path, hit.start_line, hit.end_line, hit.kind, hit.qualified, hit.signature
+        ));
+        let doc = search::summary(workspace, hit);
+        if !doc.is_empty() {
+            out.push_str(&format!("    {doc}\n"));
+        }
+    }
+    if found.len() > cap {
+        out.push_str(&format!(
+            "... truncated: {} more; narrow with path=\n",
+            found.len() - cap
+        ));
+    }
+    if req.include_source {
+        let best = &found[0];
+        let hit = Hit {
+            id: best.id,
+            path: best.path.clone(),
+            kind: best.kind.clone(),
+            name: best.name.clone(),
+            qualified: best.qualified.clone(),
+            signature: best.signature.clone(),
+            start_line: best.start_line,
+            end_line: best.end_line,
+            exported: best.exported,
+            callers: 0,
+            bm25: None,
+        };
+        if let Some(snip) = snippet(workspace, &hit, snippet_cap(stats.files).min(25)) {
+            out.push_str("Definition:\n");
+            out.push_str(&snip);
+        }
+    }
+    clip(out, budget)
+}
+
 fn filter_path(hits: &mut Vec<Hit>, path: Option<&str>) {
     if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
         let p = p.replace('\\', "/");
@@ -266,6 +346,22 @@ fn lookup(conn: &Connection, query: &str, path: Option<&str>) -> Result<Vec<Hit>
     Ok(hits)
 }
 
+/// Whether one symbol holds every word of `query`.
+fn all_terms_match(conn: &Connection, query: &str, path: Option<&str>) -> Result<bool, String> {
+    let and_q = query
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| t.len() >= 2)
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if and_q.is_empty() {
+        return Ok(false);
+    }
+    let mut hits = query_fts(conn, &and_q)?;
+    filter_path(&mut hits, path);
+    Ok(!hits.is_empty())
+}
+
 fn lookup_exact(conn: &Connection, q: &str) -> Result<Vec<Hit>, String> {
     let mut stmt = conn
         .prepare(
@@ -283,11 +379,13 @@ fn lookup_exact(conn: &Connection, q: &str) -> Result<Vec<Hit>, String> {
 }
 
 fn query_fts(conn: &Connection, match_q: &str) -> Result<Vec<Hit>, String> {
+    // Symbol lookup leaves out the columns concept search adds.
+    let match_q = format!("{{name qualified signature path_tokens}} : ({match_q})");
     let mut stmt = conn
         .prepare(
             "SELECT s.id, f.path, s.kind, s.name, s.qualified, s.signature, s.start_line, s.end_line, s.exported,
                     (SELECT count(*) FROM edges e WHERE e.dst_symbol = s.id AND e.kind = 'calls') AS caller_count,
-                    bm25(symbols_fts, 4.0, 2.0, 0.5, 1.0) AS rank_score
+                    bm25(symbols_fts, 4.0, 2.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0) AS rank_score
              FROM symbols_fts
              JOIN symbols s ON s.id = symbols_fts.rowid
              JOIN files f ON f.id = s.file_id
@@ -296,7 +394,7 @@ fn query_fts(conn: &Connection, match_q: &str) -> Result<Vec<Hit>, String> {
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([match_q], row_hit_fts)
+        .query_map([&match_q], row_hit_fts)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }

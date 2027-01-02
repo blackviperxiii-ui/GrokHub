@@ -54,28 +54,36 @@ CREATE INDEX edges_src_file ON edges(src_file, dst_name);
 
 const FTS_DDL: &str = "
 CREATE VIRTUAL TABLE symbols_fts USING fts5(
-  name,
-  qualified,
-  signature,
-  path_tokens,
+  name, qualified, signature, path_tokens, terms, doc, body, place,
   content='symbols',
   content_rowid='id'
 );
 CREATE TRIGGER symbols_fts_ai AFTER INSERT ON symbols BEGIN
-  INSERT INTO symbols_fts(rowid, name, qualified, signature, path_tokens)
-  VALUES (new.id, new.name, new.qualified, new.signature, new.path_tokens);
+  INSERT INTO symbols_fts(rowid, name, qualified, signature, path_tokens, terms, doc, body, place)
+  VALUES (new.id, new.name, new.qualified, new.signature, new.path_tokens, new.terms, new.doc, new.body, new.place);
 END;
 CREATE TRIGGER symbols_fts_ad AFTER DELETE ON symbols BEGIN
-  INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified, signature, path_tokens)
-  VALUES ('delete', old.id, old.name, old.qualified, old.signature, old.path_tokens);
+  INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified, signature, path_tokens, terms, doc, body, place)
+  VALUES ('delete', old.id, old.name, old.qualified, old.signature, old.path_tokens, old.terms, old.doc, old.body, old.place);
 END;
-CREATE TRIGGER symbols_fts_au AFTER UPDATE OF name, qualified, signature, path_tokens ON symbols BEGIN
-  INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified, signature, path_tokens)
-  VALUES ('delete', old.id, old.name, old.qualified, old.signature, old.path_tokens);
-  INSERT INTO symbols_fts(rowid, name, qualified, signature, path_tokens)
-  VALUES (new.id, new.name, new.qualified, new.signature, new.path_tokens);
+CREATE TRIGGER symbols_fts_au AFTER UPDATE OF name, qualified, signature, path_tokens, terms, doc, body, place ON symbols BEGIN
+  INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified, signature, path_tokens, terms, doc, body, place)
+  VALUES ('delete', old.id, old.name, old.qualified, old.signature, old.path_tokens, old.terms, old.doc, old.body, old.place);
+  INSERT INTO symbols_fts(rowid, name, qualified, signature, path_tokens, terms, doc, body, place)
+  VALUES (new.id, new.name, new.qualified, new.signature, new.path_tokens, new.terms, new.doc, new.body, new.place);
 END;
 ";
+
+/// Columns concept search reads, and the files an older cache still has
+/// to fill them for.
+const SEARCH_DDL: &str = "
+ALTER TABLE symbols ADD COLUMN terms TEXT NOT NULL DEFAULT '';
+ALTER TABLE symbols ADD COLUMN doc TEXT NOT NULL DEFAULT '';
+ALTER TABLE symbols ADD COLUMN body TEXT NOT NULL DEFAULT '';
+ALTER TABLE symbols ADD COLUMN place TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS search_backfill (file_id INTEGER PRIMARY KEY);
+";
+const SEARCH_VERSION: &str = "1";
 
 /// Build space-separated FTS5-searchable tokens from a relative file path.
 /// Splits on separators (`/`, `\`, `_`, `-`, `.`, whitespace) and on
@@ -98,7 +106,7 @@ pub fn path_tokens(rel_path: &str) -> String {
     out.join(" ")
 }
 
-fn split_camel_case(s: &str) -> Vec<&str> {
+pub(super) fn split_camel_case(s: &str) -> Vec<&str> {
     let chars: Vec<(usize, char)> = s.char_indices().collect();
     if chars.len() <= 1 {
         return vec![s];
@@ -208,6 +216,7 @@ fn try_open(path: &Path) -> Result<Connection, String> {
             }
             let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
             tx.execute_batch(DDL).map_err(|e| e.to_string())?;
+            tx.execute_batch(SEARCH_DDL).map_err(|e| e.to_string())?;
             tx.execute_batch(FTS_DDL).map_err(|e| e.to_string())?;
             tx.execute_batch(MORE_INDEXES).map_err(|e| e.to_string())?;
             tx.execute(
@@ -218,6 +227,11 @@ fn try_open(path: &Path) -> Result<Connection, String> {
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES ('path_tokens_version', ?1)",
                 [PATH_TOKENS_VERSION],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('search_version', ?1)",
+                [SEARCH_VERSION],
             )
             .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
@@ -245,6 +259,7 @@ pub fn open_reader(path: &Path) -> Result<Connection, String> {
 pub fn open_scratch() -> Result<Connection, String> {
     let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
     conn.execute_batch(DDL).map_err(|e| e.to_string())?;
+    conn.execute_batch(SEARCH_DDL).map_err(|e| e.to_string())?;
     conn.execute_batch(FTS_DDL).map_err(|e| e.to_string())?;
     Ok(conn)
 }
@@ -281,10 +296,57 @@ pub fn needs_migration(conn: &Connection) -> bool {
         .ok();
     schema_ver.as_deref() != Some(SCHEMA_VERSION)
         || path_ver.as_deref() != Some(PATH_TOKENS_VERSION)
+        || !search_current(conn)
+}
+
+fn search_current(conn: &Connection) -> bool {
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'search_version'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    version.as_deref() == Some(SEARCH_VERSION) && has_column(conn, "symbols", "terms") == Ok(true)
+}
+
+/// Add the concept search columns and queue every stored file to fill them.
+fn add_search(tx: &Connection) -> Result<(), String> {
+    tx.execute_batch(
+        "DROP TRIGGER IF EXISTS symbols_fts_ai;
+         DROP TRIGGER IF EXISTS symbols_fts_ad;
+         DROP TRIGGER IF EXISTS symbols_fts_au;
+         DROP TABLE IF EXISTS symbols_fts;",
+    )
+    .map_err(|e| e.to_string())?;
+    if !has_column(tx, "symbols", "terms")? {
+        tx.execute_batch(SEARCH_DDL).map_err(|e| e.to_string())?;
+    }
+    tx.execute_batch(FTS_DDL).map_err(|e| e.to_string())?;
+    tx.execute_batch(
+        "INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild');
+         INSERT OR IGNORE INTO search_backfill(file_id) SELECT id FROM files;",
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('search_version', ?1)",
+        [SEARCH_VERSION],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Upgrade an older cache inside `tx`.
+pub fn migrate_if_needed(tx: &Connection) -> Result<(), String> {
+    migrate_paths(tx)?;
+    if !search_current(tx) {
+        add_search(tx)?;
+    }
+    Ok(())
 }
 
 /// Upgrade a v3 DB (or backfill stale `path_tokens` on a v4 DB) inside `tx`.
-pub fn migrate_if_needed(tx: &Connection) -> Result<(), String> {
+fn migrate_paths(tx: &Connection) -> Result<(), String> {
     let schema_ver: Option<String> = tx
         .query_row(
             "SELECT value FROM meta WHERE key = 'schema_version'",
@@ -317,6 +379,11 @@ pub fn migrate_if_needed(tx: &Connection) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             }
             backfill_path_tokens(tx)?;
+            if !has_column(tx, "symbols", "terms")? {
+                tx.execute_batch(SEARCH_DDL).map_err(|e| e.to_string())?;
+            }
+            tx.execute("DELETE FROM meta WHERE key = 'search_version'", [])
+                .map_err(|e| e.to_string())?;
             tx.execute_batch(FTS_DDL).map_err(|e| e.to_string())?;
             tx.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')", [])
                 .map_err(|e| e.to_string())?;

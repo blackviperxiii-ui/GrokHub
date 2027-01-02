@@ -12,6 +12,7 @@ mod query;
 mod resolve;
 pub(crate) mod sampling;
 mod schema;
+mod search;
 mod sync;
 mod walk;
 
@@ -86,5 +87,7 @@ pub fn db_path(workspace: &Path, config_dir: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod background_tests;
+#[cfg(test)]
+mod search_tests;
 #[cfg(test)]
 mod tests;
