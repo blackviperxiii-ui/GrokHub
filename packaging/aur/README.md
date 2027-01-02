@@ -44,5 +44,5 @@ For on-device models, install optional `llama-cpp` from extra (`pacman -S llama-
 | `/usr/bin/nyx-hub` | Standalone LAN hub |
 | `/usr/bin/grokhub` | Renamed-binary shim: forwards `--mcp-*`, `--doctor` and the other headless flags to `nyx-hub` |
 | `/usr/share/applications/nyx-agent.desktop` | App menu |
-| `/usr/lib/systemd/user/nyx-hub.service` | Hub user unit: `systemctl --user enable --now nyx-hub` |
+| `/usr/lib/systemd/user/nyx-hub.service` | Old standalone hub unit. Use `nyx-agent --install-fleet-service` to keep paired computers connected. |
 | `~/.config/NyxAgent` | Config + memory (`app.json`, `projects.json`, `secrets.json`) |
