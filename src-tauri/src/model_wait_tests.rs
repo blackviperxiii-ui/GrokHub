@@ -194,3 +194,43 @@ fn two_paused_chats_both_resume() {
     assert_eq!(take_resume("chat-1"), None);
     assert_eq!(take_resume("chat-2"), None);
 }
+
+#[test]
+fn a_wait_with_no_plan_sign_in_resumes_when_the_models_rest_ends() {
+    use nyx_core::model_registry::store::{load_registry, save_registry};
+    use nyx_core::model_registry::{
+        Breaker, Credential, Listing, ModelState, Prices, Registry, SourceKind,
+    };
+    let (_g, dir) = fresh("no-sign-in");
+    let meta = ModelMeta {
+        id: "grok-4.7".into(),
+        context_length: Some(256_000),
+        prices: Prices {
+            prompt: Some(10_000),
+            completion: Some(50_000),
+            ..Prices::default()
+        },
+        ..ModelMeta::default()
+    };
+    let mut reg = Registry::default();
+    reg.entitlement.credential = Credential::Plan;
+    reg.apply_refresh(&[Listing::new(SourceKind::XaiApi, vec![meta])], &[], NOW);
+    let rec = reg.models.get_mut("grok-4.7").unwrap();
+    rec.state = ModelState::Quarantined;
+    rec.breaker = Breaker {
+        opens: 1,
+        open_until_ms: NOW + 40_000,
+        ..Breaker::default()
+    };
+    save_registry(&dir.0, &reg).unwrap();
+
+    let err = format!("protocol error: {}", *NO_ROUTE_MSG);
+    assert!(turn_failed(&dir.0, "chat-1", "Summarize inbox", &err, NOW));
+    start(&dir.0, "chat:default", "grok-4.7", NOW, "3:05 PM");
+    let mut ping = |m: &ModelMeta| wait::plan_ping(&dir.0, None, m);
+    assert_eq!(tick(&dir.0, NOW + 15_000, "3:05 PM", &mut ping), None);
+    let saved = load_registry(&dir.0);
+    assert_eq!(saved.get("grok-4.7").unwrap().breaker.opens, 1);
+    let back = tick(&dir.0, NOW + 45_000, "3:05 PM", &mut ping).unwrap();
+    assert_eq!(back.ask, "Summarize inbox");
+}
