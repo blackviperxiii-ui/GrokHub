@@ -77,6 +77,8 @@ export function WakeWordSettings() {
       />
     ) : null;
   }
+  // No on-device detector ships yet, so there is nothing to offer.
+  if (!page.available) return null;
   const current = page;
 
   // Saves run one at a time, so responses apply in the order they were sent.

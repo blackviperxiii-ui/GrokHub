@@ -142,16 +142,8 @@ pub struct DownloadProgress {
 /// caller's egress guard before every hop, which writes the net log line.
 pub struct HttpFetch<G>(pub G);
 
-impl<G: Fn(&str) -> Result<(), String> + Send + Sync> Fetch for HttpFetch<G> {
-    fn open(&self, url: &str) -> Result<Vec<u8>, String> {
-        self.open_with_progress(url, &mut |_, _| {})
-    }
-
-    fn open_with_progress(
-        &self,
-        url: &str,
-        on: &mut dyn FnMut(u64, Option<u64>),
-    ) -> Result<Vec<u8>, String> {
+impl<G: Fn(&str) -> Result<(), String> + Send + Sync> HttpFetch<G> {
+    fn get(&self, url: &str, what: &str) -> Result<(http::Response, Option<u64>), String> {
         let check = |hop: &str| {
             runtime_download_url_ok(hop)?;
             (self.0)(hop)
@@ -168,18 +160,43 @@ impl<G: Fn(&str) -> Result<(), String> + Send + Sync> Fetch for HttpFetch<G> {
             url,
             &[("user-agent", USER_AGENT)],
             DOWNLOAD_REDIRECTS,
-            "while downloading the mesh repair tool",
+            &format!("while downloading {what}"),
             &check,
         )?;
         if !(200..300).contains(&resp.status()) {
             return Err(format!(
-                "Couldn't download the mesh repair tool (HTTP {}).",
+                "Couldn't download {what} (HTTP {}).",
                 resp.status()
             ));
         }
         let total = resp
             .header("content-length")
             .and_then(|v| v.trim().parse::<u64>().ok());
+        Ok((resp, total))
+    }
+}
+
+/// The same guarded download, streamed, for the pinned CAD and resin tools.
+impl<G: Fn(&str) -> Result<(), String> + Send + Sync> crate::runtime_download::Fetch
+    for HttpFetch<G>
+{
+    fn open(&self, url: &str, _offset: u64) -> Result<crate::model_download::Opened, String> {
+        let (resp, total) = self.get(url, "the tool")?;
+        Ok((Box::new(resp.into_reader()), 0, total))
+    }
+}
+
+impl<G: Fn(&str) -> Result<(), String> + Send + Sync> Fetch for HttpFetch<G> {
+    fn open(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.open_with_progress(url, &mut |_, _| {})
+    }
+
+    fn open_with_progress(
+        &self,
+        url: &str,
+        on: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>, String> {
+        let (resp, total) = self.get(url, "the mesh repair tool")?;
         if total.is_some_and(|n| n > MAX_ARCHIVE_BYTES) {
             return Err("The mesh repair tool download is larger than expected.".into());
         }
