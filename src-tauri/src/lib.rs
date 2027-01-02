@@ -6942,6 +6942,7 @@ pub fn run() {
                 }
                 #[cfg(desktop)]
                 if let Some(state) = app.try_state::<ShellState>() {
+                    update_rollback::clean_exit(&state.config_dir, &shell_update::version());
                     fleet_service::release_shell_lease(&state.config_dir);
                 }
             }
