@@ -47,7 +47,7 @@ GROKHUB_EVAL_LOCAL_URL=http://127.0.0.1:8080 cargo run -p nyx-code --example rep
 | `--k N` | Tries per task, run round by round. Default 1 |
 | `--only a,b` | Only tasks whose id contains one of these |
 | `--model M`, `--effort E` | Grok model and reasoning effort |
-| `--context N` | Context window in tokens. A local model is assumed to have 32768 |
+| `--context N` | Context window in tokens. A local model is assumed to have 32768, so pass the window your server uses |
 | `--task-mins N` | Time limit per try. Default 20 |
 | `--max-calls N` | Model call limit per try. Default 80 |
 | `--call-timeout-secs N` | Limit per model call. Default 240 |
@@ -63,7 +63,7 @@ Providers, the spend cap, retries and the per-call timeout come from `crates/nyx
 
 - A try **passes** when the hidden tests pass and every file rule holds. Refactors add rules that the shared code moved into the new function.
 - A review passes when the answer names the faulty function and the fault, and no file changed.
-- A try that reaches its time or call limit is stopped and graded as it stands. **Finished** counts the tries that ended on their own, so a harness that keeps a solved task going shows up as a gap between the two.
+- A try that reaches its time or call limit is stopped and graded as it stands. **Finished** counts the tries that ended on their own without an error, so a harness that keeps a solved task going shows up as a gap between the two.
 - A try cut off by the budget or a rejected key is left out of the results. `--resume` runs it again.
 - Tasks take turns across languages, so a run cut short still covers each one.
 - Rust needs `cargo`, Go needs `go`, Python needs `python3` (`python` on Windows) and TypeScript needs Node 22.18 or later, which runs TypeScript directly. No task downloads dependencies. Tasks whose toolchain is missing are listed as skipped.
@@ -79,3 +79,23 @@ Add a `.txt` file to `crates/nyx-agent/tests/fixtures/repo_coding/tasks/` and ru
 - Hidden tests go in `tests/hidden.rs`, `hidden_check.py`, Go tests named `TestHidden...`, or any TypeScript test file.
 
 ## Baseline
+
+The first baseline is partial. It covers three tasks on one small local model, with limits well below the defaults. Use it as evidence that the eval runs end to end. Record a full run on your own model before comparing harness changes.
+
+- Code: `beta` at `c5e7e7ff6` plus this eval.
+- Model: Qwen3-4B (4-bit GGUF) served by llama.cpp `llama-server` b13695 on 4 CPU cores, with thinking off and at most 400 output tokens per call.
+- Limits: `--context 16384 --max-calls 12 --task-mins 9 --call-timeout-secs 480 --k 1`.
+
+| Task | Result | Stop | Calls | Tool calls | Input tokens | Output tokens | Seconds |
+|---|---|---|---|---|---|---|---|
+| ts-fix-grades | fail | end_turn | 6 | 6 | 30858 | 202 | 144 |
+| py-fix-prefs | fail | call_limit | 12 | 11 | 69652 | 1181 | 428 |
+| rs-review-tail | fail | call_limit | 12 | 10 | 70916 | 800 | 338 |
+
+In total 0 of 3 passed and 1 of 3 finished, averaging 10 calls, 57142 input tokens, 727 output tokens and 303 seconds per try. In `ts-fix-grades` the model repeated a `repo_map` call with a wrong path until the turn ended. In `py-fix-prefs` it read the faulty code and then repeated `todo_write` calls. In `rs-review-tail` it named the fault and then edited the file.
+
+Not recorded yet:
+
+- Any online model (Grok or OpenRouter).
+- The other 17 tasks on a local model, including every Go, feature and refactor task.
+- A local run with the default limits of 80 calls and 20 minutes, or with a larger model.
