@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { CodeDiff, CodeRangeChanges } from "../../api";
 import { errorText } from "../../errorText";
 import { ConfirmRow } from "../../ui";
+import { revealInLog } from "../chat/revealInLog";
 import { reducedMotion } from "../count/useCountTo";
 import { DiffView, readDiffLayout, writeDiffLayout, type HunkChoice } from "../diff/DiffView";
 import { DIFF_RANGES, type DiffLayout } from "../diff/diffModel";
@@ -560,8 +561,10 @@ function RewindSteps({
 
   useEffect(() => {
     if (!jump || jump.done || !steps) return;
-    row.current?.scrollIntoView?.({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
-    row.current?.focus({ preventScroll: true });
+    if (row.current) {
+      revealInLog(row.current, { block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
+      row.current.focus({ preventScroll: true });
+    }
     onJumped();
   }, [jump, steps, onJumped]);
 
