@@ -259,3 +259,54 @@ fn a_registered_voice_adds_no_mood_line_in_a_project_chat() {
     assert!(!text.contains("Talk like a person this turn"), "{text}");
     crate::voice_session::forget(&chat.id);
 }
+
+#[test]
+fn an_early_code_explore_answer_is_asked_again() {
+    use crate::code_graph;
+    let mut files: Vec<(String, String)> = (0..80)
+        .map(|i| {
+            (
+                format!("m{i:02}.rs"),
+                format!("pub fn part{i}() -> u32 {{\n    part{}() + 1\n}}\n", i + 1),
+            )
+        })
+        .collect();
+    files.push(("zz.rs".into(), "pub fn alpha() -> u32 {\n    7\n}\n".into()));
+    let mut chat = chat_with("work-index", &files);
+    crate::tools::registry::set_enabled_for_tests(Some(true));
+    let (ws, cfg) = (chat.ws.clone(), chat.cfg.clone());
+    code_graph::hold_index(&ws, &cfg, 1);
+    code_graph::warm_up(&ws, &cfg);
+    code_graph::wait_index_held(&ws, &cfg);
+    let ask = |id: &str| call(id, "code_explore", json!({"query": "part70"}));
+    chat.then(ask("e1"));
+    chat.then(ask("e2"));
+    chat.then_with(move |_| {
+        code_graph::release_index(&ws, &cfg);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while code_graph::is_indexing(&ws, &cfg) {
+            assert!(std::time::Instant::now() < until, "indexing never finished");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ask("e3")
+    });
+    chat.then(ask("e4"));
+    chat.ask("Inspect the source files in this project and explain the part70 function");
+    crate::tools::registry::set_enabled_for_tests(None);
+    for id in ["e1", "e2"] {
+        assert!(
+            chat.out(id)
+                .starts_with("Index: 24 of 81 files covered (29%)"),
+            "{}",
+            chat.out(id)
+        );
+    }
+    let full = chat.out("e3");
+    assert!(
+        full.starts_with("Sync: indexed 81, changed 0, removed 0\n"),
+        "{full}"
+    );
+    assert!(full.contains("m69.rs:2  part69  part70() + 1"), "{full}");
+    let again = chat.out("e4");
+    assert!(again.contains("Already fetched"), "{again}");
+}
