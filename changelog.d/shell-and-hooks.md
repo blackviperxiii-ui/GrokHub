@@ -1,0 +1,3 @@
+- Windows shell: PowerShell commands such as `Get-Content` or a pipe into `Select-Object` now report their real exit code and keep the output printed before an `exit` or a timeout.
+- Hooks: on Windows, Claude Code hook commands that use `$CLAUDE_PROJECT_DIR` or a script beside the hook file now run that script.
+- Hooks: plugin hooks can find their scripts through `${CLAUDE_PLUGIN_ROOT}`, context from SessionStart hooks reaches the first message of a chat, and PostToolUse hooks receive the tool output.

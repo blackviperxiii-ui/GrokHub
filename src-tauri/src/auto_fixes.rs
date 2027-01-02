@@ -5,7 +5,10 @@
 //!   switched on skips its tap. Each kind is read only; anything that changes
 //!   the computer still asks on its card. Today the one kind is a crash card's
 //!   look into its program's crash history, which runs as the card arrives and
-//!   puts its receipt on the card.
+//!   puts its receipt on the card. That switch also turns on the crash
+//!   watcher, and is hidden where crashes can't be counted.
+//! - Watchers (`nudgeWatchers`): one switch for the other watchers this
+//!   computer can run (`crate::nudges`).
 //! - Reminder notifications (`proactiveReminders`): one OS notice for a
 //!   proactive card due within the hour.
 //! - Done for you (`pauseFailingAutomations`): the one switch here that
@@ -28,6 +31,8 @@ use serde_json::json;
 /// The cabin's `app.json` keys.
 pub const FIXES_KEY: &str = "autoFixes";
 pub const REMINDERS_KEY: &str = "proactiveReminders";
+/// The id the watchers' switch is saved under through [`set_fix`].
+const WATCHERS_ID: &str = "nudgeWatchers";
 
 /// A crash look's receipt when reading system state is not allowed yet.
 pub const LOOK_NEEDS_SCOPE: &str = "I need your OK to read system state first. Turn on \"System state\" in Settings → Permissions, then tap Look into the crashes.";
@@ -52,6 +57,7 @@ pub struct FixRow {
 #[serde(rename_all = "camelCase")]
 pub struct View {
     pub fixes: Vec<FixRow>,
+    pub watchers: Option<FixRow>,
     pub reminders: bool,
     pub pause: PauseRow,
 }
@@ -91,6 +97,7 @@ pub fn view(config_dir: &Path) -> View {
     View {
         fixes: FixType::ALL
             .iter()
+            .filter(|fix| **fix != FixType::CrashCheck || crate::nudges::crashes_watched())
             .map(|fix| FixRow {
                 id: fix_id(*fix),
                 label: fix.label().to_string(),
@@ -98,6 +105,14 @@ pub fn view(config_dir: &Path) -> View {
                 on: on.is_on(*fix),
             })
             .collect(),
+        watchers: crate::nudges::switch(config_dir).map(|(on, what)| FixRow {
+            id: WATCHERS_ID.into(),
+            label: "Watch for things worth a heads-up".into(),
+            note: format!(
+                "Read only. Posts a Pulse card about {what}. Nothing is installed or deleted."
+            ),
+            on,
+        }),
         reminders: reminders_on(config_dir),
         pause: PauseRow {
             on: crate::done_for_you::on(config_dir),
@@ -112,8 +127,14 @@ pub fn view(config_dir: &Path) -> View {
     }
 }
 
-/// Turn one kind of fix on or off, keeping the others as they are.
+/// Turn one kind of fix, or the watchers, on or off, keeping the others as
+/// they are.
 pub fn set_fix(config_dir: &Path, id: &str, on: bool) -> Result<View, String> {
+    if id == WATCHERS_ID {
+        let _lock = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+        crate::nudges::set_switch(config_dir, on)?;
+        return Ok(view(config_dir));
+    }
     let fix: FixType = serde_json::from_value(json!(id))
         .map_err(|_| "That switch is gone. Settings now shows what is left.".to_string())?;
     let _lock = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());

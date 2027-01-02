@@ -398,6 +398,67 @@ fn link_at(s: &str) -> Option<(String, String, usize)> {
     Some((text.to_string(), url.to_string(), 1 + close + 2 + end + 1))
 }
 
+fn mark_run(bytes: &[u8], at: usize) -> usize {
+    bytes[at..].iter().take_while(|&&b| b == bytes[at]).count()
+}
+
+/// Where the closer `m` starts in `body`, stepping over code, links and nested
+/// emphasis. Falls back to the first `m` when that finds none.
+fn closer_at(body: &str, m: &str) -> Option<usize> {
+    let first = body.find(m)?;
+    if first == 0 {
+        return Some(0);
+    }
+    let bytes = body.as_bytes();
+    let mark = m.as_bytes()[0];
+    let mut singles = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'`' => {
+                let ticks = mark_run(bytes, i);
+                let from = i + ticks;
+                i = body[from..]
+                    .find(&body[i..from])
+                    .map_or(from, |end| from + end + ticks);
+            }
+            b'[' => i += link_at(&body[i..]).map_or(1, |(_, _, used)| used),
+            c if c == mark => {
+                let run = mark_run(bytes, i);
+                if m.len() == 2 {
+                    if run >= 2 {
+                        // `**a *b***`: the first mark of the run closes the
+                        // inner emphasis.
+                        let shared = run == 3 && singles % 2 == 1 && c != b'~';
+                        return Some(if shared { i + 1 } else { i });
+                    }
+                    if c != b'~' {
+                        singles += 1;
+                    }
+                    i += 1;
+                } else {
+                    // `*a **b** c*`: step over the inner bold.
+                    let pair = &body[i..i + run.min(2)];
+                    match body[i + 2.min(run)..].find(pair) {
+                        Some(inner) if run == 2 && inner > 0 => i += 2 + inner + 2,
+                        _ => return Some(i),
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Some(first)
+}
+
+/// Length of `inner` in `***inner***`.
+fn bold_italic_len(rest: &str) -> Option<usize> {
+    if mark_run(rest.as_bytes(), 0) != 3 {
+        return None;
+    }
+    rest[3..].find(&rest[..3]).filter(|&len| len > 0)
+}
+
 /// Inline spans for one line. Unclosed markers stay text.
 pub fn md_spans(line: &str) -> Vec<MdSpan> {
     let mut out = Vec::new();
@@ -425,7 +486,11 @@ pub fn md_spans(line: &str) -> Vec<MdSpan> {
                 if rest.starts_with("**") || (rest.starts_with("__") && !word_char(prev)) =>
             {
                 let m = &rest[..2];
-                if let Some(end) = rest[2..].find(m) {
+                if let Some(len) = bold_italic_len(rest) {
+                    let one = &rest[..1];
+                    let inner = format!("{one}{}{one}", &rest[3..3 + len]);
+                    hit = Some((MdSpan::Bold(inner), 6 + len));
+                } else if let Some(end) = closer_at(&rest[2..], m) {
                     if end > 0 {
                         hit = Some((MdSpan::Bold(rest[2..2 + end].to_string()), 2 + end + 2));
                     }
@@ -437,7 +502,7 @@ pub fn md_spans(line: &str) -> Vec<MdSpan> {
                 let opens = !word_char(prev) || bytes[i] == b'*';
                 let next = rest[1..].chars().next();
                 if opens && next.is_some_and(|c| !c.is_whitespace()) {
-                    if let Some(end) = rest[1..].find(m) {
+                    if let Some(end) = closer_at(&rest[1..], m) {
                         let inner = &rest[1..1 + end];
                         let after = rest[1 + end + 1..].chars().next();
                         let closes = !inner.ends_with(char::is_whitespace)
@@ -449,7 +514,7 @@ pub fn md_spans(line: &str) -> Vec<MdSpan> {
                 }
             }
             b'~' if rest.starts_with("~~") => {
-                if let Some(end) = rest[2..].find("~~") {
+                if let Some(end) = closer_at(&rest[2..], "~~") {
                     if end > 0 {
                         hit = Some((MdSpan::Strike(rest[2..2 + end].to_string()), 2 + end + 2));
                     }
@@ -488,19 +553,58 @@ pub fn md_spans(line: &str) -> Vec<MdSpan> {
     out
 }
 
-/// Plain text of a line with markers dropped. Used for width and search.
-pub fn md_plain(line: &str) -> String {
-    md_spans(line)
-        .into_iter()
-        .map(|s| match s {
+const MAX_SPAN_DEPTH: usize = 4;
+
+/// Spans nested inside emphasis or a link label. Empty when there are none.
+/// `depth` is how many spans already enclose `span`.
+pub fn md_inner_spans(span: &MdSpan, depth: usize) -> Vec<MdSpan> {
+    if depth >= MAX_SPAN_DEPTH {
+        return Vec::new();
+    }
+    let (text, in_link) = match span {
+        MdSpan::Text(_) | MdSpan::Code(_) => return Vec::new(),
+        MdSpan::Bold(t) | MdSpan::Italic(t) | MdSpan::Strike(t) => (t, false),
+        MdSpan::Link { text, url } if text == url => return Vec::new(),
+        MdSpan::Link { text, .. } => (text, true),
+    };
+    let mut spans = Vec::new();
+    for s in md_spans(text) {
+        match s {
+            MdSpan::Text(t) => push_text(&mut spans, &t),
+            // A link can't hold another link.
+            MdSpan::Link { text, .. } if in_link => push_text(&mut spans, &text),
+            other => spans.push(other),
+        }
+    }
+    if spans.iter().all(|s| matches!(s, MdSpan::Text(_))) {
+        spans.clear();
+    }
+    spans
+}
+
+fn push_plain(spans: &[MdSpan], depth: usize, out: &mut String) {
+    for s in spans {
+        let inner = md_inner_spans(s, depth);
+        if !inner.is_empty() {
+            push_plain(&inner, depth + 1, out);
+            continue;
+        }
+        match s {
             MdSpan::Text(t)
             | MdSpan::Bold(t)
             | MdSpan::Italic(t)
             | MdSpan::Strike(t)
-            | MdSpan::Code(t) => t,
-            MdSpan::Link { text, .. } => text,
-        })
-        .collect()
+            | MdSpan::Code(t) => out.push_str(t),
+            MdSpan::Link { text, .. } => out.push_str(text),
+        }
+    }
+}
+
+/// Plain text of a line with markers dropped. Used for width and search.
+pub fn md_plain(line: &str) -> String {
+    let mut out = String::new();
+    push_plain(&md_spans(line), 0, &mut out);
+    out
 }
 
 /// Token class for code colouring.
@@ -950,5 +1054,21 @@ mod tests {
     fn unterminated_string_runs_to_end_of_line() {
         let t = code_tokens("js", "let s = 'open");
         assert_eq!(t.last().unwrap(), &(CodeTok::Str, "'open".into()));
+    }
+
+    #[test]
+    fn nested_markers_are_dropped_from_plain_text() {
+        assert_eq!(md_plain("Run **`npm install`** now"), "Run npm install now");
+        assert_eq!(md_plain("**[docs](https://x.ai)**"), "docs");
+        assert_eq!(md_plain("[**docs**](https://x.ai)"), "docs");
+        assert_eq!(md_plain("***both***"), "both");
+        assert_eq!(md_plain("*see **this** here*"), "see this here");
+        assert_eq!(md_plain("**see *this***"), "see this");
+        assert_eq!(
+            md_spans("**use `a**b` here**"),
+            vec![MdSpan::Bold("use `a**b` here".into())]
+        );
+        assert_eq!(md_plain("`**literal**`"), "**literal**");
+        assert_eq!(md_plain("https://x.ai/a*b*c"), "https://x.ai/a*b*c");
     }
 }

@@ -1334,6 +1334,15 @@ impl ReplyAccum {
         &self.reply
     }
 
+    /// The segment the next [`Self::push_text`] adds to.
+    pub fn open_segment(&self) -> &str {
+        if self.after_tool {
+            return "";
+        }
+        let start = self.cuts.iter().copied().max().unwrap_or(0);
+        self.reply.get(start..).unwrap_or("")
+    }
+
     pub fn push_text(&mut self, text: &str) {
         if self.after_tool {
             self.mark = self.reply.len();

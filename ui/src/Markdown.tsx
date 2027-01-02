@@ -18,6 +18,7 @@ import { highlightCodeBlock } from "./features/chat/shikiHighlight";
 import {
   codeTokens,
   mdBlocks,
+  mdInnerSpans,
   mdLines,
   mdLinkOk,
   mdPlain,
@@ -34,7 +35,7 @@ export const COPIED_LABEL = "Copied";
 export const COPY_FAILED_LABEL = "Can't copy";
 const COPY_FLASH_MS = 1500;
 
-function Link({ text, url }: { text: string; url: string }) {
+function Link({ text, url }: { text: ReactNode; url: string }) {
   // md_spans only builds http(s) links; check again before anything opens.
   if (!mdLinkOk(url)) return <>{text}</>;
   function onClick(event: MouseEvent<HTMLAnchorElement>) {
@@ -50,20 +51,23 @@ function Link({ text, url }: { text: string; url: string }) {
   );
 }
 
-function Span({ span }: { span: MdSpan }) {
+function Span({ span, depth = 0 }: { span: MdSpan; depth?: number }) {
+  const inner = mdInnerSpans(span, depth);
+  const body: ReactNode =
+    inner.length > 0 ? inner.map((s, i) => <Span key={i} span={s} depth={depth + 1} />) : span.text;
   switch (span.kind) {
     case "text":
       return <>{span.text}</>;
     case "bold":
-      return <strong>{span.text}</strong>;
+      return <strong>{body}</strong>;
     case "italic":
-      return <em>{span.text}</em>;
+      return <em>{body}</em>;
     case "strike":
-      return <s className="md-strike">{span.text}</s>;
+      return <s className="md-strike">{body}</s>;
     case "code":
       return <code className="md-inline-code">{span.text}</code>;
     case "link":
-      return <Link text={span.text} url={span.url} />;
+      return <Link text={body} url={span.url} />;
   }
 }
 

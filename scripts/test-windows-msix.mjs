@@ -149,3 +149,26 @@ test("release.yml ships unsigned Store MSIX alongside NSIS, Linux, macOS, SHA256
     assert.doesNotMatch(readme, forbidden);
   }
 });
+
+test("release notes send Windows users to the installer while the MSIX publisher is a placeholder", () => {
+  const workflow = readFileSync(
+    path.join(ROOT, ".github", "workflows", "release.yml"),
+    "utf8",
+  ).replace(/\r\n/g, "\n");
+  const body = workflow.match(/^ {10}body: \|\n((?: {12}.*\n|\n)+)/m);
+  assert.ok(body, "release.yml has a release notes body");
+  const paragraphs = body[1].split(/\n\s*\n/).map((p) => p.replace(/\s+/g, " ").trim());
+  const windows = paragraphs.filter((p) => p.startsWith("**Windows"));
+  assert.equal(windows.length, 1);
+  assert.match(windows[0], /^\*\*Windows:\*\* run `Nyx-Agent-Setup-\*\.exe`/);
+
+  const xml = buildMsixManifest(VERSION, ROOT);
+  if (xml.includes('Publisher="CN=REPLACE_WITH_PARTNER_CENTER_PUBLISHER"')) {
+    assert.doesNotMatch(paragraphs.join(" "), /install\s+from\s+(the\s+)?Microsoft Store/i);
+    const msix = paragraphs.find((p) => p.includes("`Nyx-Agent-*.msix`"));
+    assert.equal(
+      msix,
+      "`Nyx-Agent-*.msix` is for Microsoft Store submission only and can't be installed directly. Use the installer above.",
+    );
+  }
+});

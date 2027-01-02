@@ -19,6 +19,9 @@ use crate::skills::clip_chars;
 
 const CONTEXT_CAP: usize = 2_000;
 const REASON_CAP: usize = 500;
+const RESPONSE_CAP: usize = 8_000;
+/// Where a plugin hook finds its plugin's folder.
+const PLUGIN_ROOT_VARS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "GROK_PLUGIN_ROOT"];
 const MAX_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +99,8 @@ pub enum PromptHook {
 
 struct Installed {
     hooks: Vec<Loaded>,
+    /// Context from SessionStart hooks, until the first prompt takes it.
+    start_context: String,
 }
 
 pub struct HookGuard {
@@ -397,12 +402,31 @@ pub fn has_turn_hooks(session: &str) -> bool {
         "PostToolUse",
         "PostToolUseFailure",
     ];
-    sessions()
-        .get(session)
-        .is_some_and(|i| i.hooks.iter().any(|h| TURN.contains(&h.event.as_str())))
+    sessions().get(session).is_some_and(|i| {
+        !i.start_context.is_empty() || i.hooks.iter().any(|h| TURN.contains(&h.event.as_str()))
+    })
 }
 
+/// Runs the prompt hooks. Context SessionStart hooks left goes ahead of
+/// theirs, on the first prompt that gets through.
 pub fn on_user_prompt(session: &str, workspace: &Path, text: &str) -> PromptHook {
+    match prompt_hooks(session, workspace, text) {
+        PromptHook::Continue { context } => {
+            let mut all = sessions()
+                .get_mut(session)
+                .map(|i| std::mem::take(&mut i.start_context))
+                .unwrap_or_default();
+            if all.is_empty() {
+                return PromptHook::Continue { context };
+            }
+            push_note(&mut all, &context);
+            PromptHook::Continue { context: all }
+        }
+        blocked => blocked,
+    }
+}
+
+fn prompt_hooks(session: &str, workspace: &Path, text: &str) -> PromptHook {
     let found = hooks_matching(session, "UserPromptSubmit", &[text]);
     if found.is_empty() {
         return PromptHook::Continue {
@@ -489,8 +513,35 @@ pub fn on_hold_stream(session: &str, workspace: &Path) -> bool {
     false
 }
 
+/// Runs the SessionStart hooks and keeps the context each one returns for
+/// [`on_user_prompt`]. A SessionStart hook can't stop the session.
 pub fn on_session_start(session: &str, workspace: &Path, source: &str) {
-    observe(session, workspace, "SessionStart", source, "", "", false);
+    let event = "SessionStart";
+    let found = hooks_matching(session, event, &[source]);
+    if found.is_empty() {
+        return;
+    }
+    let cwd = workspace.display().to_string();
+    let body = payload(event, session, &cwd, "", "", "", false, source);
+    let env = identity_env(event, session, &cwd, "", "");
+    let mut all = String::new();
+    for hook in &found {
+        match run_chain(
+            std::slice::from_ref(hook),
+            workspace,
+            body.as_bytes(),
+            &env,
+            false,
+        ) {
+            Verdict::Allow { context } | Verdict::Ask { context, .. } => {
+                push_note(&mut all, &context)
+            }
+            Verdict::Deny { .. } | Verdict::None => {}
+        }
+    }
+    if let Some(installed) = sessions().get_mut(session) {
+        installed.start_context = all;
+    }
 }
 
 /// A session file is about to go away (`on_session_delete` / SessionEnd).
@@ -570,7 +621,7 @@ pub fn after_tool(
     arguments: &str,
     tool_use_id: &str,
     failed: bool,
-    _output: &str,
+    output: &str,
 ) -> String {
     let event = if failed {
         "PostToolUseFailure"
@@ -584,7 +635,7 @@ pub fn after_tool(
         return String::new();
     }
     let cwd = workspace.display().to_string();
-    let body = payload(
+    let mut body = payload_value(
         event,
         session,
         &cwd,
@@ -594,6 +645,12 @@ pub fn after_tool(
         false,
         "",
     );
+    let response = clip_chars(output, RESPONSE_CAP);
+    if failed {
+        body["error"] = json!(response);
+    }
+    body["tool_response"] = json!(response);
+    let body = body.to_string();
     let env = identity_env(event, session, &cwd, name, arguments);
     let mut extra = String::new();
     for hook in &found {
@@ -922,6 +979,29 @@ fn payload(
     stop_hook_active: bool,
     prompt: &str,
 ) -> String {
+    payload_value(
+        event,
+        session,
+        cwd,
+        tool_name,
+        tool_input,
+        tool_use_id,
+        stop_hook_active,
+        prompt,
+    )
+    .to_string()
+}
+
+fn payload_value(
+    event: &str,
+    session: &str,
+    cwd: &str,
+    tool_name: &str,
+    tool_input: &str,
+    tool_use_id: &str,
+    stop_hook_active: bool,
+    prompt: &str,
+) -> Value {
     let input = if tool_input.is_empty() {
         Value::Null
     } else {
@@ -945,7 +1025,6 @@ fn payload(
         "stop_hook_active": stop_hook_active,
         "prompt": prompt,
     })
-    .to_string()
 }
 
 fn identity_env(
@@ -1032,7 +1111,13 @@ fn sessions() -> std::sync::MutexGuard<'static, HashMap<String, Installed>> {
 }
 
 fn install(session: &str, hooks: Vec<Loaded>) -> HookGuard {
-    sessions().insert(session.to_string(), Installed { hooks });
+    sessions().insert(
+        session.to_string(),
+        Installed {
+            hooks,
+            start_context: String::new(),
+        },
+    );
     HookGuard {
         session: session.to_string(),
     }
@@ -1145,25 +1230,56 @@ fn load_raw(workspace: &Path, home: Option<&Path>, plugin_dirs: &[PathBuf]) -> V
             HookOrigin::Project,
         );
     }
-    for path in plugin_dirs {
-        if regular_file(path) {
-            push_settings(&mut raw, path, HookOrigin::Plugin);
-        } else {
-            push_dir(&mut raw, path, HookOrigin::Plugin);
-        }
-    }
     // Inline manifest hooks are only merged when the caller already asked for
     // plugin paths. An empty list stays a pure project/user scan.
-    if !plugin_dirs.is_empty() {
-        for (path, text) in crate::plugins::inline_hook_documents(workspace) {
-            raw.extend(parse_hooks(&text, &path, HookOrigin::Plugin));
+    let sources = if plugin_dirs.is_empty() {
+        Vec::new()
+    } else {
+        crate::plugins::hook_sources(workspace)
+    };
+    for path in plugin_dirs {
+        let mut hooks = Vec::new();
+        if regular_file(path) {
+            push_settings(&mut hooks, path, HookOrigin::Plugin);
+        } else {
+            push_dir(&mut hooks, path, HookOrigin::Plugin);
+        }
+        if let Some(source) = sources.iter().find(|source| source.paths.contains(path)) {
+            set_plugin_root(&mut hooks, &source.root);
+        }
+        raw.extend(hooks);
+    }
+    for source in &sources {
+        if let Some((path, text)) = &source.inline {
+            let mut hooks = parse_hooks(text, path, HookOrigin::Plugin);
+            set_plugin_root(&mut hooks, &source.root);
+            raw.extend(hooks);
         }
     }
     raw
 }
 
+fn set_plugin_root(hooks: &mut [Loaded], root: &Path) {
+    let root = root.display().to_string();
+    for hook in hooks {
+        hook.env
+            .retain(|(key, _)| !PLUGIN_ROOT_VARS.contains(&key.as_str()));
+        for var in PLUGIN_ROOT_VARS {
+            hook.env.push((var.to_string(), root.clone()));
+        }
+    }
+}
+
 fn hook_key(hook: &Loaded) -> String {
-    format!("{}\n{}\n{}", hook.event, hook.command, hook.matcher)
+    let mut key = format!("{}\n{}\n{}", hook.event, hook.command, hook.matcher);
+    // The same command in two plugins runs two different scripts.
+    if hook.origin == HookOrigin::Plugin && hook.command.contains("PLUGIN_ROOT") {
+        if let Some((_, root)) = hook.env.iter().find(|(k, _)| k == PLUGIN_ROOT_VARS[0]) {
+            key.push('\n');
+            key.push_str(root);
+        }
+    }
+    key
 }
 
 fn dedupe(hooks: Vec<Loaded>) -> Vec<Loaded> {
@@ -2261,6 +2377,209 @@ mod tests {
             install_test_hooks(&session, vec![hook(test_echo(r#"{"hold":true}"#, Some(0)))]);
         assert!(on_hold_stream(&session, &dir), "exit 0 holds");
         drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_style_hook_commands_refuse_with_their_own_message() {
+        let dir = scratch("claude forms").join("my proj");
+        let hooks = dir.join(".claude").join("hooks");
+        let (file, body, runner) = if cfg!(windows) {
+            (
+                "check.cmd",
+                "@echo off\r\n>&2 echo refused-by-script\r\nexit /b 2\r\n",
+                "cmd /c",
+            )
+        } else {
+            (
+                "check.sh",
+                "#!/bin/sh\nprintf 'refused-by-script' >&2\nexit 2\n",
+                "sh",
+            )
+        };
+        write_hook(&hooks, file, body);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(hooks.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let session = format!("claude-forms-{}", std::process::id());
+        let mut forms = vec![
+            format!(r#""$CLAUDE_PROJECT_DIR"/.claude/hooks/{file}"#),
+            format!(r#"{runner} "$CLAUDE_PROJECT_DIR/.claude/hooks/{file}""#),
+            file.to_string(),
+        ];
+        if cfg!(windows) {
+            forms.push(format!("$CLAUDE_PROJECT_DIR/.claude/hooks/{file}"));
+        }
+        for command in forms {
+            let _guard = install_test_hooks(
+                &session,
+                vec![TestHook {
+                    event: "PreToolUse".into(),
+                    matcher: String::new(),
+                    command: command.clone(),
+                    timeout: Duration::from_secs(20),
+                    source_dir: hooks.clone(),
+                }],
+            );
+            let out = constrain_tool(ToolHook {
+                session: &session,
+                workspace: &dir,
+                decision: Decision::Run,
+                name: "write",
+                arguments: "{}",
+                tool_use_id: "t1",
+            });
+            assert_eq!(
+                out.decision,
+                Decision::Refuse("refused-by-script".into()),
+                "{command}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    fn prompt_context(session: &str, dir: &Path) -> String {
+        match on_user_prompt(session, dir, "hello") {
+            PromptHook::Continue { context } => context,
+            PromptHook::Block { reason } => panic!("blocked: {reason}"),
+        }
+    }
+
+    #[test]
+    fn session_start_context_rides_on_the_first_prompt_once() {
+        let dir = scratch("start-context");
+        let session = format!("start-context-{}", std::process::id());
+        let hook = |event: &str, command: String| TestHook {
+            event: event.into(),
+            matcher: String::new(),
+            command,
+            timeout: Duration::from_secs(20),
+            source_dir: dir.clone(),
+        };
+        let _guard = install_test_hooks(
+            &session,
+            vec![
+                hook(
+                    "SessionStart",
+                    test_echo(
+                        r#"{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"one"}}"#,
+                        None,
+                    ),
+                ),
+                hook("SessionStart", test_echo(r#"{"decision":"block"}"#, None)),
+                hook(
+                    "SessionStart",
+                    test_echo(r#"{"additionalContext":"two"}"#, None),
+                ),
+                hook(
+                    "UserPromptSubmit",
+                    test_echo(r#"{"additionalContext":"three"}"#, None),
+                ),
+            ],
+        );
+        on_session_start(&session, &dir, "startup");
+        assert_eq!(prompt_context(&session, &dir), "one\ntwo\nthree");
+        assert_eq!(prompt_context(&session, &dir), "three");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_start_context_reaches_the_first_model_request() {
+        use crate::Engine as _;
+        use std::sync::Arc;
+
+        struct NoHalt;
+        impl crate::HaltCheck for NoHalt {
+            fn halted(&self) -> bool {
+                false
+            }
+        }
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<String>>);
+        impl crate::ModelClient for Seen {
+            fn stream(
+                &self,
+                req: &crate::ResponsesRequest,
+                _cancel: &crate::CancelToken,
+                _sink: &mut dyn FnMut(crate::StreamEvent),
+            ) -> Result<crate::TurnOutput, crate::ClientError> {
+                let text: Vec<String> = req.input.iter().map(crate::message_text).collect();
+                self.0.lock().unwrap().push(text.join("\n"));
+                Ok(crate::TurnOutput {
+                    text: "ok".into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = scratch("start-engine");
+        let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let command = test_echo(
+            r#"{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"START-NOTE"}}"#,
+            None,
+        );
+        let doc = json!({"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": command, "timeout": 20}
+        ]}]}});
+        write_hook(&repo.join(".claude"), "settings.json", &doc.to_string());
+        set_folder_trust(&repo, true).unwrap();
+        let client = Arc::new(Seen::default());
+        let mut engine = crate::NativeEngine::new(crate::EngineParts {
+            client: client.clone(),
+            workspace: repo.clone(),
+            model: "grok-4.7".into(),
+            effort: None,
+            system: "sys".into(),
+            conversation_id: format!("start-engine-{}", std::process::id()),
+            auth_kind: crate::AuthKind::ApiKey,
+            max_turns: 1,
+            cancel: crate::CancelToken::new(),
+            steer: crate::SteerQueue::new(),
+            halt: Box::new(NoHalt),
+            gate: crate::Gate::phase_readonly(),
+            desktop: None,
+            permits: Arc::new(crate::gate::ClosedPermits),
+        });
+        engine
+            .prompt("tell me about tides", None, &mut |_| {})
+            .unwrap();
+        let seen = client.0.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "no model request");
+        assert_eq!(seen[0].matches("START-NOTE").count(), 1, "{}", seen[0]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_tool_hooks_get_the_capped_tool_output() {
+        let dir = scratch("tool-response");
+        let session = format!("tool-response-{}", std::process::id());
+        let hook = |event: &str| TestHook {
+            event: event.into(),
+            matcher: String::new(),
+            command: format!("cat > {event}.json"),
+            timeout: Duration::from_secs(20),
+            source_dir: dir.clone(),
+        };
+        let _guard = install_test_hooks(
+            &session,
+            vec![hook("PostToolUse"), hook("PostToolUseFailure")],
+        );
+        let read = |event: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(dir.join(format!("{event}.json"))).unwrap())
+                .unwrap()
+        };
+        after_tool(&session, &dir, "read_file", "{}", "t1", false, "line one");
+        assert_eq!(read("PostToolUse")["tool_response"], "line one");
+        let long = "x".repeat(20_000);
+        after_tool(&session, &dir, "read_file", "{}", "t2", true, &long);
+        let failed = read("PostToolUseFailure");
+        assert_eq!(failed["tool_response"], "x".repeat(8_000));
+        assert_eq!(failed["error"], "x".repeat(8_000));
         let _ = fs::remove_dir_all(&dir);
     }
 }
