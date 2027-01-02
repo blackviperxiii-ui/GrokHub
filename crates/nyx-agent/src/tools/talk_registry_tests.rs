@@ -291,3 +291,74 @@ fn print_lab_chat_offers_its_tools_up_front_and_other_chats_do_not() {
         assert!(!readonly.iter().any(|n| n == name), "{name}: {readonly:?}");
     }
 }
+
+#[test]
+fn main_chat_3d_model_ask_loads_cad_and_prep_tools_up_front() {
+    let s = "shell-main-chat-3d-ask";
+    let before = turn(s, &chat(), ON);
+    for name in [
+        "cad_status",
+        "cad_compile",
+        "cad_gen3d",
+        "cad_repair_export",
+        "print3d_slice",
+    ] {
+        assert!(
+            !names(&before).iter().any(|n| n == name),
+            "before should defer {name}"
+        );
+    }
+
+    ensure_media_tools(
+        s,
+        "generate me a detailed 3d printable model of a demon skull using black and red pla",
+    );
+    let after = turn(s, &chat(), ON);
+    let sent = names(&after);
+    for name in PRINTABLE_3D_TOOLS {
+        assert!(sent.iter().any(|n| n == name), "missing {name}: {sent:?}");
+    }
+    for action in ["print3d_start", "print3d_control", "print3d_upload"] {
+        assert!(
+            !sent.iter().any(|n| n == action),
+            "printer action {action} must stay deferred"
+        );
+    }
+    assert!(wire(&after).starts_with(wire(&before).trim_end_matches(']')));
+
+    // Read-only chat excludes write CAD/print3d tools while keeping cad_status.
+    let ro = "shell-main-chat-3d-ask-ro";
+    ensure_media_tools(
+        ro,
+        "generate me a detailed 3d printable model of a demon skull using black and red pla",
+    );
+    begin_turn(ro);
+    let readonly = names(&schemas_for_settings(&gate(true), ON));
+    assert!(
+        readonly.iter().any(|n| n == "cad_status"),
+        "cad_status should remain allowed in read-only chat"
+    );
+    for write_tool in [
+        "cad_compile",
+        "cad_gen3d",
+        "cad_repair_export",
+        "print3d_repair",
+        "print3d_slice",
+    ] {
+        assert!(
+            !readonly.iter().any(|n| n == write_tool),
+            "read-only chat must exclude {write_tool}: {readonly:?}"
+        );
+    }
+
+    // Casual chat loads none of them.
+    let casual = "shell-main-chat-casual-no-3d";
+    ensure_media_tools(casual, "hey, how's it going");
+    let casual_tools = names(&turn(casual, &chat(), ON));
+    for name in PRINTABLE_3D_TOOLS {
+        assert!(
+            !casual_tools.iter().any(|n| n == name),
+            "casual chat must not load {name}: {casual_tools:?}"
+        );
+    }
+}

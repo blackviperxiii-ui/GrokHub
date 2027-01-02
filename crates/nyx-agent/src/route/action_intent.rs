@@ -558,7 +558,221 @@ fn recover_pending_action(prior_user_texts: &[&str]) -> Option<ActionKind> {
     None
 }
 
+/// True when the latest user message asks to make, generate, design, create,
+/// model, build, or print a 3D printable model, figurine, print, or mesh.
+/// Deterministic and local: no model call, disk I/O, or network.
+pub fn is_printable_3d_model_request(text: &str) -> bool {
+    if is_internal_user_note(text) || is_quoted_instruction_only(text) {
+        return false;
+    }
+    let own = normalize(ask::own_words(text));
+    if own.is_empty()
+        || clears_pending_action(&own)
+        || is_bare_casual_ack(&own)
+        || is_greeting_only(&own)
+        || plan_only_no_execution(&own)
+        || is_how_to_question(&own)
+    {
+        return false;
+    }
+    is_printable_3d_model_ask(&own)
+}
+
+fn is_printable_3d_model_ask(lower: &str) -> bool {
+    if is_how_to_question(lower) {
+        return false;
+    }
+    const SOFTWARE_CODING_CUES: &[&str] = &[
+        "rust",
+        "cargo",
+        "crate",
+        "typescript",
+        "javascript",
+        "golang",
+        "repo",
+        "repository",
+        "pull request",
+        "unit test",
+        ".rs",
+        ".ts",
+        ".tsx",
+        "src/",
+        "parser",
+    ];
+    if SOFTWARE_CODING_CUES.iter().any(|c| lower.contains(c)) {
+        return false;
+    }
+    let toks = words(lower);
+    if toks.is_empty() {
+        return false;
+    }
+
+    const STRONG_VERBS: &[&str] = &[
+        "generate", "make", "create", "design", "build", "sculpt", "craft", "render", "produce",
+        "export",
+    ];
+    let has_strong_verb = toks.iter().any(|w| STRONG_VERBS.contains(w));
+
+    let clause_starts: Vec<&str> = lower
+        .split([',', '.', ';', '\n'])
+        .filter_map(|c| words(c).into_iter().next())
+        .collect();
+    const REQUEST_FRAMING: &[&str] = &[
+        "to print",
+        "to model",
+        "3d print",
+        "print me",
+        "print a",
+        "model me",
+        "model a",
+        "want to print",
+        "need to print",
+        "want to model",
+        "need to model",
+        "want a 3d",
+        "need a 3d",
+    ];
+    let has_ambiguous_verb = (toks.contains(&"model") || toks.contains(&"print"))
+        && (clause_starts
+            .iter()
+            .any(|w| *w == "model" || *w == "print")
+            || looks_like_action_ask(lower)
+            || REQUEST_FRAMING.iter().any(|p| lower.contains(p)));
+
+    if !has_strong_verb && !has_ambiguous_verb {
+        return false;
+    }
+
+    const PHRASES: &[&str] = &[
+        "3d printable",
+        "3d model",
+        "3d models",
+        "3d print",
+        "3d prints",
+        "3d mesh",
+        "3d figurine",
+        "3d miniature",
+        "3d sculpture",
+        "3d bust",
+        "3d object",
+        "3d part",
+        "printable model",
+        "printable figurine",
+        "printable miniature",
+        "printable mesh",
+        "printable part",
+        "printable bracket",
+        "cad model",
+        "watertight mesh",
+        "multi color print",
+        "multicolor print",
+    ];
+    if PHRASES.iter().any(|p| contains_word_phrase(&toks, p)) {
+        return true;
+    }
+
+    const FILE_OR_TOOL_TOKENS: &[&str] = &["stl", "3mf", "openscad", "scad"];
+    if toks.iter().any(|w| FILE_OR_TOOL_TOKENS.contains(w)) {
+        return true;
+    }
+
+    const WITH_3D: &[&str] = &[
+        "model",
+        "models",
+        "printable",
+        "print",
+        "prints",
+        "printing",
+        "mesh",
+        "meshes",
+        "figurine",
+        "figurines",
+        "miniature",
+        "miniatures",
+        "sculpture",
+        "statue",
+        "bust",
+        "bracket",
+        "enclosure",
+        "case",
+        "stand",
+        "holder",
+        "part",
+        "parts",
+        "pla",
+        "petg",
+        "abs",
+        "tpu",
+        "asa",
+        "resin",
+        "filament",
+        "slicer",
+    ];
+    if toks.contains(&"3d") && toks.iter().any(|w| WITH_3D.contains(w)) {
+        return true;
+    }
+
+    const WITH_PRINTABLE: &[&str] = &[
+        "model",
+        "models",
+        "mesh",
+        "meshes",
+        "figurine",
+        "figurines",
+        "miniature",
+        "miniatures",
+        "sculpture",
+        "statue",
+        "bust",
+        "part",
+        "parts",
+        "bracket",
+        "pla",
+        "petg",
+        "abs",
+        "tpu",
+        "resin",
+        "filament",
+        "3d",
+    ];
+    if toks.contains(&"printable") && toks.iter().any(|w| WITH_PRINTABLE.contains(w)) {
+        return true;
+    }
+
+    const PRINT_CONTEXT: &[&str] = &[
+        "3d",
+        "printable",
+        "print",
+        "printing",
+        "pla",
+        "petg",
+        "abs",
+        "tpu",
+        "resin",
+        "filament",
+        "stl",
+        "3mf",
+        "blender",
+        "cad",
+        "openscad",
+        "slicer",
+    ];
+    if (toks.contains(&"figurine") || toks.contains(&"figurines"))
+        && (has_strong_verb || has_ambiguous_verb || toks.iter().any(|w| PRINT_CONTEXT.contains(w)))
+    {
+        return true;
+    }
+
+    let has_mesh_or_mini = toks
+        .iter()
+        .any(|w| matches!(*w, "miniature" | "miniatures" | "mesh" | "meshes"));
+    has_mesh_or_mini && toks.iter().any(|w| PRINT_CONTEXT.contains(w))
+}
+
 fn classify_direct_action(lower: &str) -> Option<ActionKind> {
+    if is_printable_3d_model_ask(lower) {
+        return Some(ActionKind::Agentic);
+    }
     if !looks_like_action_ask(lower) {
         return None;
     }
@@ -997,6 +1211,85 @@ mod tests {
                 "expected false for: {msg:?}"
             );
         }
+    }
+
+    #[test]
+    fn printable_3d_model_requests_classify_as_agentic() {
+        let exact =
+            "generate me a detailed 3d printable model of a demon skull using black and red pla";
+        assert!(is_printable_3d_model_request(exact));
+        assert_eq!(
+            classify(exact, &[]),
+            Some(ActionIntent {
+                kind: ActionKind::Agentic,
+                inherits_prior: false,
+            })
+        );
+
+        for ask in [
+            "make a 3d printable figurine of a dragon",
+            "design an stl bracket for my desk",
+            "create a 3mf mesh of a phone stand",
+            "model a demon skull figurine",
+            "can you 3d print a miniature dragon?",
+            "generate a printable mesh for a cable holder",
+            "build an openscad enclosure for a sensor",
+        ] {
+            assert!(is_printable_3d_model_request(ask), "expected true: {ask:?}");
+            assert_eq!(
+                classify(ask, &[]),
+                Some(ActionIntent {
+                    kind: ActionKind::Agentic,
+                    inherits_prior: false,
+                }),
+                "expected Agentic for: {ask:?}"
+            );
+        }
+
+        // Go-ahead inherits Agentic after a printable 3D model request.
+        assert_eq!(
+            classify("go ahead", &[exact]),
+            Some(ActionIntent {
+                kind: ActionKind::Agentic,
+                inherits_prior: true,
+            })
+        );
+    }
+
+    #[test]
+    fn printable_3d_model_detector_rejects_casual_questions_and_code_asks() {
+        for msg in [
+            "hey, how's it going",
+            "looks like we finally got the print going right",
+            "how do i design a 3d printable model?",
+            "what is a 3mf file?",
+            "generate a poem about a skull",
+            "make me a picture of a demon skull",
+            "print this PDF",
+            "> generate a 3d printable model of a skull",
+            "just plan a 3d printable model, don't change anything",
+        ] {
+            assert!(
+                !is_printable_3d_model_request(msg),
+                "expected false: {msg:?}"
+            );
+            assert_ne!(
+                classify(msg, &[]).map(|i| i.kind),
+                Some(ActionKind::Agentic),
+                "must not be Agentic: {msg:?}"
+            );
+        }
+
+        // Explicit software-repo coding asks with STL/3D words stay Coding.
+        let code_ask = "build a rust crate for parsing stl";
+        assert!(!is_printable_3d_model_request(code_ask));
+        assert_eq!(
+            classify(code_ask, &[]),
+            Some(ActionIntent {
+                kind: ActionKind::Coding,
+                inherits_prior: false,
+            })
+        );
     }
 }
 

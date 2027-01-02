@@ -656,6 +656,12 @@ struct TurnState {
     visible_reply_recovery: bool,
     /// Set by empty-reply finalization when a completion check failed on an `EndTurn` exit.
     pub(super) completion_failed: bool,
+    /// One retry already ran because every tool call this turn failed without admitting it.
+    all_failed_retried: bool,
+    /// One retry already ran because the reply paraphrased system/environment notes.
+    paraphrase_retried: bool,
+    /// One retry already ran because the reply claimed a memory write with none this turn.
+    memory_claim_retried: bool,
 }
 
 impl TurnState {
@@ -828,6 +834,9 @@ impl TurnState {
             },
             visible_reply_recovery: false,
             completion_failed: false,
+            all_failed_retried: false,
+            paraphrase_retried: false,
+            memory_claim_retried: false,
         }
     }
 }
