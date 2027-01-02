@@ -25,10 +25,13 @@ export function isShellLine(draft: string, remote = false): boolean {
 export function useSlashHits(
   draft: string,
   codeSession = false,
+  /** The chat whose attached project's skills the list shows. */
+  conversationId?: string,
 ): { rows: SlashHit[]; fresh: boolean } {
-  const [hits, setHits] = useState<{ for: string; code: boolean; rows: SlashHit[] }>({
+  const [hits, setHits] = useState<{ for: string; code: boolean; chat?: string; rows: SlashHit[] }>({
     for: "",
     code: codeSession,
+    chat: conversationId,
     rows: [],
   });
   const asked = useRef(0);
@@ -38,20 +41,24 @@ export function useSlashHits(
     // Not a bare `/word`: the hook returns no rows, and the counter bump
     // drops any answer still on its way.
     if (!bare) return;
-    const req = codeSession ? slashHits(draft, { codeSession: true }) : slashHits(draft);
+    const req = conversationId
+      ? slashHits(draft, { conversationId, codeSession })
+      : codeSession
+        ? slashHits(draft, { codeSession: true })
+        : slashHits(draft);
     req.then(
       (rows) => {
         if (n === asked.current) {
-          setHits({ for: draft, code: codeSession, rows: Array.isArray(rows) ? rows : [] });
+          setHits({ for: draft, code: codeSession, chat: conversationId, rows: Array.isArray(rows) ? rows : [] });
         }
       },
       () => {
-        if (n === asked.current) setHits({ for: draft, code: codeSession, rows: [] });
+        if (n === asked.current) setHits({ for: draft, code: codeSession, chat: conversationId, rows: [] });
       },
     );
-  }, [draft, bare, codeSession]);
+  }, [draft, bare, codeSession, conversationId]);
   return bare
-    ? { rows: hits.rows, fresh: hits.for === draft && hits.code === codeSession }
+    ? { rows: hits.rows, fresh: hits.for === draft && hits.code === codeSession && hits.chat === conversationId }
     : { rows: [], fresh: false };
 }
 

@@ -5,7 +5,7 @@
 //! JSON is the raw transcript with roles, for tools and diffs.
 
 use crate::chat_view::{visible_chat_refs, ChatKind};
-use crate::md::{md_blocks, md_link_ok, md_spans, MdAlign, MdBlock, MdSpan};
+use crate::md::{md_blocks, md_inner_spans, md_link_ok, md_spans, MdAlign, MdBlock, MdSpan};
 
 /// Formats `/export` writes. Markdown is the bare `/export`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,20 +53,32 @@ pub fn html_escape(s: &str) -> String {
 }
 
 fn spans_html(line: &str) -> String {
+    nested_spans_html(&md_spans(line), 0)
+}
+
+fn nested_spans_html(spans: &[MdSpan], depth: usize) -> String {
     let mut out = String::new();
-    for span in md_spans(line) {
+    for span in spans {
+        let inner = md_inner_spans(span, depth);
+        let body = |t: &str| {
+            if inner.is_empty() {
+                html_escape(t)
+            } else {
+                nested_spans_html(&inner, depth + 1)
+            }
+        };
         match span {
-            MdSpan::Text(t) => out.push_str(&html_escape(&t)),
-            MdSpan::Bold(t) => out.push_str(&format!("<strong>{}</strong>", html_escape(&t))),
-            MdSpan::Italic(t) => out.push_str(&format!("<em>{}</em>", html_escape(&t))),
-            MdSpan::Strike(t) => out.push_str(&format!("<del>{}</del>", html_escape(&t))),
-            MdSpan::Code(t) => out.push_str(&format!("<code>{}</code>", html_escape(&t))),
-            MdSpan::Link { text, url } if md_link_ok(&url) => out.push_str(&format!(
+            MdSpan::Text(t) => out.push_str(&html_escape(t)),
+            MdSpan::Bold(t) => out.push_str(&format!("<strong>{}</strong>", body(t))),
+            MdSpan::Italic(t) => out.push_str(&format!("<em>{}</em>", body(t))),
+            MdSpan::Strike(t) => out.push_str(&format!("<del>{}</del>", body(t))),
+            MdSpan::Code(t) => out.push_str(&format!("<code>{}</code>", html_escape(t))),
+            MdSpan::Link { text, url } if md_link_ok(url) => out.push_str(&format!(
                 "<a href=\"{}\" rel=\"noopener noreferrer\">{}</a>",
-                html_escape(&url),
-                html_escape(&text)
+                html_escape(url),
+                body(text)
             )),
-            MdSpan::Link { text, .. } => out.push_str(&html_escape(&text)),
+            MdSpan::Link { text, .. } => out.push_str(&body(text)),
         }
     }
     out
@@ -535,5 +547,13 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("No model ran"), "{md}");
+    }
+
+    #[test]
+    fn html_keeps_nested_formatting() {
+        assert_eq!(
+            spans_html("**`a<b`** [**docs**](https://x.ai)"),
+            "<strong><code>a&lt;b</code></strong> <a href=\"https://x.ai\" rel=\"noopener noreferrer\"><strong>docs</strong></a>"
+        );
     }
 }

@@ -1572,6 +1572,8 @@ export interface BlueprintSlot {
   key: string;
   label: string;
   placeholder: string;
+  /** Set on a path field: the shell whose quoting the value needs. */
+  pathShell?: "bash" | "powershell";
 }
 
 /** A slot-filled starter on the Automations Blueprints gallery. */
@@ -3908,6 +3910,8 @@ export interface LibraryRow {
   about: string;
   bucket?: LocalBucket;
   state: LibraryRowState;
+  /** The model's files are here and only its engine is missing. */
+  needsEngine?: boolean;
 }
 
 export interface LibraryQueueOffer {
@@ -6782,6 +6786,8 @@ export interface PulseAutoPause {
 
 export interface PulseAuto {
   fixes: PulseAutoFix[];
+  /** One switch for the watchers this computer can run; saved through `setPulseAutoFix`. */
+  watchers?: PulseAutoFix | null;
   reminders: boolean;
   pause: PulseAutoPause;
 }

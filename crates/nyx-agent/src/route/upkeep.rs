@@ -33,7 +33,9 @@ use super::heal::{heal_messages, joined_messages, HealMsg, HealNotes};
 use super::local::{self, LocalSource};
 use super::providers;
 use super::quota::QuotaPoll;
-use super::refresh::{fold_health, probe_next, recover, run_refresh, RefreshDone, RefreshJob};
+use super::refresh::{
+    fold_health, probe_next, queue_due_retries, recover, run_refresh, RefreshDone, RefreshJob,
+};
 use super::signals::{LedgerOutcomeSource, SpanVerifySource};
 use super::sources::{probe_model, rebuild_table, XaiApiSource};
 
@@ -156,6 +158,15 @@ impl Upkeep {
         } else if ran.folded && !offline {
             let bearer = sign_in.as_ref().map(|s| s.0.as_str());
             self.quota.run(config_dir, bearer, now_ms);
+            if let Some((bearer, credential)) = sign_in
+                && let Some(plan) = plan_bearer(config_dir, Some(bearer), *credential)
+                && queue_due_retries(config_dir, now_ms)
+            {
+                probe_queued(config_dir, plan, *credential);
+                let joined = rebuild_table(config_dir, Some(plan), false, now_ms).joined;
+                ran.notices
+                    .extend(heal_after(config_dir, &[], &joined, now_ms));
+            }
         }
         if self
             .last_learn_ms
@@ -270,6 +281,14 @@ fn plan_bearer<'a>(
     bearer.filter(|_| credential == Credential::Plan && !super::free_roster::on(config_dir))
 }
 
+fn probe_queued(config_dir: &Path, bearer: &str, credential: Credential) {
+    while probe_next(config_dir, credential, nyx_core::now_ms(), &mut |m, c| {
+        probe_model(config_dir, bearer, m, c)
+    })
+    .is_some()
+    {}
+}
+
 /// A refresh, and the models the rebuilt table ranked for the first time.
 fn refresh(config_dir: &Path, now_ms: u64, sign_in: &SignIn) -> (RefreshDone, Vec<String>) {
     // No sign-in read: the credential the last refresh proved stands until a
@@ -308,11 +327,7 @@ fn refresh(config_dir: &Path, now_ms: u64, sign_in: &SignIn) -> (RefreshDone, Ve
     // A key rebuilds the table from metadata.
     let plan = plan_bearer(config_dir, bearer.as_deref(), credential);
     if let Some(b) = plan {
-        while probe_next(config_dir, credential, nyx_core::now_ms(), &mut |m, c| {
-            probe_model(config_dir, b, m, c)
-        })
-        .is_some()
-        {}
+        probe_queued(config_dir, b, credential);
     }
     let joined = rebuild_table(config_dir, plan, false, now_ms).joined;
     (done, joined)

@@ -708,3 +708,139 @@ fn cascade_replacement_keeps_qwen_until_download_is_verified() {
     assert!(pending(&cfg).is_empty());
     let _ = fs::remove_dir_all(&cfg);
 }
+
+fn pin(cfg: &Path, id: &str) {
+    let v = serde_json::json!({ "preferredModel": id, "autoSwitchTooSlow": true });
+    fs::write(cfg.join("local_ai.json"), v.to_string()).unwrap();
+}
+
+fn settings(cfg: &Path) -> serde_json::Value {
+    read(&cfg.join("local_ai.json"))
+}
+
+#[test]
+fn a_pin_follows_the_replacement() {
+    let cfg = tmp("pin-follows");
+    install_old(&cfg);
+    pin(&cfg, "old-q4");
+    record(&cfg, retire(&[old_row()], &[new_row()]));
+    let env = Fake::new(&[new_row()]);
+
+    // A failed download leaves the pin where it was.
+    run(&cfg, &dirs(&cfg), &env, 1_000);
+    assert_eq!(settings(&cfg)["preferredModel"], "old-q4");
+
+    env.serve("new.bin", NEW_BODY);
+    run(&cfg, &dirs(&cfg), &env, 2_000);
+    assert_eq!(
+        settings(&cfg),
+        serde_json::json!({ "preferredModel": "new-q5", "autoSwitchTooSlow": true })
+    );
+    let _ = fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn a_pin_by_path_follows_and_another_pin_stays() {
+    let cfg = tmp("pin-path");
+    let dir = install_old(&cfg);
+    let env = Fake::new(&[new_row()]);
+    env.serve("new.bin", NEW_BODY);
+    pin(&cfg, &dir.join("old.bin").to_string_lossy());
+    record(&cfg, retire(&[old_row()], &[new_row()]));
+    run(&cfg, &dirs(&cfg), &env, 1_000);
+    assert_eq!(settings(&cfg)["preferredModel"], "new-q5");
+
+    install_old(&cfg);
+    pin(&cfg, "other-q4");
+    record(&cfg, retire(&[old_row()], &[new_row()]));
+    run(&cfg, &dirs(&cfg), &env, 2_000);
+    assert_eq!(settings(&cfg)["preferredModel"], "other-q4");
+    let _ = fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn a_pinned_model_dropped_for_good_stays_until_unpinned() {
+    let cfg = tmp("pin-dropped");
+    let dir = install_old(&cfg);
+    pin(&cfg, "old-q4");
+    record(&cfg, retire(&[old_row()], &[]));
+    let env = Fake::new(&[]);
+
+    assert_eq!(run(&cfg, &dirs(&cfg), &env, 1_000), Vec::<String>::new());
+    assert_eq!(fs::read(dir.join("old.bin")).unwrap(), OLD_BODY);
+    assert_eq!(pending(&cfg).len(), 1);
+
+    pin(&cfg, "");
+    assert_eq!(
+        run(&cfg, &dirs(&cfg), &env, 2_000),
+        vec!["Removed Old Model: it is no longer in the catalog and nothing was using it."]
+    );
+    assert!(!dir.join("old.bin").exists());
+    let _ = fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn a_newer_catalog_at_start_lists_what_changed() {
+    let cfg = tmp("seen");
+    let dir = install_old(&cfg);
+    note_catalog(&cfg, 5, &[old_row()]);
+    assert_eq!(pending(&cfg), Vec::new());
+
+    note_catalog(&cfg, 6, &[new_row()]);
+    assert_eq!(
+        pending(&cfg),
+        vec![Retired {
+            id: "old-q4".into(),
+            name: "Old Model".into(),
+            folder: Folder::Models,
+            files: vec!["old.bin".into()],
+            replaced_by: Some("new-q5".into()),
+            told: false,
+        }]
+    );
+    let env = Fake::new(&[new_row()]);
+    env.serve("new.bin", NEW_BODY);
+    run(&cfg, &dirs(&cfg), &env, 1_000);
+    assert_eq!(fs::read(dir.join("new.bin")).unwrap(), NEW_BODY);
+
+    // The same catalog again, and an older one, list nothing.
+    note_catalog(&cfg, 6, &[new_row()]);
+    note_catalog(&cfg, 5, &[old_row()]);
+    assert_eq!(pending(&cfg), Vec::new());
+    let _ = fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn starting_the_app_compares_with_the_catalog_seen_before() {
+    let cfg = tmp("tidy-seen");
+    note_catalog(&cfg, 0, &[old_row()]);
+    crate::catalog_update::tidy(&cfg, "stable");
+    let listed = pending(&cfg);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "old-q4");
+    assert_eq!(listed[0].replaced_by, None);
+    let _ = fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn only_a_changed_saved_catalog_waits_for_a_restart() {
+    assert!(!differs(&[old_row()], &[old_row()]));
+    let newer = row("old-q4", "Old Model", "old-2.bin", "Q4_K_M", NEW_BODY);
+    assert!(differs(&[old_row()], &[newer]));
+    assert!(differs(&[old_row()], &[old_row(), new_row()]));
+}
+
+#[test]
+fn a_waiting_replacement_stands_in_with_its_old_file() {
+    let cfg = tmp("stand-in");
+    let dir = install_old(&cfg);
+    let newer = row("old-q4", "Old Model", "old-2.bin", "Q4_K_M", NEW_BODY);
+    record(&cfg, retire(&[old_row()], &[newer]));
+    let found = stand_ins(&cfg, std::slice::from_ref(&dir));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0.id, "old-q4");
+    assert_eq!(found[0].1, dir.join("old.bin"));
+    fs::remove_file(dir.join("old.bin")).unwrap();
+    assert_eq!(stand_ins(&cfg, &[dir]), Vec::new());
+    let _ = fs::remove_dir_all(&cfg);
+}

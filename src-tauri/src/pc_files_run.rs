@@ -43,6 +43,8 @@ pub struct Run {
     models_ms: u64,
     backup_checked: bool,
     print_ms: u64,
+    fleet_ms: u64,
+    fleet: crate::print_lab::fleet_watch::FleetWatch,
 }
 
 /// What one beat did, for the tests.
@@ -51,7 +53,7 @@ pub struct Did {
     pub tidy_posted: bool,
     pub models_posted: usize,
     pub backup_posted: bool,
-    /// One per printer alert whose Pulse card was new.
+    /// One per new printer alert, from either printer list.
     pub print_notices: Vec<PrintNotice>,
 }
 
@@ -67,7 +69,7 @@ fn downloads() -> PathBuf {
 }
 
 /// Where installed apps leave a name: Start Menu shortcuts on Windows,
-/// desktop entries on Linux.
+/// app bundles on macOS, desktop entries on Linux.
 fn app_roots() -> Vec<PathBuf> {
     let start_menu = PathBuf::from("Microsoft")
         .join("Windows")
@@ -79,15 +81,21 @@ fn app_roots() -> Vec<PathBuf> {
         .map(|v| PathBuf::from(v).join(&start_menu))
         .collect();
     if !cfg!(windows) {
-        let home = home();
-        roots.extend([
-            PathBuf::from("/usr/share/applications"),
-            PathBuf::from("/var/lib/flatpak/exports/share/applications"),
-            home.join(".local/share/applications"),
-            home.join(".local/share/flatpak/exports/share/applications"),
-        ]);
+        roots.extend(unix_app_roots(std::env::consts::OS, &home()));
     }
     roots
+}
+
+fn unix_app_roots(os: &str, home: &Path) -> Vec<PathBuf> {
+    if os == "macos" {
+        return vec![PathBuf::from("/Applications"), home.join("Applications")];
+    }
+    vec![
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+        home.join(".local/share/applications"),
+        home.join(".local/share/flatpak/exports/share/applications"),
+    ]
 }
 
 // ---- Downloads tidy -------------------------------------------------------
@@ -409,24 +417,29 @@ fn on_lan(endpoint: &str) -> bool {
 }
 
 fn get_text(agent: &http::Agent, url: &str, api_key: Option<&str>) -> Option<String> {
+    ask(agent, url, api_key).ok()
+}
+
+/// [`get_text`], with the HTTP status of a refusal.
+fn ask(agent: &http::Agent, url: &str, api_key: Option<&str>) -> Result<String, Option<u16>> {
     let host_part = url.trim_start_matches("http://");
     if !on_lan(host_part.split('/').next().unwrap_or("")) {
-        return None;
+        return Err(None);
     }
     let mut req = agent.get(url);
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         req = req.header("X-Api-Key", key);
     }
-    let resp = req.call().ok()?;
+    let resp = req.call().map_err(|e| e.status())?;
     if !(200..300).contains(&resp.status()) {
-        return None;
+        return Err(Some(resp.status()));
     }
     let mut body = String::new();
     resp.into_reader()
         .take(512 * 1024)
         .read_to_string(&mut body)
-        .ok()?;
-    Some(body)
+        .map_err(|_| None)?;
+    Ok(body)
 }
 
 fn fetch_status(agent: &http::Agent, saved: &SavedPrinter) -> Option<PrinterStatus> {
@@ -448,19 +461,26 @@ fn fetch_status(agent: &http::Agent, saved: &SavedPrinter) -> Option<PrinterStat
     Some(status)
 }
 
-/// Ask a LAN address whether it is a Moonraker or OctoPrint printer.
-pub fn identify_printer(endpoint: &str) -> Result<SavedPrinter, String> {
+/// Ask a LAN address whether it is a Moonraker or OctoPrint printer. Both
+/// refusals name the "API key": the settings page shows its key box on that.
+pub fn identify_printer(endpoint: &str, api_key: Option<&str>) -> Result<SavedPrinter, String> {
     let endpoint = pc_files::lan_endpoint(endpoint)?;
+    let api_key = api_key.map(str::trim).filter(|k| !k.is_empty());
     let agent = agent();
     let base = base_url(&endpoint);
+    let mut refused = false;
     for (path, expect) in [
         ("/printer/info", PrinterKind::Moonraker),
         ("/server/info", PrinterKind::Moonraker),
         ("/api/version", PrinterKind::OctoPrint),
         ("/api/job", PrinterKind::OctoPrint),
     ] {
-        let Some(body) = get_text(&agent, &format!("{base}{path}"), None) else {
-            continue;
+        let body = match ask(&agent, &format!("{base}{path}"), api_key) {
+            Ok(body) => body,
+            Err(status) => {
+                refused |= matches!(status, Some(401 | 403));
+                continue;
+            }
         };
         let kind = identify_api(path, &body).unwrap_or(expect);
         let name = match kind {
@@ -480,10 +500,15 @@ pub fn identify_printer(endpoint: &str) -> Result<SavedPrinter, String> {
             kind,
             name,
             enabled: true,
-            api_key: None,
+            api_key: api_key.map(str::to_string),
         });
     }
-    Err("No Moonraker or OctoPrint printer answered at that address.".into())
+    Err(match (refused, api_key) {
+        (true, None) => "That printer needs an API key.",
+        (true, Some(_)) => "That printer refused the API key. Check it and try again.",
+        (false, _) => "No Moonraker or OctoPrint printer answered at that address.",
+    }
+    .into())
 }
 
 /// Keep the printer's webcam frame where Pulse reads card images; only a
@@ -544,6 +569,16 @@ fn print_tick(
         let Some(status) = fetch(&saved) else {
             continue;
         };
+        let own_pause = status.state == pa::PrintState::Paused
+            && pa::last_state(&ledger, &key) == Some(pa::PrintState::Printing)
+            && saved
+                .endpoint
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|at| pa::took_own_pause(at.ip()));
+        if own_pause {
+            pa::record_state(&mut ledger, &key, status.state);
+            continue;
+        }
         if let Some(alert) = pa::observe(&settings, &mut ledger, &key, &status, now) {
             let mut card = alert_card(&alert, now);
             if alert.camera_enabled {
@@ -642,6 +677,10 @@ pub fn beat(config_dir: &Path, pid: u32, now: u64, run: &mut Run) -> Did {
         did.print_notices = print_tick(config_dir, now, &fetch, &|p| {
             cache_snapshot(config_dir, &agent, p)
         });
+    }
+    if now.saturating_sub(run.fleet_ms) >= pa::POLL_EVERY_MS {
+        run.fleet_ms = now;
+        did.print_notices.extend(run.fleet.tick(config_dir, now));
     }
     did
 }

@@ -11,6 +11,33 @@ fn main() {
         std::process::exit(nyx_fps_probe::run_probe());
     }
     nyx_fps_probe::drop_privileges();
+    // Before `cli_reply`: uninstall scripts add `--version` so that an older
+    // build, which doesn't know this flag, prints its version and leaves.
+    #[cfg(desktop)]
+    if std::env::args().nth(1).as_deref() == Some(WIPE_KEYCHAIN_ARG) {
+        finish(
+            nyx_agent::keyring_blob::wipe_app_credentials()
+                .map(|n| format!("keychain wiped: {n} entries\n")),
+        );
+    }
+    // Before `cli_reply` too: `node --help` is the companion help.
+    #[cfg(desktop)]
+    if std::env::args().nth(1).as_deref() == Some("node") {
+        let args: Vec<String> = std::env::args().collect();
+        // Inside an AppImage argv[0] is a mount that goes away on exit.
+        let in_appimage = match (std::env::current_exe(), std::env::var_os("APPDIR")) {
+            (Ok(exe), Some(dir)) => !dir.is_empty() && exe.starts_with(dir),
+            _ => false,
+        };
+        let program = std::env::var("APPIMAGE")
+            .ok()
+            .filter(|p| in_appimage && !p.is_empty())
+            .unwrap_or_else(|| args[0].clone());
+        match nyx_shell::episode::run_node(nyx_shell::episode::hub_exe(), &program, &args[2..]) {
+            Ok(code) => std::process::exit(code),
+            Err(why) => finish(Err(why)),
+        }
+    }
     // Print and leave before the single-instance plugin, which would hand
     // these to an already running shell.
     if let Some(text) = cli_reply(std::env::args()) {
@@ -36,6 +63,10 @@ fn main() {
     }
     nyx_shell::run()
 }
+
+/// Delete every credential the app saved in the OS keychain (uninstall).
+#[cfg(desktop)]
+const WIPE_KEYCHAIN_ARG: &str = "--wipe-keychain";
 
 /// Set up, or remove, the login service that runs automations with the app
 /// closed.
@@ -76,6 +107,8 @@ nyx-agent --remove-automations   stop that\n  \
 nyx-agent --fleet-service        keep paired Fleet links connected with no window\n  \
 nyx-agent --install-fleet-service  keep Fleet links running when the app is quit\n  \
 nyx-agent --remove-fleet-service   stop that\n  \
+nyx-agent node …       lend this computer to the app on another one (nyx-agent node --help)\n  \
+nyx-agent --wipe-keychain  delete every credential the app saved (for uninstalling)\n  \
 nyx-agent --version\n\n\
 Headless tools (--mcp-self, bench local, --askpass) are in nyx-hub.\n"
                 ))

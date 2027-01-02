@@ -365,6 +365,63 @@ function linkAt(s: string): { text: string; url: string; used: number } | null {
   return { text, url, used: 1 + close + 2 + end + 1 };
 }
 
+function markRun(s: string, at: number): number {
+  let n = 0;
+  while (s[at + n] === s[at]) n++;
+  return n;
+}
+
+/** Where the closer `m` starts in `body`, stepping over code, links and nested
+ * emphasis. Falls back to the first `m` when that finds none. */
+function closerAt(body: string, m: string): number {
+  const first = body.indexOf(m);
+  if (first <= 0) return first;
+  let singles = 0;
+  let i = 0;
+  while (i < body.length) {
+    const c = body[i];
+    if (c === "`") {
+      const ticks = markRun(body, i);
+      const end = body.indexOf("`".repeat(ticks), i + ticks);
+      i = end < 0 ? i + ticks : end + ticks;
+      continue;
+    }
+    if (c === "[") {
+      const link = linkAt(body.slice(i));
+      i += link ? link.used : 1;
+      continue;
+    }
+    if (c !== m[0]) {
+      i++;
+      continue;
+    }
+    const run = markRun(body, i);
+    if (m.length === 2) {
+      // `**a *b***`: the first mark of the run closes the inner emphasis.
+      if (run >= 2) return run === 3 && singles % 2 === 1 && c !== "~" ? i + 1 : i;
+      if (c !== "~") singles++;
+      i++;
+    } else {
+      // `*a **b** c*`: step over the inner bold.
+      const inner = run === 2 ? body.indexOf(c + c, i + 2) : -1;
+      if (inner > i + 2) {
+        i = inner + 2;
+        continue;
+      }
+      return i;
+    }
+  }
+  return first;
+}
+
+/** Length of `inner` in `***inner***`, or -1. */
+function boldItalicLen(rest: string): number {
+  const c = rest[0];
+  if (markRun(rest, 0) !== 3) return -1;
+  const end = rest.indexOf(c.repeat(3), 3);
+  return end > 3 ? end - 3 : -1;
+}
+
 /** Inline spans for one line. Unclosed markers stay text. */
 export function mdSpans(line: string): MdSpan[] {
   const out: MdSpan[] = [];
@@ -385,14 +442,16 @@ export function mdSpans(line: string): MdSpan[] {
       }
     } else if ((c === "*" || c === "_") && (rest.startsWith("**") || (rest.startsWith("__") && !isAlnum(prev)))) {
       const m = rest.slice(0, 2);
-      const end = rest.slice(2).indexOf(m);
-      if (end > 0) hit = { span: { kind: "bold", text: rest.slice(2, 2 + end) }, used: 2 + end + 2 };
+      const both = boldItalicLen(rest);
+      const end = both > 0 ? -1 : closerAt(rest.slice(2), m);
+      if (both > 0) hit = { span: { kind: "bold", text: `${c}${rest.slice(3, 3 + both)}${c}` }, used: 6 + both };
+      else if (end > 0) hit = { span: { kind: "bold", text: rest.slice(2, 2 + end) }, used: 2 + end + 2 };
     } else if (c === "*" || c === "_") {
       // `snake_case` and `2*3*4` are not emphasis.
       const opens = !isAlnum(prev) || c === "*";
       const next = charAt(rest, 1);
       if (opens && next !== undefined && !isWs(next)) {
-        const end = rest.slice(1).indexOf(c);
+        const end = closerAt(rest.slice(1), c);
         if (end >= 0) {
           const inner = rest.slice(1, 1 + end);
           const after = charAt(rest, 1 + end + 1);
@@ -401,7 +460,7 @@ export function mdSpans(line: string): MdSpan[] {
         }
       }
     } else if (c === "~" && rest.startsWith("~~")) {
-      const end = rest.slice(2).indexOf("~~");
+      const end = closerAt(rest.slice(2), "~~");
       if (end > 0) hit = { span: { kind: "strike", text: rest.slice(2, 2 + end) }, used: 2 + end + 2 };
     } else if (c === "[") {
       const link = linkAt(rest);
@@ -426,11 +485,34 @@ export function mdSpans(line: string): MdSpan[] {
   return out;
 }
 
+const MAX_SPAN_DEPTH = 4;
+
+/** Spans nested inside emphasis or a link label. Empty when there are none. */
+export function mdInnerSpans(span: MdSpan, depth = 0): MdSpan[] {
+  if (depth >= MAX_SPAN_DEPTH || span.kind === "text" || span.kind === "code") return [];
+  if (span.kind === "link" && span.text === span.url) return [];
+  const inner = mdSpans(span.text);
+  const spans: MdSpan[] = [];
+  for (const s of inner) {
+    // A link can't hold another link.
+    if (s.kind === "text" || (span.kind === "link" && s.kind === "link")) pushText(spans, s.text);
+    else spans.push(s);
+  }
+  return spans.some((s) => s.kind !== "text") ? spans : [];
+}
+
+function plainOf(spans: MdSpan[], depth: number): string {
+  return spans
+    .map((s) => {
+      const inner = mdInnerSpans(s, depth);
+      return inner.length > 0 ? plainOf(inner, depth + 1) : s.text;
+    })
+    .join("");
+}
+
 /** Plain text of a line with markers dropped. */
 export function mdPlain(line: string): string {
-  return mdSpans(line)
-    .map((s) => s.text)
-    .join("");
+  return plainOf(mdSpans(line), 0);
 }
 
 const KEYWORDS = new Set([

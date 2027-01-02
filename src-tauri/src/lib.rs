@@ -139,6 +139,7 @@ mod mcp_app_frame;
 mod md_fixtures;
 pub mod memory;
 mod mission;
+pub mod mod_keys;
 pub mod model_library;
 pub mod model_wait;
 pub mod mods;
@@ -856,7 +857,7 @@ async fn slash_hits(
     code_session: Option<bool>,
 ) -> Result<Vec<slash::Hit>, String> {
     let config_dir = state.config_dir.clone();
-    let work = workspace(&state);
+    let work = workspace_of(&state, conversation_id.as_deref());
     let coding =
         code_session.unwrap_or_else(|| is_code_session(&state, conversation_id.as_deref()));
     off_main(move || {
@@ -966,7 +967,8 @@ fn run_slash_line(
         return Ok(done);
     }
     let bound = current(state).workspace;
-    let done = slash_ops::run(
+    let done = commands::chat_project::run_slash_op(
+        state,
         op,
         &slash_ops::Ctx {
             config_dir: &state.config_dir,
@@ -3277,6 +3279,9 @@ async fn run_automation_now(
     let settings = current(&state);
     let config_dir = state.config_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if let Some(ran) = automations::run_now_without_model(&config_dir, &id) {
+            return ran;
+        }
         let (route, gate) = run_now_route(&settings, by, &config_dir)?;
         automations::run_now(
             &config_dir,
@@ -6789,6 +6794,9 @@ pub fn run() {
             commands::games::mods_not_for_me,
             commands::games::mods_hide_game,
             mods_art::mods_icon,
+            mod_keys::mods_keys,
+            mod_keys::mods_save_key,
+            mod_keys::mods_forget_key,
             mods_install::mods_files,
             mods_install::mods_requested,
             mods_install::mods_drop_request,

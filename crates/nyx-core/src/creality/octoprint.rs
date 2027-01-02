@@ -16,9 +16,25 @@ pub(super) fn answers(ip: IpAddr, port: u16, key: Option<&str>) -> bool {
 }
 
 pub(super) fn status(ip: IpAddr, port: u16, key: Option<&str>) -> Option<Telemetry> {
-    let printer = get(ip, port, "/api/printer?exclude=sd", key)?;
+    let Some(printer) = get(ip, port, "/api/printer?exclude=sd", key) else {
+        // OctoPrint refuses `/api/printer` after a fault; `/api/job` still says why.
+        return faulted(&get(ip, port, "/api/job", key)?);
+    };
     let job = get(ip, port, "/api/job", key).unwrap_or_default();
     parse(&printer, &job)
+}
+
+/// The fault an `/api/job` answer reports, when it reports one.
+fn faulted(job: &Value) -> Option<Telemetry> {
+    use crate::print_alerts::{parse_octoprint_job, PrintState};
+    let status = parse_octoprint_job(&job.to_string())?;
+    let fault = matches!(status.state, PrintState::Error | PrintState::Filament);
+    (fault && !status.cancelled).then(|| Telemetry {
+        file: status.filename,
+        progress_pct: status.progress_pct,
+        message: status.message,
+        ..Telemetry::new(JobState::Error)
+    })
 }
 
 fn parse(printer: &Value, job: &Value) -> Option<Telemetry> {

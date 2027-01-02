@@ -328,3 +328,58 @@ fn a_halt_during_a_routine_stops_it_and_an_earlier_one_does_not() {
     );
     assert!(!stopped.failed());
 }
+
+#[test]
+fn a_routine_another_computer_owns_is_skipped_quietly() {
+    let config = temp("not-owned");
+    reader(&config, "notes", json!([{ "timer": "every 30m" }]));
+    reader(&config, "theirs", json!([{ "timer": "every 30m" }]));
+    std::fs::write(
+        config.join("routines/theirs/routine.sync.json"),
+        json!({ "ownerDeviceId": "d-other", "ownershipEpoch": 2 }).to_string(),
+    )
+    .unwrap();
+    let clock = |ms| LocalClock::at_offset(ms, 0);
+    assert!(tick(LeaseOwner::Shell, &config, clock(0), &no_route).is_empty());
+    let fired = tick(LeaseOwner::Shell, &config, clock(30 * MIN), &no_route);
+    let ids: Vec<_> = fired.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids, vec!["routine:notes"]);
+    assert_eq!(fired[0].result.stop, FINISHED, "{}", fired[0].result.error);
+}
+
+#[test]
+fn a_joined_computers_own_jobs_still_run() {
+    use nyx_core::mesh_collections as mesh;
+    let config = temp("joiner");
+    reader(&config, "notes", json!([{ "timer": "every 30m" }]));
+    std::fs::write(
+        config.join("fleet-sync-cursors.json"),
+        json!({ "d-host": { "localDeviceId": "d-guest" } }).to_string(),
+    )
+    .unwrap();
+    mesh::set_category(&config, mesh::SyncCategory::Routines, true).unwrap();
+    let clock = |ms| LocalClock::at_offset(ms, 0);
+    let job = crate::automations::add(&config, "every day at 7am summarize my inbox", clock(0))
+        .unwrap()[0]
+        .id
+        .clone();
+    mesh::scan_live_collections(&config, "d-guest", 1_000);
+    assert!(mesh::routine_owner_meta(&config, "notes").is_some());
+
+    assert!(tick(LeaseOwner::Shell, &config, clock(0), &no_route).is_empty());
+    let fired = tick(LeaseOwner::Shell, &config, clock(30 * MIN), &no_route);
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].result.stop, FINISHED, "{}", fired[0].result.error);
+
+    let ran = crate::automations::run_now_preflight(
+        &config,
+        &job,
+        scripted(&[]),
+        "test-model",
+        config.clone(),
+        crate::unattended::RunGate::BACKGROUND,
+        false,
+    )
+    .unwrap();
+    assert_eq!(ran.stop, nyx_core::PREFLIGHT_STOP, "{}", ran.error);
+}

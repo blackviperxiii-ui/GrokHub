@@ -1,0 +1,116 @@
+{
+  "toolIds": [
+    {
+      "input": "Try this:\n```python\nqs = Book.objects.filter(author__name__icontains='ada')\nlookup = author__name__icontains\n```\nDone.",
+      "output": "Try this:\n```python\nqs = Book.objects.filter(author__name__icontains='ada')\nlookup = author__name__icontains\n```\nDone."
+    },
+    {
+      "input": "```css\n.card__title { color: red; }\n```",
+      "output": "```css\n.card__title { color: red; }\n```"
+    },
+    {
+      "input": "~~~\ncard__title\n~~~",
+      "output": "~~~\ncard__title\n~~~"
+    },
+    {
+      "input": "Half streamed:\n```py\nauthor__name",
+      "output": "Half streamed:\n```py\nauthor__name"
+    },
+    {
+      "input": "Filter on `author__name__icontains` here.",
+      "output": "Filter on `author__name__icontains` here."
+    },
+    {
+      "input": "Use ``a ` card__title`` here.",
+      "output": "Use ``a ` card__title`` here."
+    },
+    {
+      "input": "The symbol Foo__bar stays.",
+      "output": "The symbol Foo__bar stays."
+    },
+    {
+      "input": "Style .card__title in red.",
+      "output": "Style .card__title in red."
+    },
+    {
+      "input": "Call card__title() now.",
+      "output": "Call card__title() now."
+    },
+    {
+      "input": "Pass author__name=ada to it.",
+      "output": "Pass author__name=ada to it."
+    },
+    {
+      "input": "Pass x=author__name to it.",
+      "output": "Pass x=author__name to it."
+    },
+    {
+      "input": "Open /srv/card__title/index.",
+      "output": "Open /srv/card__title/index."
+    },
+    {
+      "input": "switching to notion__notion-get-self then notion__notion-fetch",
+      "output": "switching to Get self then Fetch"
+    },
+    {
+      "input": "I used notion__notion-get-self.",
+      "output": "I used Get self."
+    },
+    {
+      "input": "I used **notion__notion-fetch**, then (github__search_issues).",
+      "output": "I used **Fetch**, then (Search issues)."
+    },
+    {
+      "input": "`card__title` and notion__notion-fetch\n```\ncard__title\n```\nthen notion__notion-fetch",
+      "output": "`card__title` and Fetch\n```\ncard__title\n```\nthen Fetch"
+    }
+  ],
+  "leaks": [
+    {
+      "input": "Here are the tables.\n```sql\nSELECT COUNT(*) FROM users;\n```\nRow count: 12\n```sql\nSELECT COUNT(*) FROM orders;\n```\nRow count: 40\n```sql\nSELECT COUNT(*) FROM items;\n```\nRow count: 7",
+      "tools": [],
+      "leaked": false
+    },
+    {
+      "input": "Use the grep tool to search. Line count: 42 matches.",
+      "tools": [
+        "grep"
+      ],
+      "leaked": false
+    },
+    {
+      "input": "Draft: one\n```\na\n```\nDraft: two\n```\nb\n```\nDraft: three",
+      "tools": [],
+      "leaked": false
+    },
+    {
+      "input": "Draft: the plan is ready. Use the grep tool to search it.",
+      "tools": [
+        "grep"
+      ],
+      "leaked": false
+    },
+    {
+      "input": "I'll draft the reply. Count: ~60 words. Let me call report_findings.",
+      "tools": [],
+      "leaked": true
+    },
+    {
+      "input": "Draft: hello there. Count: 55 words. Sentence 1: hello.",
+      "tools": [],
+      "leaked": true
+    },
+    {
+      "input": "Draft: hello there. Word count: 55. I'll finalize.",
+      "tools": [],
+      "leaked": true
+    },
+    {
+      "input": "The user's latest ask was a check. Let me call grep.",
+      "tools": [
+        "grep"
+      ],
+      "leaked": true
+    }
+  ]
+}

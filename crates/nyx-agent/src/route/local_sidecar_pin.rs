@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use nyx_core::gguf_scan;
 use nyx_core::local_setup::{self, LocalModel};
+use nyx_core::model_lifecycle::{self, Retired};
+use nyx_core::{gguf_scan, local_discover};
 
 /// What is wrong with one file of the pinned model, worst first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -161,11 +162,54 @@ fn push_parent(dirs: &mut Vec<PathBuf>, path: &Path) {
     }
 }
 
+/// Models a catalog update replaced or dropped that are still on disk and
+/// waiting for [`model_lifecycle::run`].
+pub(super) fn stand_ins(config_dir: &Path) -> Vec<(Retired, PathBuf)> {
+    let mut all = model_lifecycle::stand_ins(config_dir, &model_roots(config_dir));
+    all.retain(|(_, path)| !super::helper_gguf(path) && super::whole_split(path));
+    all
+}
+
+/// The catalog row a stand-in is scored and listed as, while that row's own
+/// files aren't here.
+pub(super) fn successor_of(config_dir: &Path, e: &Retired) -> Option<&'static LocalModel> {
+    let next = local_setup::model_by_id(e.replaced_by.as_deref()?)?;
+    let here = model_roots(config_dir)
+        .iter()
+        .any(|d| nyx_core::model_download::complete(d, next));
+    (next.is_chat() && !here).then_some(next)
+}
+
+/// The old files of the pinned model while its replacement is pending, or
+/// while a dropped model stays pinned.
+fn stand_in_pin(config_dir: &Path, bare: &str) -> Option<Pin> {
+    let roots = model_roots(config_dir);
+    let (e, path) = stand_ins(config_dir).into_iter().find(|(e, _)| {
+        e.pinned_by(bare, &roots)
+            || (e.replaced_by.as_deref() == Some(bare) && successor_of(config_dir, e).is_some())
+    })?;
+    let name = successor_of(config_dir, &e).map_or(e.name, |m| m.name.to_string());
+    Some(Pin {
+        name,
+        wants: file_wants(&path),
+        dirs: vec![path.parent()?.to_path_buf()],
+    })
+}
+
 fn pin_of(config_dir: &Path) -> Option<Pin> {
     let raw = super::preferred_model(config_dir)?;
     let bare = raw
         .strip_prefix(super::super::local::LOCAL_PREFIX)
         .unwrap_or(raw.as_str());
+    let pin = listed_pin(config_dir, bare);
+    let roots = model_roots(config_dir);
+    if matches!(state_of(&pin, &roots), PinState::Ready(_)) {
+        return Some(pin);
+    }
+    Some(stand_in_pin(config_dir, bare).unwrap_or(pin))
+}
+
+fn listed_pin(config_dir: &Path, bare: &str) -> Pin {
     let path = Path::new(bare);
     let mut dirs = Vec::new();
     push_parent(&mut dirs, path);
@@ -182,35 +226,33 @@ fn pin_of(config_dir: &Path) -> Option<Pin> {
         .or_else(|| super::super::local_swap::catalog_for(path))
         .filter(|m| m.is_chat());
     if let Some(m) = catalog {
-        return Some(Pin {
+        return Pin {
             name: m.name.to_string(),
             wants: catalog_wants(m),
             dirs,
-        });
+        };
     }
-    let name = path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or(bare)
-        .to_string();
+    let name = super::file_label(path);
     let gguf = path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        || local_discover::is_ollama_model(path)
+        || (local_discover::ollama_blob_path(path) && !path.exists());
     if !gguf || super::helper_gguf(path) {
-        return Some(Pin {
+        return Pin {
             name,
             wants: Vec::new(),
             dirs: Vec::new(),
-        });
+        };
     }
     if named_dir {
         dirs.truncate(1);
     }
-    Some(Pin {
+    Pin {
         name,
         wants: file_wants(path),
         dirs,
-    })
+    }
 }
 
 fn in_quarantine(dir: &Path, roots: &[PathBuf], rel: &Path) -> bool {

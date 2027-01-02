@@ -1,0 +1,5 @@
+- Uninstall: `apt remove` and `pacman -R` now keep your data. `apt purge`, or `sudo NYX_WIPE_DATA=1 pacman -R grokhub`, deletes it.
+- Uninstall: only the `models` and `recordings` folders in `~/NyxAgent` and `~/GrokHub` are deleted, so a source checkout there survives. A `keep-models` or `keep-projects` file in the config folder keeps those through a package removal.
+- Uninstall: every credential the app saved in the OS keychain is removed on Linux, macOS and Windows.
+- Install: `scripts/install.sh` adds a `nyx-agent-uninstall` command, and rerunning the installer over data from before the rename no longer hides it.
+- Docs: the README, privacy page and reference now describe current behavior for tool safety, local-first routing, weather, Pulse feeds, web search, remembered notes in connector and web calls, and updates.

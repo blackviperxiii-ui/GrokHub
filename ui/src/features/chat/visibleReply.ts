@@ -344,47 +344,72 @@ function proseSegments(text: string): string[] {
     .filter((s) => s.trim() !== "");
 }
 
-function draftPatternMatches(lower: string, pat: string): boolean {
-  if (pat === "count:~") {
-    return (
-      lower.includes("count: ~") ||
-      lower.includes("count:~") ||
-      lower.split(/\s+/).some((w) => w.startsWith("count:"))
-    );
+/** Draft wording that ordinary answers use too. */
+const WEAK_DRAFT_PATTERNS: readonly string[] = ["draft:", "i'll finalize", "i will finalize", "final reply.", "final reply:"];
+
+const COUNT_UNITS = ["word", "words", "sentence", "sentences"];
+const isCountUnit = (w: string | undefined) =>
+  COUNT_UNITS.includes((w ?? "").replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, ""));
+
+/** Up to `n` words from the start of `s` at `from`, without splitting all of it. */
+function wordsFrom(s: string, from: number, n: number): string[] {
+  const out: string[] = [];
+  const word = /\S+/g;
+  word.lastIndex = from;
+  for (let m = word.exec(s); m && out.length < n; m = word.exec(s)) out.push(m[0]);
+  return out;
+}
+
+function wordBefore(s: string, at: number): string | undefined {
+  let end = at;
+  while (end > 0 && /\s/.test(s[end - 1])) end--;
+  let start = end;
+  while (start > 0 && !/\s/.test(s[start - 1])) start--;
+  return s.slice(start, end);
+}
+
+/** `count: ~60`, `count: 60 words` or `word count: 60`. `row count: 60` is data. */
+function draftCountMatches(lower: string): boolean {
+  for (let at = lower.indexOf("count:"); at >= 0; at = lower.indexOf("count:", at + 6)) {
+    if (at > 0 && /[a-z0-9_]/.test(lower[at - 1])) continue;
+    const words = wordsFrom(lower, at + 6, 4);
+    if (words[0]?.startsWith("~") || words.some(isCountUnit) || isCountUnit(wordBefore(lower, at))) return true;
   }
+  return false;
+}
+
+function draftPatternMatches(lower: string, pat: string): boolean {
+  if (pat === "count:~") return draftCountMatches(lower);
   if (pat === "sentence n:") {
     return [1, 2, 3, 4, 5, 6, 7, 8, 9].some((n) => lower.includes(`sentence ${n}:`));
   }
   return lower.includes(pat);
 }
 
-type SignalCounts = { rehearsal: number; draft: number; toolTalk: number };
+type SignalCounts = { rehearsal: number; draft: number; strongDraft: number; toolTalk: number };
 
+/** Each pattern counts once per reply, however many code blocks split it. */
 function signalCounts(text: string, meta: StepMeta): SignalCounts {
-  const s: SignalCounts = { rehearsal: 0, draft: 0, toolTalk: 0 };
-  for (const segment of proseSegments(text)) {
-    const lower = segment.toLowerCase();
-    for (const pat of REHEARSAL_PATTERNS) {
-      if (lower.includes(pat)) s.rehearsal += 1;
+  const s: SignalCounts = { rehearsal: 0, draft: 0, strongDraft: 0, toolTalk: 0 };
+  const segments = proseSegments(text).map((segment) => segment.toLowerCase());
+  const any = (test: (lower: string) => boolean) => segments.some(test);
+  for (const pat of REHEARSAL_PATTERNS) {
+    if (any((lower) => lower.includes(pat))) s.rehearsal += 1;
+  }
+  for (const pat of DRAFT_PATTERNS) {
+    if (any((lower) => draftPatternMatches(lower, pat))) {
+      s.draft += 1;
+      if (!WEAK_DRAFT_PATTERNS.includes(pat)) s.strongDraft += 1;
     }
-    for (const pat of DRAFT_PATTERNS) {
-      if (draftPatternMatches(lower, pat)) s.draft += 1;
-    }
-    for (const pat of TOOL_TALK_PATTERNS) {
-      if (lower.includes(pat)) s.toolTalk += 1;
-    }
-    for (const name of meta.offeredTools ?? []) {
-      const n = name.toLowerCase();
-      if (!n) continue;
-      if (
-        lower.includes(`let me call ${n}`) ||
-        lower.includes(`i'll call ${n}`) ||
-        lower.includes(`i will call ${n}`) ||
-        lower.includes(`the ${n} tool`)
-      ) {
-        s.toolTalk += 1;
-      }
-    }
+  }
+  for (const pat of TOOL_TALK_PATTERNS) {
+    if (any((lower) => lower.includes(pat))) s.toolTalk += 1;
+  }
+  for (const name of meta.offeredTools ?? []) {
+    const n = name.toLowerCase();
+    if (!n) continue;
+    const talk = [`let me call ${n}`, `i'll call ${n}`, `i will call ${n}`, `the ${n} tool`];
+    if (any((lower) => talk.some((phrase) => lower.includes(phrase)))) s.toolTalk += 1;
   }
   return s;
 }
@@ -574,6 +599,8 @@ function selfTalkAfter(rest: string, meta: StepMeta): boolean {
 function detectUntaggedLeak(body: string, meta: StepMeta): { answer: string; commentary: string; moved: string } | null {
   if (!body.trim()) return null;
   const signals = signalCounts(body, meta);
+  // Weak wording alone never discards a reply.
+  if (signals.rehearsal === 0 && signals.strongDraft === 0) return null;
   if (signalCategories(signals) < 2 && !(signals.draft >= 2 && signalTotal(signals) >= 3)) {
     return null;
   }

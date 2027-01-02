@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use nyx_core::model_registry::cost_class::{probe_class, CostClass};
+use nyx_core::model_registry::cost_class::{probe_class, xai_checkable, CostClass};
 use nyx_core::model_registry::probe::{ProbeCall, ProbeKind, ProbeReply, ProbeTransport, DAY_MS};
 use nyx_core::model_registry::profile::ModelProfile;
 use nyx_core::model_registry::store::{models_dir, read_json};
@@ -598,6 +598,10 @@ pub fn eval_pairs(
     let mut pairs: BTreeMap<(String, Option<String>), Vec<&'static str>> = BTreeMap::new();
     for row in CLASS_TABLE {
         for id in table_candidates(inp, row.class, now_ms) {
+            // Evals go to xAI; on-device models rank without them.
+            if !xai_checkable(inp.reg, inp.reg.entitlement.credential, id) {
+                continue;
+            }
             if let Some(effort) = row_effort(row.class, inp.profiles.get(id), inp.reg, id) {
                 pairs
                     .entry((id.clone(), effort))
@@ -1101,5 +1105,62 @@ mod reason_eval_tests {
         assert!(run.calls > 0);
         let key = cache_key("h1", Some("medium"));
         assert_eq!(cache.quality(&key, "chat:default"), None);
+    }
+
+    #[test]
+    fn evals_go_only_to_xai_models_while_local_ones_stay_ranked() {
+        use nyx_core::model_registry::{Credential, Listing, SourceKind};
+        struct Seen(Vec<String>);
+        impl ProbeTransport for Seen {
+            fn send(&mut self, call: &ProbeCall) -> Result<ProbeReply, String> {
+                self.0.push(call.model.clone());
+                Err("not answered".into())
+            }
+        }
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::Plan;
+        let grok = nyx_core::model_registry::ModelMeta {
+            id: "grok-4.7".into(),
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            tool_calling: Some(true),
+            ..Default::default()
+        };
+        let local = crate::route::local::tier_meta("local:small");
+        reg.apply_refresh(
+            &[
+                Listing::new(SourceKind::XaiApi, vec![grok.clone()]),
+                Listing::new(SourceKind::Local, vec![local.clone()]),
+            ],
+            &[],
+            1,
+        );
+        let profiles: BTreeMap<String, ModelProfile> = [grok, local]
+            .iter()
+            .map(|m| {
+                let probe = nyx_core::model_registry::profile::ProbeResult::status("ok");
+                (m.id.clone(), ModelProfile::build(m, probe, 1))
+            })
+            .collect();
+        let inp = TableInputs {
+            reg: &reg,
+            profiles: &profiles,
+        };
+        let table = build_table(&inp, &EvalCache::default(), 2);
+        assert!(table
+            .classes
+            .values()
+            .any(|c| c.ranked.iter().any(|r| r.model == "local:small")));
+        let mut seen = Seen(Vec::new());
+        run_evals(
+            &inp,
+            &mut EvalCache::default(),
+            EvalEnv {
+                transport: &mut seen,
+                guard: &mut || true,
+                on_call: &mut |_, _| {},
+            },
+        );
+        seen.0.dedup();
+        assert_eq!(seen.0, ["grok-4.7"]);
     }
 }

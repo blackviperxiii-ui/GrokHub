@@ -522,3 +522,238 @@ fn games_the_app_does_not_write_say_why() {
         Some("Steam installs Workshop items: subscribe in Steam.".into())
     );
 }
+
+/// Answers Modrinth and Nexus with canned bodies.
+struct Canned;
+
+impl nyx_core::mods::Fetch for Canned {
+    fn send(&self, req: &Request) -> Result<nyx_core::mods::Reply, SourceError> {
+        let fixture = |name: &str| {
+            std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../crates/nyx-core/tests/fixtures/mods")
+                    .join(name),
+            )
+            .unwrap()
+        };
+        let build = |id: &str, loader: &str, game: &str| {
+            serde_json::json!({
+                "id": id, "name": id, "version_number": "1.0", "loaders": [loader],
+                "game_versions": [game],
+                "files": [{ "url": "https://cdn.modrinth.com/x.jar", "filename": format!("{id}.jar"), "primary": true, "size": 2000 }],
+            })
+        };
+        let body = if req.url.contains("/version") {
+            serde_json::json!([
+                build("neo", "neoforge", "1.21.1"),
+                build("fab", "fabric", "1.20.1")
+            ])
+            .to_string()
+        } else if req.url.contains("/v2/project/") {
+            fixture("modrinth_project.json")
+        } else if req.body.as_deref().is_some_and(|b| b.contains("modFiles")) {
+            fixture("nexus_files.json").replace(
+                "SkyUI_5_2_SE-12604-5-2SE.7z",
+                "be/db/9d/bedb9d00-0000-4000-8000-000000000000",
+            )
+        } else {
+            fixture("nexus_search.json")
+        };
+        Ok(nyx_core::mods::Reply::ok(&body))
+    }
+}
+
+fn canned(dir: &Path) -> ModClient {
+    ModClient::new(Box::new(Canned), dir, nyx_core::mods::Keys::default())
+}
+
+fn game(id: &str) -> ModGame {
+    ModGame {
+        entry: allowlist::by_id(id).unwrap(),
+        last_played: 0,
+        playtime_min: 0,
+        installs: Vec::new(),
+    }
+}
+
+#[test]
+fn minecraft_offers_only_files_for_its_loader_and_version() {
+    let base = temp("minecraft");
+    let c = canned(&base);
+    let mc = base.join(".minecraft");
+    std::fs::create_dir_all(mc.join("versions").join("fabric-loader-0.15.11-1.20.1")).unwrap();
+    let which = ("minecraft", Source::Modrinth, "AANobbMI");
+    let got = offered(&c, which, Some(&mc), 0).unwrap();
+    let (mut rows, _) = drawer_rows(&got.files, ("minecraft", "k"), &[], false, None);
+    label_rows(&mut rows, &got);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "fab");
+    assert_eq!(rows[0].line, "1.0 · 2 KB · Fabric · Minecraft 1.20.1");
+
+    let entry = game("minecraft").entry;
+    let ask = |dir: &Path| {
+        crate::mods_agent::prepare_request_for(
+            &c,
+            game("minecraft"),
+            Source::Modrinth,
+            ("AANobbMI", None),
+            false,
+            None,
+            Some(dir),
+            0,
+        )
+    };
+    let (text, r) = ask(&mc).unwrap();
+    assert_eq!(r.f.id, "fab");
+    assert!(
+        text.contains("File fab.jar, 2 KB, Fabric · Minecraft 1.20.1, from Modrinth"),
+        "{text}"
+    );
+    let detail = |dir: &Path| {
+        crate::mods_agent::detail_text_for(
+            &c,
+            entry,
+            Source::Modrinth,
+            "AANobbMI",
+            false,
+            Some(dir),
+            0,
+        )
+        .unwrap()
+    };
+    let text = detail(&mc);
+    assert!(
+        text.contains("- file fab: fab 1.0, 2 KB, Fabric · Minecraft 1.20.1;"),
+        "{text}"
+    );
+    assert!(!text.contains("file neo"), "{text}");
+
+    let other = base.join("other");
+    std::fs::create_dir_all(other.join("versions").join("1.12.2-forge-14.23.5.2860")).unwrap();
+    let why = "This mod has no file for Forge 1.12.2.";
+    assert_eq!(ask(&other).unwrap_err(), why);
+    assert!(detail(&other).ends_with(&format!("Files: {why}")));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_storage_key_is_shown_by_the_files_name() {
+    let base = temp("storage-key");
+    let (text, r) = crate::mods_agent::prepare_request(
+        &canned(&base),
+        game("skyrimse"),
+        Source::Nexus,
+        ("12604", Some("100")),
+        false,
+        None,
+        0,
+    )
+    .unwrap();
+    assert!(
+        r.f.file_name.starts_with("be/db/9d/"),
+        "pickup keeps the key"
+    );
+    assert!(text.contains("? File SkyUI main, 2.4 MB, from "), "{text}");
+    let v = requested_view((1, &r), &[], None, None);
+    assert!(
+        v.line.starts_with("SkyUI main · 5.2SE · 2.4 MB"),
+        "{}",
+        v.line
+    );
+
+    let p = Pickup {
+        game: "skyrimse".into(),
+        key: "nexus:12604".into(),
+        file_name: r.f.file_name.clone(),
+        size: r.f.size,
+        since: SystemTime::now(),
+    };
+    assert_eq!(
+        missing_download(&p, Some(&r.f), "SkyUI"),
+        "SkyUI main isn't in Downloads yet. Let the download finish, then try again."
+    );
+    assert_eq!(
+        missing_download(&p, None, "SkyUI"),
+        "SkyUI isn't in Downloads yet. Let the download finish, then try again."
+    );
+    let plain = Pickup {
+        file_name: "better-crops.zip".into(),
+        ..p
+    };
+    assert_eq!(
+        missing_download(&plain, None, "SkyUI"),
+        "better-crops.zip isn't in Downloads yet. Let the download finish, then try again."
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn the_install_sheet_turns_on_a_plugin_in_the_proton_prefix() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let base = temp("plugins");
+    let config = base.join("config");
+    let apps = base.join("steamapps");
+    let game_dir = apps.join("common").join("Skyrim Special Edition");
+    std::fs::create_dir_all(game_dir.join("Data")).unwrap();
+    let t = Target {
+        layout: Layout::Data,
+        root: game_dir.join("Data"),
+        game_dir,
+        build: None,
+        running: Arc::new(|| None),
+    };
+    let zip = base.join("sky.zip");
+    write_zip(&zip, &[("BetterSky.esp", b"plugin")]);
+    let plan = || {
+        let staging = base.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        prepare(
+            &config,
+            &t,
+            allowlist::by_id("skyrimse").unwrap(),
+            &Profile::default(),
+            Source::Nexus,
+            ("1", "Better Sky"),
+            &file(
+                "7",
+                "1.0",
+                Download::Browser("https://example.invalid".into()),
+            ),
+            &zip,
+            &staging,
+        )
+        .unwrap()
+    };
+    let early = plan().view(1);
+    assert!(
+        early
+            .notes
+            .iter()
+            .any(|n| n.contains("Start the game once")),
+        "{:?}",
+        early.notes
+    );
+
+    let local = apps.join("compatdata/489830/pfx/drive_c/users/steamuser/AppData/Local");
+    std::fs::create_dir_all(&local).unwrap();
+    let list = local.join("Skyrim Special Edition").join("Plugins.txt");
+    let view = park(plan());
+    assert_eq!(
+        view.lists[1],
+        SheetList {
+            title: "Turns on in the game's plugin list (1)".into(),
+            rows: vec!["BetterSky.esp".into()],
+        }
+    );
+    assert!(!list.exists());
+    confirm(&config, view.token).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&list).unwrap(),
+        "*BetterSky.esp\r\n"
+    );
+    let view = park(remove_sheet(&config, "skyrimse", "nexus:1", None, Arc::new(|| None)).unwrap());
+    confirm(&config, view.token).unwrap();
+    assert!(!list.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -529,3 +529,287 @@ fn on_lan_accepts_bracketed_ipv6_lan_hosts() {
     assert!(on_lan("127.0.0.1:7125"));
     assert!(!on_lan("[2001:db8::1]:7125"));
 }
+
+/// A fake printer on 127.0.0.1. `answer` gets the path and the `X-Api-Key`
+/// header and returns a status and a JSON body. Returns its port.
+fn serve_printer(answer: impl Fn(&str, &str) -> (u16, String) + Send + 'static) -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let mut key = String::new();
+            let mut header = String::new();
+            while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("x-api-key") {
+                        key = value.trim().to_string();
+                    }
+                }
+                header.clear();
+            }
+            let (code, body) = answer(line.split(' ').nth(1).unwrap_or(""), &key);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+type Shared = std::sync::Arc<std::sync::Mutex<(&'static str, &'static str)>>;
+
+/// A Moonraker printer saved in the Print Lab fleet as `name`.
+fn fleet_printer(c: &Path, name: &str) -> (u16, Shared) {
+    use nyx_core::creality::{Fleet, FleetPrinter, Link, Ports};
+    let now: Shared = std::sync::Arc::new(std::sync::Mutex::new(("printing", "")));
+    let seen = now.clone();
+    let port = serve_printer(move |path, _| {
+        let (state, message) = *seen.lock().unwrap();
+        let result = match path {
+            "/server/info" => serde_json::json!({"klippy_state": "ready"}),
+            "/printer/print/pause" => serde_json::json!("ok"),
+            "/printer/info" => serde_json::json!({"hostname": "fake", "state": "ready"}),
+            p if p.starts_with("/printer/objects/query") => serde_json::json!({"status": {
+                "webhooks": {"state": "ready"},
+                "print_stats": {"state": state, "message": message, "filename": "lid.gcode"},
+                "display_status": {"progress": 0.5}}}),
+            _ => return (404, "{}".into()),
+        };
+        (200, serde_json::json!({ "result": result }).to_string())
+    });
+    let mut fleet = Fleet::default();
+    fleet.put(FleetPrinter {
+        name: name.into(),
+        link: Link::Lan {
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            ports: Ports {
+                web: 1,
+                moonraker: port,
+                stock: 1,
+                halot: 1,
+                octoprint: 1,
+            },
+        },
+        key: None,
+    });
+    fleet.save(c).unwrap();
+    (port, now)
+}
+
+/// The titles of the notices that `states` raise, one poll each.
+fn poll_through(c: &Path, now: &Shared, states: &[(&'static str, &'static str)]) -> Vec<String> {
+    let mut run = Run::default();
+    let mut titles = Vec::new();
+    for (i, state) in states.iter().enumerate() {
+        *now.lock().unwrap() = *state;
+        let did = beat(c, 7, NOW + i as u64 * pa::POLL_EVERY_MS, &mut run);
+        titles.extend(did.print_notices.into_iter().map(|n| n.title));
+    }
+    titles
+}
+
+#[test]
+fn a_printer_saved_only_in_print_lab_alerts_once_when_it_finishes() {
+    let c = dir("fleet-finish");
+    let (_, now) = fleet_printer(&c, "Finisher");
+    let titles = poll_through(
+        &c,
+        &now,
+        &[("printing", ""), ("complete", ""), ("complete", "")],
+    );
+    assert_eq!(titles, vec!["Finisher finished a print"]);
+}
+
+#[test]
+fn a_print_lab_cancel_stays_quiet_and_a_failure_alerts() {
+    let c = dir("fleet-cancel");
+    let (_, now) = fleet_printer(&c, "Stopper");
+    let titles = poll_through(
+        &c,
+        &now,
+        &[
+            ("printing", ""),
+            ("cancelled", ""),
+            ("printing", ""),
+            ("error", "Move out of range"),
+            ("printing", ""),
+            ("paused", "Filament runout detected"),
+        ],
+    );
+    assert_eq!(
+        titles,
+        vec!["Stopper print failed", "Stopper needs filament"]
+    );
+}
+
+#[test]
+fn a_printer_in_both_lists_alerts_once() {
+    let c = dir("fleet-both");
+    let (port, now) = fleet_printer(&c, "Twice");
+    crate::pc_files::set_switch(&c, "printAlerts", true).unwrap();
+    crate::pc_files::save_printer(&c, webcam_printer(format!("127.0.0.1:{port}"))).unwrap();
+    let titles = poll_through(&c, &now, &[("printing", ""), ("complete", "")]);
+    assert_eq!(titles, vec!["voron finished a print"]);
+}
+
+#[test]
+fn print_lab_alerts_off_keeps_the_fleet_quiet() {
+    let c = dir("fleet-off");
+    let (_, now) = fleet_printer(&c, "Quiet");
+    let mut settings = crate::settings::load(&c);
+    settings.notify_print_lab = false;
+    crate::settings::save(&c, &settings).unwrap();
+    let states = [("printing", ""), ("complete", "")];
+    assert_eq!(poll_through(&c, &now, &states), Vec::<String>::new());
+    settings.notify_print_lab = true;
+    crate::settings::save(&c, &settings).unwrap();
+    assert_eq!(
+        poll_through(&c, &now, &states),
+        vec!["Quiet finished a print"]
+    );
+}
+
+/// An OctoPrint server that wants `fake-key`.
+fn keyed_octoprint() -> (String, Shared) {
+    let now: Shared = std::sync::Arc::new(std::sync::Mutex::new(("Printing", "40.5")));
+    let seen = now.clone();
+    let port = serve_printer(move |path, key| {
+        if !path.starts_with("/api/") {
+            return (404, "{}".into());
+        }
+        if key != "fake-key" {
+            return (403, r#"{"error":"You don't have the permission"}"#.into());
+        }
+        let (state, done) = *seen.lock().unwrap();
+        let body = match path {
+            "/api/version" => r#"{"api":"0.1","server":"1.11.0","text":"OctoPrint 1.11.0"}"#.into(),
+            "/api/job" => format!(
+                r#"{{"job":{{"file":{{"name":"cube.gcode"}}}},"progress":{{"completion":{done},"printTimeLeft":null}},"state":"{state}","error":null}}"#
+            ),
+            _ => return (404, "{}".into()),
+        };
+        (200, body)
+    });
+    (format!("127.0.0.1:{port}"), now)
+}
+
+#[test]
+fn an_octoprint_that_wants_a_key_is_added_with_it_and_alerts() {
+    let c = dir("octo-key");
+    let (endpoint, now) = keyed_octoprint();
+    assert_eq!(
+        identify_printer(&endpoint, None).unwrap_err(),
+        "That printer needs an API key."
+    );
+    assert_eq!(
+        identify_printer(&endpoint, Some("wrong-key")).unwrap_err(),
+        "That printer refused the API key. Check it and try again."
+    );
+    let saved = identify_printer(&endpoint, Some(" fake-key ")).unwrap();
+    assert_eq!(saved.kind, PrinterKind::OctoPrint);
+    assert_eq!(saved.api_key.as_deref(), Some("fake-key"));
+    crate::pc_files::set_switch(&c, "printAlerts", true).unwrap();
+    crate::pc_files::save_printer(&c, saved).unwrap();
+    let titles = poll_through(&c, &now, &[("Printing", "40.5"), ("Operational", "100")]);
+    assert_eq!(
+        titles,
+        vec![format!("OctoPrint @ {endpoint} finished a print")]
+    );
+}
+
+#[test]
+fn installed_apps_on_a_mac_are_found_in_its_applications_folders() {
+    let home = dir("mac-home");
+    let roots = unix_app_roots("macos", &home);
+    assert_eq!(
+        roots,
+        vec![PathBuf::from("/Applications"), home.join("Applications")]
+    );
+    std::fs::create_dir_all(home.join("Applications/Inkwell.app/Contents")).unwrap();
+    let d = dir("mac-downloads");
+    std::fs::write(d.join("Inkwell-2.1-arm64.dmg"), b"x").unwrap();
+    let found = scan_dir(&d, &roots[1..], nyx_core::now_ms() + 10 * 24 * 3_600_000);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].why, "Inkwell is already installed");
+    assert_eq!(
+        unix_app_roots("linux", &home)[0],
+        PathBuf::from("/usr/share/applications")
+    );
+}
+
+#[test]
+fn a_pause_sent_from_the_app_stays_quiet_and_a_later_one_alerts() {
+    use nyx_core::creality::{act, Action, ControlDraft, Fleet, Pace};
+    let c = dir("fleet-own-pause");
+    let (_, now) = fleet_printer(&c, "Pauser");
+    let (_, target) = Fleet::load(&c).unwrap().known(&c).remove(0);
+    let mut run = Run::default();
+    let mut poll = |n: u64, state| {
+        *now.lock().unwrap() = (state, "");
+        beat(&c, 7, NOW + n * pa::POLL_EVERY_MS, &mut run)
+            .print_notices
+            .into_iter()
+            .map(|n| n.title)
+            .collect::<Vec<_>>()
+    };
+    assert!(poll(0, "printing").is_empty());
+    let permit = ControlDraft::prepare(target, Action::Pause, "printing", Some("lid.gcode"))
+        .unwrap()
+        .approve()
+        .unwrap();
+    act(permit, Pace::default(), &|| false).unwrap();
+    assert!(poll(1, "paused").is_empty());
+    assert!(poll(2, "printing").is_empty());
+    assert_eq!(poll(3, "paused"), vec!["Pauser print paused"]);
+}
+
+#[test]
+fn an_octoprint_fault_in_print_lab_alerts_though_its_status_page_refuses() {
+    use nyx_core::creality::{Fleet, FleetPrinter, Link, Ports};
+    let c = dir("fleet-octo");
+    let now: Shared = std::sync::Arc::new(std::sync::Mutex::new(("Printing", "")));
+    let seen = now.clone();
+    let port = serve_printer(move |path, _| {
+        let (state, error) = *seen.lock().unwrap();
+        let body = match path {
+            "/api/version" => serde_json::json!({"text": "OctoPrint 1.11.0"}),
+            "/api/printer?exclude=sd" if error.is_empty() => {
+                serde_json::json!({"state": {"flags": {"printing": true}}})
+            }
+            "/api/printer?exclude=sd" => return (409, "{}".into()),
+            "/api/job" => serde_json::json!({"state": state, "error": error,
+                "job": {"file": {"name": "cube.gcode"}}, "progress": {"completion": 30.0}}),
+            _ => return (404, "{}".into()),
+        };
+        (200, body.to_string())
+    });
+    let mut fleet = Fleet::default();
+    fleet.put(FleetPrinter {
+        name: "Octo".into(),
+        link: Link::Lan {
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            ports: Ports {
+                web: 1,
+                moonraker: 1,
+                stock: 1,
+                halot: 1,
+                octoprint: port,
+            },
+        },
+        key: None,
+    });
+    fleet.save(&c).unwrap();
+    let mut run = Run::default();
+    beat(&c, 7, NOW, &mut run);
+    *now.lock().unwrap() = ("Offline after error", "Thermal runaway");
+    let notices = beat(&c, 7, NOW + pa::POLL_EVERY_MS, &mut run).print_notices;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].title, "Octo print failed");
+    assert_eq!(notices[0].body, "30% · cube.gcode · Thermal runaway");
+}

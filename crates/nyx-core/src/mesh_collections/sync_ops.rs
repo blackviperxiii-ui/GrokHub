@@ -36,6 +36,12 @@ pub const WORK_DELETED_FILE: &str = "mesh-work-deleted.json";
 /// Optional loop key → source chat id (for exclusion filtering).
 pub const LOOP_META_FILE: &str = "mesh-loop-meta.json";
 
+/// Every id this computer has synced under, newest last. Ownership stamps
+/// outlive the pairing that minted the id.
+const LOCAL_IDS_FILE: &str = "mesh-local-device-ids.json";
+const SYNC_CURSORS_FILE: &str = "fleet-sync-cursors.json";
+const ROUTINE_PORTABLE: &str = "routine.portable.json";
+
 const SENSITIVE_LEARN_PREFIXES: &[&str] = &[
     "health:",
     "location:",
@@ -944,41 +950,44 @@ fn scan_learning(
         return;
     }
     let beliefs = crate::learn::store::load_beliefs(config_dir);
+    let mut overlay = crate::learn::store::synced_beliefs(config_dir);
     for (subject, belief) in beliefs.iter() {
         let sub = subject.as_str();
         if !belief_portable(sub) {
             continue;
         }
-        let standing = match belief.standing {
-            crate::learn::belief::Standing::Live => "live",
-            crate::learn::belief::Standing::Wrong => "wrong",
-            crate::learn::belief::Standing::Pinned => "pinned",
-            crate::learn::belief::Standing::Forgotten { .. } => "forgotten",
+        let (standing, last_ms) = match belief.standing {
+            crate::learn::belief::Standing::Live => ("live", belief.last_ms),
+            crate::learn::belief::Standing::Wrong => ("wrong", belief.last_ms),
+            crate::learn::belief::Standing::Pinned => ("pinned", belief.last_ms),
+            crate::learn::belief::Standing::Forgotten { at_ms } => {
+                ("forgotten", at_ms.max(belief.last_ms))
+            }
         };
-        emit_learning_belief(
-            config_dir,
-            device_id,
-            now_ms,
-            LearningBeliefPayload {
+        // An unchanged synced belief goes out as it came, so it is no new edit.
+        let payload = match overlay.remove(sub) {
+            Some(got)
+                if got.standing == standing
+                    && got.last_ms == last_ms
+                    && crate::learn::store::from_synced(&got)
+                        .is_some_and(|b| b.shape == belief.shape) =>
+            {
+                got
+            }
+            _ => LearningBeliefPayload {
                 subject: sub.to_string(),
                 source: belief.source.clone(),
                 standing: standing.to_string(),
                 first_ms: belief.first_ms,
-                last_ms: belief.last_ms,
-                origin_digests: vec![format!("{device_id}:{}", belief.last_ms)],
+                last_ms,
+                origin_digests: vec![format!("{device_id}:{last_ms}")],
                 shape: serde_json::to_value(belief.shape).ok(),
             },
-            out,
-        );
+        };
+        emit_learning_belief(config_dir, device_id, now_ms, payload, out);
     }
     // Received mesh overlays must be re-exported so refresh does not tombstone them.
-    let overlay_path = config_dir.join("learn").join("mesh-beliefs.json");
-    let overlay: BTreeMap<String, LearningBeliefPayload> = read_json(&overlay_path);
-    for (subject, payload) in overlay {
-        let key = format!("learnbelief:{subject}");
-        if out.contains_key(&key) {
-            continue;
-        }
+    for (_, payload) in overlay {
         emit_learning_belief(config_dir, device_id, now_ms, payload, out);
     }
     let habits_path = config_dir.join("learn").join("mesh-habits.json");
@@ -1019,10 +1028,14 @@ fn scan_routines(
     if !category_enabled(config_dir, SyncCategory::Routines) {
         return;
     }
-    let routines_dir = config_dir.join("routines");
-    let Ok(entries) = fs::read_dir(&routines_dir) else {
-        return;
+    recover_lost_local_ids(config_dir);
+    remember_local_device_id(config_dir, device_id);
+    let mine = local_device_ids(config_dir);
+    let is_me = |id: &str| {
+        !is_placeholder_device_id(device_id) && (id == device_id || mine.iter().any(|m| m == id))
     };
+    let routines_dir = config_dir.join("routines");
+    let entries = fs::read_dir(&routines_dir).into_iter().flatten();
     for entry in entries.flatten() {
         if !entry.path().is_dir() {
             continue;
@@ -1033,16 +1046,13 @@ fn scan_routines(
         let mut meta: RoutineSyncMeta = read_json(&meta_path);
         // Owner auto-acks a pending claim on scan so the next export carries
         // the completed handoff without a separate UI step.
-        if !meta.pending_owner.trim().is_empty()
-            && meta.owner_device_id == device_id
-            && !is_placeholder_device_id(device_id)
-        {
-            if let Ok(epoch) = acknowledge_routine_claim(config_dir, &name, device_id) {
+        if !meta.pending_owner.trim().is_empty() && is_me(&meta.owner_device_id) {
+            if let Ok(epoch) = acknowledge_routine_claim(config_dir, &name, &meta.owner_device_id) {
                 meta = read_json(&meta_path);
                 let _ = epoch;
             }
-        } else if !meta.pending_owner.trim().is_empty() && meta.pending_owner == device_id {
-            let _ = finalize_routine_claim_if_due(config_dir, &name, device_id, now_ms);
+        } else if !meta.pending_owner.trim().is_empty() && is_me(&meta.pending_owner) {
+            let _ = finalize_routine_claim_if_due(config_dir, &name, &meta.pending_owner, now_ms);
             meta = read_json(&meta_path);
         }
         let routine_path = entry.path().join(crate::routine::FILE);
@@ -1703,6 +1713,11 @@ fn apply_learning(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool,
             return Ok(false);
         }
         let _lock = crate::learn::store::hold_lock(config_dir);
+        let forgotten = crate::learn::store::forgotten_at(config_dir);
+        if forgotten > 0 && parsed.last_ms <= forgotten {
+            // Learned before the user forgot everything here.
+            return Ok(false);
+        }
         // Per-origin digests: skip if we already recorded this contribution.
         let overlay_path = config_dir.join("learn").join("mesh-beliefs.json");
         let mut overlay: BTreeMap<String, LearningBeliefPayload> = read_json(&overlay_path);
@@ -1712,7 +1727,9 @@ fn apply_learning(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool,
             for d in &parsed.origin_digests {
                 digests.insert(d.clone());
             }
-            if digests.len() == before && existing.last_ms >= parsed.last_ms {
+            // Forgetting or ruling out a line can keep its clock.
+            let ruled = existing.standing != parsed.standing && parsed.last_ms >= existing.last_ms;
+            if digests.len() == before && existing.last_ms >= parsed.last_ms && !ruled {
                 return Ok(true);
             }
             let mut merged = parsed.clone();
@@ -1756,6 +1773,9 @@ fn apply_routine(
         return Ok(false);
     }
     let Some(payload) = rec.payload.as_ref() else {
+        if rec.deleted && safe_name(&rec.id) {
+            drop_remote_copy(config_dir, &rec.kind, &rec.id);
+        }
         return Ok(rec.deleted);
     };
     if rec.kind == "routine" {
@@ -1784,7 +1804,7 @@ fn apply_routine(
             // Newer local ownership wins; ignore stale transfer.
             return Ok(false);
         }
-        let me = local_hub_device_id(config_dir);
+        let mine = local_device_ids(config_dir);
         let mut next = RoutineSyncMeta {
             owner_device_id: parsed.owner_device_id.clone(),
             ownership_epoch: parsed.ownership_epoch,
@@ -1813,9 +1833,9 @@ fn apply_routine(
         write_json(&meta_path, &next)?;
         // Current owner receiving a pending claim auto-acks immediately.
         if !next.pending_owner.is_empty() {
-            if me.as_deref() == Some(next.owner_device_id.as_str()) {
+            if mine.contains(&next.owner_device_id) {
                 let _ = acknowledge_routine_claim(config_dir, &parsed.name, &next.owner_device_id);
-            } else if me.as_deref() == Some(next.pending_owner.as_str()) {
+            } else if mine.contains(&next.pending_owner) {
                 let _ = finalize_routine_claim_if_due(
                     config_dir,
                     &parsed.name,
@@ -1915,6 +1935,9 @@ pub fn apply_collections(
     }
     if meta_dirty {
         save_collection_meta(config_dir, &meta)?;
+        if records.iter().any(|r| r.kind == "learnbelief") {
+            crate::learn::hub::refresh(config_dir);
+        }
     }
     Ok(applied)
 }
@@ -1937,12 +1960,184 @@ pub fn strip_unsupported_collections(
         .retain(|rec| peer_accepts_kind(config_dir, peer_id, &rec.kind));
 }
 
-/// This computer's hub device id from `hub-state.json`, when present.
-pub fn local_hub_device_id(config_dir: &Path) -> Option<String> {
-    let path = config_dir.join("hub-state.json");
-    crate::load_hub_state(&path)
+fn safe_name(name: &str) -> bool {
+    !name.trim().is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
+}
+
+/// A job deleted on its owner leaves this computer's read-only list.
+fn drop_remote_copy(config_dir: &Path, kind: &str, id: &str) {
+    if kind == "routine" {
+        let dir = config_dir.join("routines").join(id);
+        let _ = fs::remove_file(dir.join(ROUTINE_PORTABLE));
+        if !dir.join(crate::routine::FILE).exists() {
+            let _ = fs::remove_file(dir.join(ROUTINE_SYNC_SIDECAR));
+            let _ = fs::remove_dir(&dir);
+        }
+    } else if kind == "automation" {
+        let _ = fs::remove_file(config_dir.join(format!("mesh-automation-{id}.json")));
+    }
+}
+
+fn hub_state_id(config_dir: &Path) -> Option<String> {
+    crate::load_hub_state(&config_dir.join("hub-state.json"))
         .map(|s| s.device_id)
         .filter(|id| !id.trim().is_empty())
+}
+
+fn paired_ids(config_dir: &Path) -> Vec<String> {
+    let cursors: BTreeMap<String, Value> = read_json(&config_dir.join(SYNC_CURSORS_FILE));
+    cursors
+        .values()
+        .filter_map(|m| m.get("localDeviceId")?.as_str())
+        .map(|id| id.trim().to_string())
+        .filter(|id| !is_placeholder_device_id(id))
+        .collect()
+}
+
+fn saved_ids(config_dir: &Path) -> Vec<String> {
+    read_json(&config_dir.join(LOCAL_IDS_FILE))
+}
+
+/// Keep `id` as one of this computer's own ids, past unpairing and restarts.
+pub fn remember_local_device_id(config_dir: &Path, id: &str) {
+    let id = id.trim();
+    let mut saved = saved_ids(config_dir);
+    let before = saved.len();
+    for one in paired_ids(config_dir)
+        .into_iter()
+        .chain(std::iter::once(id.to_string()))
+    {
+        if !is_placeholder_device_id(&one) && !saved.contains(&one) {
+            saved.push(one);
+        }
+    }
+    if saved.len() != before {
+        let _ = write_json(&config_dir.join(LOCAL_IDS_FILE), &saved);
+    }
+}
+
+/// Every id this computer syncs under or synced under before.
+fn local_device_ids(config_dir: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = hub_state_id(config_dir).into_iter().collect();
+    ids.extend(paired_ids(config_dir));
+    ids.extend(saved_ids(config_dir).into_iter().rev());
+    ids
+}
+
+fn is_local_device(config_dir: &Path, id: &str) -> bool {
+    !is_placeholder_device_id(id) && local_device_ids(config_dir).iter().any(|m| m == id)
+}
+
+/// This computer's device id: from `hub-state.json`, else the one a pairing
+/// gave it.
+pub fn local_hub_device_id(config_dir: &Path) -> Option<String> {
+    local_device_ids(config_dir).into_iter().next()
+}
+
+/// Older builds stamped a job with a pairing id they later lost. A first
+/// owner on a job made here, with no copy received from a peer, was this
+/// computer.
+fn recover_lost_local_ids(config_dir: &Path) {
+    let first = |m: &RoutineSyncMeta| {
+        m.ownership_epoch <= 1 && !is_placeholder_device_id(&m.owner_device_id)
+    };
+    let mut stamped = Vec::new();
+    for entry in fs::read_dir(config_dir.join("routines"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let dir = entry.path();
+        if dir.join(crate::routine::FILE).is_file() && !dir.join(ROUTINE_PORTABLE).exists() {
+            let meta: RoutineSyncMeta = read_json(&dir.join(ROUTINE_SYNC_SIDECAR));
+            if first(&meta) {
+                stamped.push(meta.owner_device_id);
+            }
+        }
+    }
+    let owners: AutomationOwners = read_json(&config_dir.join(AUTOMATION_OWNERS_FILE));
+    if !owners.owners.is_empty() {
+        for id in local_automation_ids(config_dir) {
+            if let Some(meta) = owners.owners.get(&id)
+                && first(meta)
+                && !config_dir
+                    .join(format!("mesh-automation-{id}.json"))
+                    .exists()
+            {
+                stamped.push(meta.owner_device_id.clone());
+            }
+        }
+    }
+    if stamped.is_empty() {
+        return;
+    }
+    let mut mine = local_device_ids(config_dir);
+    for id in stamped {
+        if !mine.contains(&id) {
+            remember_local_device_id(config_dir, &id);
+            mine.push(id);
+        }
+    }
+}
+
+fn local_automation_ids(config_dir: &Path) -> BTreeSet<String> {
+    let list: Vec<crate::automation::Automation> = read_json(&config_dir.join("automations.json"));
+    list.into_iter()
+        .map(|a| if a.id.is_empty() { a.name } else { a.id })
+        .collect()
+}
+
+/// Routines that live on another paired computer, for read-only display.
+pub fn remote_routines(config_dir: &Path) -> Vec<RoutinePayload> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(config_dir.join("routines"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let dir = entry.path();
+        if dir.join(crate::routine::FILE).exists() {
+            continue;
+        }
+        let Some(mut r) = fs::read_to_string(dir.join(ROUTINE_PORTABLE))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<RoutinePayload>(&raw).ok())
+        else {
+            continue;
+        };
+        r.name = entry.file_name().to_string_lossy().to_string();
+        let meta: RoutineSyncMeta = read_json(&dir.join(ROUTINE_SYNC_SIDECAR));
+        if !meta.owner_device_id.trim().is_empty() {
+            r.owner_device_id = meta.owner_device_id;
+            r.ownership_epoch = meta.ownership_epoch;
+        }
+        out.push(r);
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Automations that live on another paired computer, for read-only display.
+pub fn remote_automations(config_dir: &Path) -> Vec<AutomationPayload> {
+    let local = local_automation_ids(config_dir);
+    let mut out: Vec<AutomationPayload> = fs::read_dir(config_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("mesh-automation-")
+                && name.ends_with(".json")
+                && name != AUTOMATION_OWNERS_FILE
+        })
+        .filter_map(|e| {
+            serde_json::from_str::<AutomationPayload>(&fs::read_to_string(e.path()).ok()?).ok()
+        })
+        .filter(|a| !local.contains(&a.id))
+        .collect();
+    out.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    out
 }
 
 /// Owner sidecar for a routine, if any.
@@ -1990,23 +2185,33 @@ pub fn this_device_owns_automation(
     }
 }
 
-/// Convenience: gate using the local hub device id (allows when no hub id yet
-/// and the routine has no owner sidecar).
+/// Whether this computer may run the routine: nobody owns it, or one of
+/// this computer's ids does.
 pub fn local_device_may_run_routine(config_dir: &Path, routine_name: &str) -> bool {
-    match local_hub_device_id(config_dir) {
-        Some(id) => this_device_owns_routine(config_dir, &id, routine_name),
-        None => routine_owner_meta(config_dir, routine_name).is_none(),
-    }
+    let Some(meta) = routine_owner_meta(config_dir, routine_name) else {
+        return true;
+    };
+    owns_here(config_dir, &meta)
 }
 
 pub fn local_device_may_run_automation(config_dir: &Path, automation_id: &str) -> bool {
-    match local_hub_device_id(config_dir) {
-        Some(id) => this_device_owns_automation(config_dir, &id, automation_id),
-        None => {
-            let owners: AutomationOwners = read_json(&config_dir.join(AUTOMATION_OWNERS_FILE));
-            !owners.owners.contains_key(automation_id)
-        }
+    let owners: AutomationOwners = read_json(&config_dir.join(AUTOMATION_OWNERS_FILE));
+    owners
+        .owners
+        .get(automation_id)
+        .is_none_or(|meta| owns_here(config_dir, meta))
+}
+
+fn owns_here(config_dir: &Path, meta: &RoutineSyncMeta) -> bool {
+    let owner = &meta.owner_device_id;
+    if is_placeholder_device_id(owner) || is_local_device(config_dir, owner) {
+        return true;
     }
+    if meta.ownership_epoch > 1 {
+        return false;
+    }
+    recover_lost_local_ids(config_dir);
+    is_local_device(config_dir, owner)
 }
 
 /// Claim routine ownership. Unassigned routines (or re-claims by the current
@@ -2032,7 +2237,10 @@ pub fn claim_routine_owner(
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let mut meta: RoutineSyncMeta = read_json(&path);
-    if meta.owner_device_id.trim().is_empty() || meta.owner_device_id == claimer {
+    let mine = local_device_ids(config_dir);
+    let same = meta.owner_device_id == claimer
+        || (mine.iter().any(|m| m == claimer) && mine.contains(&meta.owner_device_id));
+    if meta.owner_device_id.trim().is_empty() || same {
         meta.owner_device_id = claimer.to_string();
         meta.ownership_epoch = meta.ownership_epoch.max(1);
         meta.pending_owner.clear();
@@ -2135,7 +2343,7 @@ pub fn transfer_routine_owner(
     let me = local_hub_device_id(config_dir);
     if !meta.owner_device_id.trim().is_empty() {
         match me.as_deref() {
-            Some(id) if id == meta.owner_device_id => {
+            Some(_) if is_local_device(config_dir, &meta.owner_device_id) => {
                 // Voluntary handoff by current owner.
             }
             Some(_) => {
@@ -2159,6 +2367,10 @@ pub fn transfer_routine_owner(
     }
     meta.owner_device_id = new_owner.to_string();
     meta.ownership_epoch = meta.ownership_epoch.saturating_add(1).max(1);
+    if !is_local_device(config_dir, new_owner) {
+        // Epoch 1 on a local job means this computer made it.
+        meta.ownership_epoch = meta.ownership_epoch.max(2);
+    }
     meta.pending_owner.clear();
     meta.pending_epoch = 0;
     meta.pending_claimed_at_ms = 0;
