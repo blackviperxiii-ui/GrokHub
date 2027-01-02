@@ -5,7 +5,7 @@
 ## Quick commands
 - `cargo test -p nyx-agent --locked -- --test-threads=1`
 - `cargo test -p nyx-agent --test mcp_transport` (spawns the `fake_mcp` bin)
-- `cargo run -p nyx-agent --example eval` (dry-run default; `--live` needs `GROKHUB_EVAL_API_KEY` and `--budget-usd` ≤ 0.20; never on default PR CI); `cargo test -p nyx-agent --lib repo_coding::scripted::suite -- --nocapture` (scripted project-chat suite in `crates/nyx-agent/src/eval/repo_coding/`; one file per case in `crates/nyx-agent/tests/fixtures/repo_coding/cases/`, set `recorded` to `pass` when a fix lands)
+- `cargo run -p nyx-agent --example eval` (dry-run default; `--live` needs `GROKHUB_EVAL_API_KEY` and `--budget-usd` ≤ 0.20; never on default PR CI); `cargo test -p nyx-agent --lib repo_coding::scripted::suite -- --nocapture` (scripted project-chat suite in `crates/nyx-agent/src/eval/repo_coding/`; one file per case in `crates/nyx-agent/tests/fixtures/repo_coding/cases/`, set `recorded` to `pass` when a fix lands); `cargo run -p nyx-code --example repo_eval` (live coding tasks, `docs/eval/repo-coding.md`)
 - `cargo run -p nyx-agent --example capture_regression -- --from-fixture action_loop` (failed-run → redacted offline regression JSON under `tests/fixtures/regressions/`); `cargo test -p nyx-agent regression_fixture`
 ## Key files
 - `crates/nyx-agent/src/lib.rs`: module list and the public surface the app uses. `crates/nyx-agent/src/skill_write.rs`: the skill create/edit write path (`new_skill`, `save_skill`, `save_skill_logged`) over `{config}/skills`, parameterized by config dir and logged in the harness ChangeLedger; the shell's Skills page calls it for create/edit. Verify scripts are written from `## Verify` on save, never run here.

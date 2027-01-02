@@ -1,0 +1,115 @@
+lang: typescript
+kind: feature
+ask: Add priorities to the job queue. `push(id, priority?)` takes an optional number that defaults to 0, and `pop()` returns the highest priority first, keeping insertion order among equals. Add `size(): number` to Queue and `drainUpTo(q: Queue, max: number): string[]` to src/worker.ts, which runs at most max jobs.
+
+=== repo package.json
+{
+  "name": "jobs",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}
+
+=== repo README.md
+# jobs
+
+A job queue.
+
+Node runs the TypeScript directly. Import files with their `.ts` extension and run the tests with `npm test`.
+
+=== repo src/queue.ts
+export interface Job { id: string; }
+
+export class Queue {
+  jobs: Job[] = [];
+  push(id: string): void {
+    this.jobs.push({ id });
+  }
+  pop(): Job | undefined {
+    return this.jobs.shift();
+  }
+}
+
+=== repo src/worker.ts
+import { Queue } from "./queue.ts";
+
+// Runs every job and returns their ids in order.
+export function drain(q: Queue): string[] {
+  const out: string[] = [];
+  for (let j = q.pop(); j; j = q.pop()) out.push(j.id);
+  return out;
+}
+
+=== repo test/jobs.test.ts
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Queue } from "../src/queue.ts";
+import { drain } from "../src/worker.ts";
+
+test("fifo", () => {
+  const q = new Queue();
+  q.push("a");
+  q.push("b");
+  assert.deepEqual(drain(q), ["a", "b"]);
+});
+
+=== hidden test/hidden.test.ts
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Queue } from "../src/queue.ts";
+import { drain, drainUpTo } from "../src/worker.ts";
+
+test("priority", () => {
+  const q = new Queue();
+  q.push("a");
+  q.push("b", 5);
+  q.push("c", -1);
+  q.push("d", 5);
+  q.push("e", 0);
+  assert.equal(q.size(), 5);
+  assert.deepEqual(drainUpTo(q, 2), ["b", "d"]);
+  assert.equal(q.size(), 3);
+  assert.deepEqual(drainUpTo(q, 0), []);
+  assert.deepEqual(drain(q), ["a", "e", "c"]);
+  assert.deepEqual(drainUpTo(q, 3), []);
+});
+
+=== solution src/queue.ts
+export interface Job { id: string; priority: number; }
+
+export class Queue {
+  jobs: Job[] = [];
+  push(id: string, priority = 0): void {
+    this.jobs.push({ id, priority });
+    this.jobs.sort((a, b) => b.priority - a.priority);
+  }
+  pop(): Job | undefined {
+    return this.jobs.shift();
+  }
+  size(): number {
+    return this.jobs.length;
+  }
+}
+
+=== solution src/worker.ts
+import { Queue } from "./queue.ts";
+
+// Runs every job and returns their ids in order.
+export function drain(q: Queue): string[] {
+  const out: string[] = [];
+  for (let j = q.pop(); j; j = q.pop()) out.push(j.id);
+  return out;
+}
+
+export function drainUpTo(q: Queue, max: number): string[] {
+  const out: string[] = [];
+  while (out.length < max) {
+    const j = q.pop();
+    if (!j) break;
+    out.push(j.id);
+  }
+  return out;
+}

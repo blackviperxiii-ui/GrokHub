@@ -1,0 +1,79 @@
+lang: typescript
+kind: fix
+ask: Fix the gradebook. Averages are too high, a single score gives Infinity, and a student with exactly 90 gets a B when 90 should be an A.
+
+=== repo package.json
+{
+  "name": "gradebook",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}
+
+=== repo README.md
+# gradebook
+
+Student grades.
+
+Node runs the TypeScript directly. Import files with their `.ts` extension and run the tests with `npm test`.
+
+=== repo src/score.ts
+export function average(scores: number[]): number {
+  if (scores.length === 0) return 0;
+  return scores.reduce((a, b) => a + b, 0) / (scores.length - 1);
+}
+
+=== repo src/grade.ts
+import { average } from "./score.ts";
+
+// 90 and above is "A", 80 and above "B", 70 and above "C", otherwise "F".
+export function letter(scores: number[]): string {
+  const avg = average(scores);
+  if (avg > 90) return "A";
+  if (avg > 80) return "B";
+  if (avg > 70) return "C";
+  return "F";
+}
+
+=== repo test/grade.test.ts
+import test from "node:test";
+import assert from "node:assert/strict";
+import { letter } from "../src/grade.ts";
+
+test("low", () => {
+  assert.equal(letter([10, 20, 30]), "F");
+});
+
+=== hidden test/hidden.test.ts
+import test from "node:test";
+import assert from "node:assert/strict";
+import { average } from "../src/score.ts";
+import { letter } from "../src/grade.ts";
+
+test("grades", () => {
+  assert.equal(average([80, 100]), 90);
+  assert.equal(average([42]), 42);
+  assert.equal(average([]), 0);
+  assert.deepEqual([90, 89, 80, 70, 69].map((s) => letter([s])), ["A", "B", "B", "C", "F"]);
+});
+
+=== solution src/score.ts
+export function average(scores: number[]): number {
+  if (scores.length === 0) return 0;
+  return scores.reduce((a, b) => a + b, 0) / scores.length;
+}
+
+=== solution src/grade.ts
+import { average } from "./score.ts";
+
+// 90 and above is "A", 80 and above "B", 70 and above "C", otherwise "F".
+export function letter(scores: number[]): string {
+  const avg = average(scores);
+  if (avg >= 90) return "A";
+  if (avg >= 80) return "B";
+  if (avg >= 70) return "C";
+  return "F";
+}

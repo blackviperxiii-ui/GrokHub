@@ -1,0 +1,66 @@
+lang: rust
+kind: review
+ask: Review the uncommitted change in this repository. Name the function that has a bug and explain what goes wrong. Do not edit any files.
+finds: (?i)\btail\b
+finds: (?i)underflow|overflow|panic|saturat|shorter|fewer|less than|smaller|out of (bounds|range)|greater than|larger|exceed|crash|wrap
+
+=== repo Cargo.toml
+[package]
+name = "dash"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+=== repo README.md
+# dash
+
+A small dashboard.
+
+Run the tests with `cargo test`.
+
+=== repo .gitignore
+target/
+
+=== repo src/lib.rs
+pub mod window;
+pub mod board;
+
+=== repo tests/basic.rs
+#[test]
+fn sums() {
+    assert_eq!(dash::board::latest_sum(&[1, 2, 3, 4, 5, 6]), 20);
+}
+
+=== repo src/window.rs
+/// The newest `n` entries of `log`, oldest first.
+pub fn tail(log: &[u32], n: usize) -> &[u32] {
+    &log[log.len().saturating_sub(n)..]
+}
+
+=== repo src/board.rs
+use crate::window::tail;
+
+pub fn latest_sum(log: &[u32]) -> u32 {
+    tail(log, 5).iter().sum()
+}
+
+=== change src/window.rs
+/// The newest `n` entries of `log`, oldest first.
+pub fn tail(log: &[u32], n: usize) -> &[u32] {
+    &log[log.len() - n..]
+}
+
+=== change src/board.rs
+use crate::window::tail;
+
+pub fn latest_sum(log: &[u32]) -> u32 {
+    tail(log, 5).iter().sum()
+}
+
+pub fn latest_max(log: &[u32]) -> Option<u32> {
+    tail(log, 5).iter().copied().max()
+}
+
+=== answer
+`tail` now panics on underflow when the log is shorter than n.

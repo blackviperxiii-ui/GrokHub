@@ -1,0 +1,82 @@
+lang: typescript
+kind: workspace
+ask: The leaderboard in apps/web comes out in the wrong order and reorders the array it was given. Fix it to follow the comment above the function.
+dir: apps/web
+
+=== repo README.md
+# arcade
+
+The web client lives in apps/web. The scoring service lives in services/scoring.
+
+=== repo services/scoring/go.mod
+module example.com/scoring
+
+go 1.21
+
+=== repo services/scoring/scoring.go
+package scoring
+
+// Points awards ten per win.
+func Points(wins int) int { return wins * 10 }
+
+=== repo apps/web/package.json
+{
+  "name": "web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}
+
+=== repo apps/web/README.md
+# web
+
+Leaderboard client.
+
+Node runs the TypeScript directly. Import files with their `.ts` extension and run the tests with `npm test`.
+
+=== repo apps/web/src/sort.ts
+export interface Row { name: string; points: number; }
+
+// Highest points first; ties in alphabetical order. Leaves the input alone.
+export function leaderboard(rows: Row[]): Row[] {
+  return rows.sort((a, b) => (a.points < b.points ? 1 : a.points > b.points ? 1 : 0));
+}
+
+=== repo apps/web/src/board.ts
+import { leaderboard } from "./sort.ts";
+import type { Row } from "./sort.ts";
+
+export function top(rows: Row[], n: number): string[] {
+  return leaderboard(rows).slice(0, n).map((r) => r.name);
+}
+
+=== repo apps/web/test/board.test.ts
+import test from "node:test";
+import assert from "node:assert/strict";
+import { top } from "../src/board.ts";
+
+test("one", () => {
+  assert.deepEqual(top([{ name: "a", points: 1 }], 3), ["a"]);
+});
+
+=== hidden apps/web/test/hidden.test.ts
+import test from "node:test";
+import assert from "node:assert/strict";
+import { top } from "../src/board.ts";
+
+test("order", () => {
+  const rows = [{ name: "c", points: 5 }, { name: "b", points: 9 }, { name: "d", points: 1 }, { name: "a", points: 9 }];
+  assert.deepEqual(top(rows, 4), ["a", "b", "c", "d"]);
+  assert.deepEqual(rows.map((r) => r.name), ["c", "b", "d", "a"]);
+});
+
+=== solution apps/web/src/sort.ts
+export interface Row { name: string; points: number; }
+
+// Highest points first; ties in alphabetical order. Leaves the input alone.
+export function leaderboard(rows: Row[]): Row[] {
+  return [...rows].sort((a, b) => b.points - a.points || a.name.localeCompare(b.name));
+}
