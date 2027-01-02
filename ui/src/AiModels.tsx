@@ -309,8 +309,8 @@ function CloudModels({ rows }: { rows: CloudModelRow[] }) {
                   )}
                   {m.betaPrices && <CloudPriceLine label={CLOUD_BETA_LABEL} prices={m.betaPrices} />}
                 </div>
+                {m.reason && <div className="card-status cloud-model-reason">{m.reason}</div>}
               </div>
-              {m.reason && <div className="card-status cloud-model-reason">{m.reason}</div>}
             </li>
           );
         })}

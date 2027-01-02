@@ -1359,6 +1359,16 @@ span.profile-avatar {
   .cloud-model-line {
     display: grid;
     grid-template-columns: 270px 320px minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+
+  .cloud-model-prices {
+    grid-column: 3;
+    grid-row: 1 / span 2;
+  }
+
+  .cloud-model-reason {
+    grid-column: 1 / span 2;
   }
 
   .cloud-model-label {
@@ -1367,6 +1377,7 @@ span.profile-avatar {
 }
 
 .ai-models .cloud-model .cloud-model-reason {
+  flex-basis: 100%;
   max-width: none;
   overflow-wrap: anywhere;
   color: var(--text);
