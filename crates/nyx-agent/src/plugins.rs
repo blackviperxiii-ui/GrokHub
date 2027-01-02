@@ -191,21 +191,28 @@ pub fn hook_paths(workspace: &Path) -> Vec<PathBuf> {
     out
 }
 
-pub fn inline_hook_documents(workspace: &Path) -> Vec<(PathBuf, String)> {
+/// One active plugin's hooks and the folder they belong to.
+pub(crate) struct HookSource {
+    pub root: PathBuf,
+    pub paths: Vec<PathBuf>,
+    pub inline: Option<(PathBuf, String)>,
+}
+
+pub(crate) fn hook_sources(workspace: &Path) -> Vec<HookSource> {
     let _guard = state_lock();
     if !any_enabled() {
         return Vec::new();
     }
     let (state, found) = gather(workspace, false);
-    let mut out = Vec::new();
-    for bundle in found {
-        if is_active(&state, &bundle) {
-            if let Some((path, text)) = bundle.inline_hooks {
-                out.push((path, text));
-            }
-        }
-    }
-    out
+    found
+        .into_iter()
+        .filter(|bundle| is_active(&state, bundle) && !bundle.hook_paths.is_empty())
+        .map(|bundle| HookSource {
+            root: bundle.root,
+            paths: bundle.hook_paths,
+            inline: bundle.inline_hooks,
+        })
+        .collect()
 }
 
 pub fn mcp_documents(workspace: &Path) -> Vec<String> {
@@ -2605,6 +2612,72 @@ mod tests {
         assert!(grok.summary.contains("agents: reviewer"));
         assert!(!grok.enabled && !grok.trusted);
         assert!(!claude.enabled && !claude.trusted);
+        let _ = fs::remove_dir_all(&iso.root);
+    }
+
+    #[test]
+    fn plugin_hooks_find_their_scripts_through_the_plugin_root() {
+        let iso = iso("hook-root");
+        let (file, body, command) = if cfg!(windows) {
+            (
+                "check.cmd",
+                "@echo off\r\n>&2 echo refused-by-plugin\r\nexit /b 2\r\n",
+                r#""${CLAUDE_PLUGIN_ROOT}/hooks/check.cmd""#,
+            )
+        } else {
+            (
+                "check",
+                "#!/bin/sh\nprintf 'refused-by-plugin' >&2\nexit 2\n",
+                r#""${CLAUDE_PLUGIN_ROOT}/hooks/check""#,
+            )
+        };
+        let hooks = json!({"PreToolUse": [{"hooks": [
+            {"type": "command", "command": command, "timeout": 20}
+        ]}]});
+        for (name, inline) in [("filed", false), ("inline", true)] {
+            let src = iso.root.join(name);
+            fs::create_dir_all(src.join("hooks")).unwrap();
+            fs::write(src.join("hooks").join(file), body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(
+                    src.join("hooks").join(file),
+                    fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            let mut manifest = json!({"name": name, "version": "1.0.0"});
+            if inline {
+                manifest["hooks"] = hooks.clone();
+            } else {
+                fs::write(
+                    src.join("hooks").join("hooks.json"),
+                    json!({"hooks": hooks}).to_string(),
+                )
+                .unwrap();
+            }
+            write_manifest(&src, ".claude-plugin", manifest);
+            install_path(&src).unwrap();
+            trust_plugin(&iso.workspace, name).unwrap();
+            enable_plugin(&iso.workspace, name).unwrap();
+            let session = format!("plugin-root-{name}-{}", std::process::id());
+            let _guard = crate::hooks::attach(&session, &iso.workspace, true);
+            let out = crate::hooks::constrain_tool(crate::hooks::ToolHook {
+                session: &session,
+                workspace: &iso.workspace,
+                decision: crate::gate::Decision::Run,
+                name: "write",
+                arguments: "{}",
+                tool_use_id: "t1",
+            });
+            assert_eq!(
+                out.decision,
+                crate::gate::Decision::Refuse("refused-by-plugin".into()),
+                "{name}"
+            );
+            disable_plugin(name).unwrap();
+        }
         let _ = fs::remove_dir_all(&iso.root);
     }
 
