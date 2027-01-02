@@ -1180,6 +1180,71 @@ fn resolve_default(kind: ServerKind) -> Option<(PathBuf, Vec<String>)> {
         .map(|bin| (bin, kind.args().iter().map(|s| (*s).to_string()).collect()))
 }
 
+/// How long one look for a project's language servers holds.
+const OFFER_TTL: Duration = Duration::from_secs(60);
+/// Directory entries read while looking for a project's languages.
+const OFFER_SCAN_ENTRIES: usize = 4_000;
+
+/// Whether `session`'s tool list carries `lsp`. A project chat gets it only
+/// when a server for one of the project's languages is installed. A direct
+/// call still runs and says what is missing.
+pub(crate) fn offered(session: &str) -> bool {
+    if !(crate::code_guard::is_project_chat(session) || crate::code_guard::is_set(session)) {
+        return true;
+    }
+    let root = session.split('/').next().unwrap_or(session);
+    let Some(workspace) = super::project_folder::live_workspace(root)
+        .or_else(|| super::project_folder::initial_workspace(root))
+    else {
+        return true;
+    };
+    #[cfg(test)]
+    if TEST_RESOLVER.with(|slot| slot.borrow().is_some()) {
+        return has_server(&workspace, &|kind| resolve_default(kind).is_some());
+    }
+    type Seen = HashMap<PathBuf, (Instant, bool)>;
+    static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
+    let seen = || {
+        SEEN.get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
+    if let Some((at, found)) = seen().get(&workspace)
+        && at.elapsed() < OFFER_TTL
+    {
+        return *found;
+    }
+    let found = has_server(&workspace, &|kind| find_binary(kind.command()).is_some());
+    seen().insert(workspace, (Instant::now(), found));
+    found
+}
+
+/// Whether a server is installed for a language found in `workspace`.
+fn has_server(workspace: &Path, installed: &dyn Fn(ServerKind) -> bool) -> bool {
+    let mut tried = HashSet::new();
+    let mut serves = |kind: ServerKind| tried.insert(kind) && installed(kind);
+    if workspace_server_kinds(workspace)
+        .into_iter()
+        .any(&mut serves)
+    {
+        return true;
+    }
+    let walk = ignore::WalkBuilder::new(workspace)
+        .max_depth(Some(6))
+        .filter_entry(|entry| {
+            !matches!(
+                entry.file_name().to_str(),
+                Some("target" | "node_modules" | "dist" | "build" | "vendor" | "__pycache__")
+            )
+        })
+        .build();
+    walk.flatten()
+        .take(OFFER_SCAN_ENTRIES)
+        .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
+        .filter_map(|entry| ServerKind::from_path(entry.path()))
+        .any(serves)
+}
+
 pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput {
     run_with_resolver(workspace, session, args, &resolve_default)
 }

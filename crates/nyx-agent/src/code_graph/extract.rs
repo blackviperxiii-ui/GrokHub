@@ -254,13 +254,24 @@ pub(super) const EDGE_KINDS: &[&str] = &[
     "using_directive",
 ];
 
-pub(crate) fn definition_at(
-    node: Node<'_>,
+/// Visit, in source order, each definition under `root` and each
+/// identifier node, which comes with `None`.
+pub(crate) fn visit_names<'a>(
+    root: Node<'a>,
     bytes: &[u8],
     lang: Lang,
-    parent: Option<usize>,
-) -> Option<ExtractedSymbol> {
-    definition_under(node, bytes, lang, parent, None)
+    mut visit: impl FnMut(Node<'a>, Option<ExtractedSymbol>),
+) {
+    walk::collect(root, lang, |node, (), at| {
+        if at.def
+            && let Some(sym) = definition_under(node, bytes, lang, None, Some(at.up))
+        {
+            visit(node, Some(sym));
+        }
+        if at.name {
+            visit(node, None);
+        }
+    });
 }
 
 fn definition_under<'a>(

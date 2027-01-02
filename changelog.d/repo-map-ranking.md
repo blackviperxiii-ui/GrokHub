@@ -1,0 +1,1 @@
+- Coding: `repo_map` finds the files a query is about in large projects and answers faster on repeat calls. `lsp` is listed up front only when a matching language server is installed.

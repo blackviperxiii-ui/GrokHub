@@ -511,7 +511,12 @@ pub(super) fn execute_tool_batch(
                 .ok()
                 .and_then(|v| tools::shell::command_with_dir(&v))
             {
-                state.edit_verify.note_manual_command(&cmd, !output.failed);
+                state.edit_verify.note_manual_run(
+                    eff_ws.as_path(),
+                    &cmd,
+                    !output.failed,
+                    &output.text,
+                );
             }
         }
         if output.failed

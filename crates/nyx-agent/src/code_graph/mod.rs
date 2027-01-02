@@ -25,6 +25,8 @@ pub(crate) use background::{
 };
 pub use extract::PARSE_COUNT;
 pub use query::{ExploreMode, ExploreRequest};
+pub(crate) use search::{split as split_words, stem as stem_word};
+pub(crate) use sync::in_parallel;
 pub use sync::{mark_dirty, SyncStats};
 
 /// Look up a symbol and return definition, callers, callees, and impact.

@@ -3,7 +3,7 @@
   "area": "verify",
   "finding": "B12",
   "fix": "F5",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go",
   "unix_only": true,
   "turns": [

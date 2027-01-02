@@ -396,3 +396,25 @@ impl Drop for FakeGo {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
+
+/// A stand-in program first on `PATH`, running the `sh` body given. Each
+/// call's arguments are logged.
+#[cfg(unix)]
+pub(crate) struct FakeBin(FakeGo);
+
+#[cfg(unix)]
+impl FakeBin {
+    pub(crate) fn install(tag: &str, name: &str, body: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = FakeGo::install(tag);
+        let log = fake.dir.join("runs.txt").display().to_string();
+        let bin = fake.dir.join(name);
+        std::fs::write(&bin, format!("#!/bin/sh\necho \"$*\" >> '{log}'\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self(fake)
+    }
+
+    pub(crate) fn runs(&self) -> Vec<String> {
+        self.0.runs()
+    }
+}

@@ -3,7 +3,7 @@
   "area": "navigate",
   "finding": "B23",
   "fix": "F13",
-  "recorded": "fail",
+  "recorded": "pass",
   "files": {
     "Cargo.toml": "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     "zz/ledger.rs": "pub fn zebra_billing_ledger() -> u32 { 7 }\n"
