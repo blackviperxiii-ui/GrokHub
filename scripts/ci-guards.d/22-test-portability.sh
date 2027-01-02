@@ -41,11 +41,11 @@ for raw in listing.decode("utf-8", "surrogateescape").split("\0"):
 # echo <tok> <tok...> with no leading quote after echo (inside a string).
 # Requires at least two bare words after `echo`. Skips `echo` that cmd.exe
 # itself parses (`cmd /c "echo ..."`, no PowerShell in between) and `echo`
-# used as an English verb in prose ("not echo raw text").
+# used as an English verb in prose ("not echo raw text", "never echo checklist wording").
 ECHO_UNQUOTED = re.compile(
     r"""(?x)
     (?<!/c\ ")(?<!/C\ ")
-    (?<!\bnot\ )(?<!\bor\ )(?<!\bto\ )
+    (?<!\bnot\ )(?<!\bor\ )(?<!\bto\ )(?<!\bnever\ )
     echo\s+
     (?!['"`])
     ([A-Za-z0-9_./${}-]+)

@@ -114,38 +114,61 @@ pub(crate) async fn restart_shell_update(
 
 /// One-click go-back to the lasting previous version (Windows / macOS).
 #[tauri::command]
-pub(crate) fn go_back_shell_update(
+pub(crate) async fn go_back_shell_update(
     app: AppHandle,
     state: State<'_, ShellState>,
 ) -> Result<(), String> {
     #[cfg(desktop)]
     {
-        use crate::update_rollback::{self, LaunchAction};
         let dir = state.config_dir.clone();
-        let running = shell_update::version();
-        match update_rollback::go_back(&dir, &running)? {
-            LaunchAction::Continue => Err("Couldn't go back to the previous version.".into()),
-            LaunchAction::Relaunch(old) => {
-                // Also frees the single-instance lock, or the old version
-                // would hand over to this one and quit.
-                crate::before_update_exit(&app);
-                let mut cmd = nyx_core::proc_util::command(&old);
-                cmd.args(std::env::args_os().skip(1));
-                if let Err(e) = cmd.spawn() {
-                    eprintln!("couldn't start the previous version: {e}");
-                }
-                std::process::exit(0);
-            }
-            LaunchAction::ExitAfterInstaller => {
-                crate::before_update_exit(&app);
-                std::process::exit(0);
-            }
-        }
+        go_back_in_turn(dir, shell_update::version(), move |action| {
+            finish_go_back(&app, action)
+        })
+        .await
     }
     #[cfg(not(desktop))]
     {
         let _ = (app, state);
         Err("Going back isn't available on this device.".into())
+    }
+}
+
+#[cfg(desktop)]
+async fn go_back_in_turn(
+    dir: PathBuf,
+    running: String,
+    finish: impl FnOnce(crate::update_rollback::LaunchAction) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    off_main_in_turn(move || {
+        let action = crate::update_rollback::go_back(&dir, &running)?;
+        finish(action)
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+fn finish_go_back(
+    app: &AppHandle,
+    action: crate::update_rollback::LaunchAction,
+) -> Result<(), String> {
+    use crate::update_rollback::LaunchAction;
+    match action {
+        LaunchAction::Continue => Err("Couldn't go back to the previous version.".into()),
+        LaunchAction::Relaunch(old) => {
+            // Also frees the single-instance lock, or the old version
+            // would hand over to this one and quit.
+            crate::before_update_exit(app);
+            let mut cmd = nyx_core::proc_util::command(&old);
+            cmd.args(std::env::args_os().skip(1));
+            if let Err(e) = cmd.spawn() {
+                eprintln!("couldn't start the previous version: {e}");
+            }
+            std::process::exit(0);
+        }
+        LaunchAction::ExitAfterInstaller => {
+            crate::before_update_exit(app);
+            std::process::exit(0);
+        }
     }
 }
 
@@ -179,4 +202,62 @@ pub(crate) fn watch_for_updates(app: AppHandle, config_dir: PathBuf) {
             tokio::time::sleep(shell_update::CHECK_EVERY).await;
         }
     });
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::*;
+    use crate::update_rollback;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-updates-{name}-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn go_back_in_turn_runs_off_caller_thread_and_passes_action() {
+        let dir = temp_dir("off-main");
+        let target = dir.join("bin/nyx-agent.exe");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "running").unwrap();
+        update_rollback::save_windows_candidate(&dir, "3.5.0-beta.1", b"old-installer", None)
+            .unwrap();
+        update_rollback::prepare_windows(&dir, &target, "3.5.0-beta.1", "3.5.0-beta.2").unwrap();
+        update_rollback::mark_healthy(&dir, "3.5.0-beta.2");
+
+        let caller_tid = std::thread::current().id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let res = tauri::async_runtime::block_on(go_back_in_turn(
+            dir.clone(),
+            "3.5.0-beta.2".into(),
+            move |action| {
+                let _ = tx.send((std::thread::current().id(), action));
+                Ok(())
+            },
+        ));
+        assert_eq!(res, Ok(()));
+        let (worker_tid, action) = rx.recv().expect("finish callback invoked");
+        assert_ne!(worker_tid, caller_tid);
+        assert_eq!(action, update_rollback::LaunchAction::ExitAfterInstaller);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn go_back_in_turn_preserves_missing_backup_error() {
+        let dir = temp_dir("missing-backup");
+        let err = tauri::async_runtime::block_on(go_back_in_turn(
+            dir.clone(),
+            "3.5.0-beta.2".into(),
+            |_action| Ok(()),
+        ))
+        .unwrap_err();
+        assert_eq!(err, "no previous version to go back to");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

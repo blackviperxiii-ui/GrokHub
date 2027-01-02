@@ -158,6 +158,27 @@ printf '#[test]\nfn ok() {\n    let _ = "echo '\''2 tests failed'\''";\n}\n' \
 commit_pr
 run_guard pass "quoted multi-word echo in a test file passes"
 
+fresh_pr
+mkdir -p "$W/crates/nyx-core/src"
+printf '#[test]\nfn ok_prose() {\n    let _ = "never echo checklist wording";\n}\n' \
+  >"$W/crates/nyx-core/src/port_tests.rs"
+commit_pr
+run_guard pass "English prose 'never echo ...' in a test file passes"
+
+fresh_pr
+mkdir -p "$W/crates/nyx-core/src"
+printf '#[test]\nfn bad_and() {\n    let _ = "true && echo 2 tests failed";\n}\n' \
+  >"$W/crates/nyx-core/src/port_tests.rs"
+commit_pr
+run_guard fail "unquoted multi-word echo after && in a test file fails"
+
+fresh_pr
+mkdir -p "$W/crates/nyx-core/src"
+printf '#[test]\nfn bad_semi() {\n    let _ = "true; echo 2 tests failed";\n}\n' \
+  >"$W/crates/nyx-core/src/port_tests.rs"
+commit_pr
+run_guard fail "unquoted multi-word echo after ; in a test file fails"
+
 # ---- 22/27 baselines hold no line numbers: a shifted hit is not a new hit ---
 # The real baseline is empty, so each case adds the one hit it needs.
 baseline_one_output() {

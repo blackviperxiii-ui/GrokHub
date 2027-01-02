@@ -155,9 +155,27 @@ pub(crate) async fn print_lab_orientation_apply(
     }
     checked.result.approved(index).cloned()
 }
+fn remove_active_orientation(id: &str) {
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+}
+
+async fn cancel_orientation_with<F, Fut>(id: String, run_off_main: F)
+where
+    F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let fallback_id = id.clone();
+    if run_off_main(Box::new(move || remove_active_orientation(&id)))
+        .await
+        .is_err()
+    {
+        remove_active_orientation(&fallback_id);
+    }
+}
+
 #[tauri::command]
-pub(crate) fn print_lab_orientation_cancel(id: String) {
-    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+pub(crate) async fn print_lab_orientation_cancel(id: String) {
+    cancel_orientation_with(id, crate::off_main).await;
 }
 
 #[derive(Debug, Deserialize)]
@@ -670,5 +688,61 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(dir.join("tall.stl")).unwrap(), tall);
         assert_eq!(fs::read_to_string(dir.join("small.stl")).unwrap(), small);
+    }
+
+    #[test]
+    fn orientation_cancel_removes_only_target_id_off_main() {
+        let pid = std::process::id();
+        let target = format!("cancel-target-{pid}");
+        let other = format!("cancel-other-{pid}");
+        {
+            let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            active.insert(target.clone());
+            active.insert(other.clone());
+        }
+        tauri::async_runtime::block_on(print_lab_orientation_cancel(target.clone()));
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!active.contains(&target));
+        assert!(active.contains(&other));
+        active.remove(&other);
+    }
+
+    #[test]
+    fn orientation_cancel_runs_job_on_worker_thread() {
+        let target = format!("cancel-worker-{}", std::process::id());
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(target.clone());
+        let caller_tid = std::thread::current().id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tauri::async_runtime::block_on(cancel_orientation_with(target.clone(), move |job| {
+            crate::off_main(move || {
+                let _ = tx.send(std::thread::current().id());
+                job();
+            })
+        }));
+        let worker_tid = rx.recv().expect("worker ran cancel job");
+        assert_ne!(worker_tid, caller_tid);
+        assert!(!ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&target));
+    }
+
+    #[test]
+    fn orientation_cancel_falls_back_on_worker_join_error() {
+        let target = format!("cancel-fallback-{}", std::process::id());
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(target.clone());
+        tauri::async_runtime::block_on(cancel_orientation_with(target.clone(), |_job| async {
+            Err("worker panicked".to_string())
+        }));
+        assert!(!ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&target));
     }
 }

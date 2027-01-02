@@ -315,6 +315,89 @@ thread_local! {
     static TEST_CODESIGN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAC_CODESIGN_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAC_DITTO_TIMEOUT: Duration = Duration::from_secs(600);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAC_TOOL_OUTPUT_CAP: u64 = 1024 * 1024;
+
+fn format_mac_timeout(timeout: Duration) -> String {
+    if timeout.as_secs() > 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+fn cleanup_partial_backup(dst: &Path) {
+    match std::fs::symlink_metadata(dst) {
+        Ok(meta) if meta.is_dir() => {
+            let _ = std::fs::remove_dir_all(dst);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(dst);
+        }
+        Err(_) => {}
+    }
+}
+
+fn map_mac_codesign_output(
+    result: std::io::Result<std::process::Output>,
+    timeout: Duration,
+) -> Result<(), String> {
+    match result {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(_) => Err("the previous app isn't signed; refusing to roll back".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(format!(
+            "checking the previous app's signature timed out after {}; refusing to roll back",
+            format_mac_timeout(timeout)
+        )),
+        Err(e) => Err(format!("couldn't check the previous app's signature: {e}")),
+    }
+}
+
+fn map_mac_copy_output(
+    result: std::io::Result<std::process::Output>,
+    dst: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    match result {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(_) => {
+            cleanup_partial_backup(dst);
+            Err("couldn't keep the old app".into())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            cleanup_partial_backup(dst);
+            Err(format!(
+                "copying the old app timed out after {}",
+                format_mac_timeout(timeout)
+            ))
+        }
+        Err(e) => {
+            cleanup_partial_backup(dst);
+            Err(format!("couldn't keep the old app: {e}"))
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn run_mac_codesign_with(cmd: &mut std::process::Command, timeout: Duration) -> Result<(), String> {
+    let result = nyx_core::proc_util::output_whole(cmd, timeout, MAC_TOOL_OUTPUT_CAP);
+    map_mac_codesign_output(result, timeout)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn run_mac_copy_with(
+    cmd: &mut std::process::Command,
+    dst: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let result = nyx_core::proc_util::output_whole(cmd, timeout, MAC_TOOL_OUTPUT_CAP);
+    map_mac_copy_output(result, dst, timeout)
+}
+
 fn verify_mac_codesign(app: &Path) -> Result<(), String> {
     #[cfg(test)]
     if let Some(ok) = TEST_CODESIGN.get() {
@@ -330,15 +413,9 @@ fn verify_mac_codesign(app: &Path) -> Result<(), String> {
             // Test stand-in files skip codesign.
             return Ok(());
         }
-        let status = nyx_core::proc_util::command("codesign")
-            .args(["--verify", "--deep", "--strict"])
-            .arg(app)
-            .status()
-            .map_err(|e| format!("couldn't check the previous app's signature: {e}"))?;
-        if !status.success() {
-            return Err("the previous app isn't signed; refusing to roll back".into());
-        }
-        Ok(())
+        let mut cmd = nyx_core::proc_util::command("codesign");
+        cmd.args(["--verify", "--deep", "--strict"]).arg(app);
+        run_mac_codesign_with(&mut cmd, MAC_CODESIGN_TIMEOUT)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -424,9 +501,7 @@ pub fn save_windows_candidate(
             artifact,
             sha256: sha,
             target: None,
-            minisig: minisig
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string),
+            minisig: minisig.filter(|s| !s.trim().is_empty()).map(str::to_string),
             mac_signed: None,
         },
     )?;
@@ -488,7 +563,8 @@ fn promote_candidate_if_matches(config_dir: &Path, from: &str) -> Result<(), Str
     verify_backup(BackupKind::WindowsNsis, &src, &meta.sha256, None)?;
     let prev = previous_dir(config_dir);
     let _ = std::fs::remove_dir_all(&prev);
-    std::fs::rename(&cand, &prev).map_err(|e| format!("couldn't keep the previous installer: {e}"))?;
+    std::fs::rename(&cand, &prev)
+        .map_err(|e| format!("couldn't keep the previous installer: {e}"))?;
     Ok(())
 }
 
@@ -569,15 +645,9 @@ fn keep_mac_app(
 fn copy_mac_app(src: &Path, dst: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let status = nyx_core::proc_util::command("ditto")
-            .arg(src)
-            .arg(dst)
-            .status()
-            .map_err(|e| format!("couldn't keep the old app: {e}"))?;
-        if !status.success() {
-            return Err("couldn't keep the old app".into());
-        }
-        Ok(())
+        let mut cmd = nyx_core::proc_util::command("ditto");
+        cmd.arg(src).arg(dst);
+        run_mac_copy_with(&mut cmd, dst, MAC_DITTO_TIMEOUT)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -676,9 +746,7 @@ pub fn go_back(config_dir: &Path, running: &str) -> Result<LaunchAction, String>
 fn restore(config_dir: &Path, p: &Pending, automatic: bool) -> LaunchAction {
     let sha = p.sha256.as_deref().unwrap_or("");
     let ok = match p.kind {
-        BackupKind::File => {
-            p.backup.is_file() && std::fs::rename(&p.backup, &p.target).is_ok()
-        }
+        BackupKind::File => p.backup.is_file() && std::fs::rename(&p.backup, &p.target).is_ok(),
         BackupKind::WindowsNsis => match verify_backup(p.kind.clone(), &p.backup, sha, None) {
             Ok(()) => start_windows_installer(&p.backup).is_ok(),
             Err(e) => {
@@ -743,8 +811,7 @@ fn start_windows_installer(installer: &Path) -> Result<(), String> {
             .nth(2)
             .map(|config| config.join("update-nsis-launched"))
             .ok_or_else(|| "couldn't record the installer launch".to_string())?;
-        std::fs::write(&marker, WINDOWS_NSIS_ROLLBACK_ARGS.join(" "))
-            .map_err(|e| e.to_string())?;
+        std::fs::write(&marker, WINDOWS_NSIS_ROLLBACK_ARGS.join(" ")).map_err(|e| e.to_string())?;
         Ok(())
     }
 }
@@ -755,7 +822,8 @@ fn swap_mac_app(backup: &Path, target: &Path) -> Result<(), String> {
         if target.exists() {
             let _ = std::fs::remove_file(target);
         }
-        std::fs::rename(backup, target).map_err(|e| format!("couldn't put the old app back: {e}"))?;
+        std::fs::rename(backup, target)
+            .map_err(|e| format!("couldn't put the old app back: {e}"))?;
         return Ok(());
     }
     let parent = target
@@ -1218,6 +1286,129 @@ mod tests {
         std::fs::write(&target, "running").unwrap();
         let err = prepare_windows(&dir, &target, "3.5.0", "3.5.1").unwrap_err();
         assert!(err.contains("no previous installer"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn shell_cmd(script: &str) -> std::process::Command {
+        #[cfg(windows)]
+        {
+            let mut c = nyx_core::proc_util::command("cmd");
+            c.args(["/C", script]);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = nyx_core::proc_util::command("sh");
+            c.args(["-c", script]);
+            c
+        }
+    }
+
+    #[test]
+    fn mac_codesign_helper_handles_success_failure_spawn_error_and_timeout() {
+        assert_eq!(
+            run_mac_codesign_with(&mut shell_cmd("exit 0"), Duration::from_secs(5)),
+            Ok(())
+        );
+        assert_eq!(
+            run_mac_codesign_with(&mut shell_cmd("exit 1"), Duration::from_secs(5)),
+            Err("the previous app isn't signed; refusing to roll back".to_string())
+        );
+
+        let missing = run_mac_codesign_with(
+            &mut nyx_core::proc_util::command("nyx-no-such-codesign"),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(
+            missing.contains("couldn't check the previous app's signature"),
+            "{missing}"
+        );
+        assert!(!missing.contains("timed out"), "{missing}");
+
+        #[cfg(windows)]
+        let stall = "ping -n 30 127.0.0.1 >NUL";
+        #[cfg(not(windows))]
+        let stall = "sleep 30";
+        let start = std::time::Instant::now();
+        let timed_out =
+            run_mac_codesign_with(&mut shell_cmd(stall), Duration::from_millis(250)).unwrap_err();
+        assert!(timed_out.contains("timed out"), "{timed_out}");
+        assert!(timed_out.contains("refusing to roll back"), "{timed_out}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn mac_copy_helper_cleans_partial_backup_on_failure_and_timeout() {
+        let dir = scratch("mac-copy-helper");
+
+        let ok_dst = dir.join("ok.app");
+        std::fs::create_dir_all(&ok_dst).unwrap();
+        assert_eq!(
+            run_mac_copy_with(&mut shell_cmd("exit 0"), &ok_dst, Duration::from_secs(5)),
+            Ok(())
+        );
+        assert!(ok_dst.exists());
+
+        let fail_dst = dir.join("fail.app");
+        std::fs::create_dir_all(&fail_dst).unwrap();
+        std::fs::write(fail_dst.join("partial"), "half").unwrap();
+        let fail_err =
+            run_mac_copy_with(&mut shell_cmd("exit 1"), &fail_dst, Duration::from_secs(5))
+                .unwrap_err();
+        assert_eq!(fail_err, "couldn't keep the old app");
+        assert!(!fail_dst.exists(), "failed copy must remove partial backup");
+
+        let spawn_dst = dir.join("spawn.app");
+        std::fs::create_dir_all(&spawn_dst).unwrap();
+        let spawn_err = run_mac_copy_with(
+            &mut nyx_core::proc_util::command("nyx-no-such-ditto"),
+            &spawn_dst,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(
+            spawn_err.starts_with("couldn't keep the old app:"),
+            "{spawn_err}"
+        );
+        assert!(!spawn_err.contains("timed out"), "{spawn_err}");
+        assert!(
+            !spawn_dst.exists(),
+            "spawn failure must remove partial backup"
+        );
+
+        let timeout_dst = dir.join("timeout.app");
+        std::fs::create_dir_all(&timeout_dst).unwrap();
+        std::fs::write(timeout_dst.join("partial"), "half").unwrap();
+        #[cfg(windows)]
+        let stall = "ping -n 30 127.0.0.1 >NUL";
+        #[cfg(not(windows))]
+        let stall = "sleep 30";
+        let start = std::time::Instant::now();
+        let timeout_err = run_mac_copy_with(
+            &mut shell_cmd(stall),
+            &timeout_dst,
+            Duration::from_millis(250),
+        )
+        .unwrap_err();
+        assert!(timeout_err.contains("timed out"), "{timeout_err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(
+            !timeout_dst.exists(),
+            "timed-out copy must remove partial backup"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_codesign_refuses_unsigned_bundle_directory() {
+        let dir = scratch("mac-real-codesign");
+        let app = bundle(&dir, "unsigned");
+        TEST_CODESIGN.set(None);
+        let err = verify_mac_codesign(&app).unwrap_err();
+        assert!(err.contains("refusing to roll back"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
