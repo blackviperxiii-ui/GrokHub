@@ -170,6 +170,11 @@ pub fn client(config_dir: &Path) -> Arc<ModClient> {
         .clone()
 }
 
+/// Drop the shared client, so the next use reads the saved keys again.
+pub fn reset_client() {
+    state().client = None;
+}
+
 /// This PC's rail: Steam, Battle.net and Minecraft, read at most once a
 /// minute.
 pub fn rail_now(now_ms: u64) -> Rail {
@@ -330,7 +335,8 @@ pub fn search(
         Ok(got) => page_view(&got.value, q.page, adult_ok, None, !got.fresh),
         Err(e) => {
             let page = client.cached_search(game, source, q).unwrap_or_default();
-            page_view(&page, q.page, adult_ok, Some(e.line()), true)
+            let line = crate::mod_keys::failure_line(client.keys(), source, &e);
+            page_view(&page, q.page, adult_ok, Some(line), true)
         }
     }
 }

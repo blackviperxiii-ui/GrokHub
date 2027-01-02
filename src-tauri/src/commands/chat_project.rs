@@ -6,7 +6,9 @@ use std::path::Path;
 use tauri::{AppHandle, State};
 
 use crate::projects::chat::{self, ChatProject};
-use crate::{code_agent, drop_worker, off_main, ShellState};
+use crate::projects::Op as P;
+use crate::slash::Op;
+use crate::{code_agent, drop_worker, off_main, slash_ops, ShellState};
 
 const REPLY_RUNNING: &str = "Wait for the reply to finish, then change the project.";
 
@@ -219,6 +221,44 @@ fn walk_project_files(root: &Path) -> Vec<String> {
         stack.extend(subdirs);
     }
     out
+}
+
+/// Runs a slash command. `/project` and `/room` typed in a chat attach or
+/// detach that chat's project and leave the app's folder alone.
+pub(crate) fn run_slash_op(
+    state: &ShellState,
+    op: Op,
+    cx: &slash_ops::Ctx,
+) -> Result<slash_ops::Applied, String> {
+    let Some(id) = slash_ops::project_chat(cx) else {
+        return slash_ops::run(op, cx);
+    };
+    let changes = matches!(
+        op,
+        Op::Project(P::Bind(_) | P::Room(_) | P::Clear | P::Delete { yes: true })
+    );
+    if changes {
+        // Before the project list or the disk changes.
+        may_change(state, id)?;
+        if crate::code_sessions::session_dir(&state.config_dir, id).is_none() {
+            return Err("This chat can't keep a project.".into());
+        }
+    }
+    let mut done = slash_ops::run(op, cx)?;
+    match done.workspace.take() {
+        Some(path) if path.is_empty() => {
+            if chat::attached(&state.config_dir, id)?.is_some() {
+                detach_folder(state, id)?;
+            }
+        }
+        Some(path) => {
+            let home = std::env::var("HOME").ok();
+            let folder = nyx_core::expand_project_root(path.trim(), home.as_deref());
+            attach_folder(state, id, Path::new(&folder))?;
+        }
+        None => {}
+    }
+    Ok(done)
 }
 
 pub(crate) fn attach_folder(

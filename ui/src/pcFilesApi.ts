@@ -79,8 +79,8 @@ export function setPcModelsFolder(folder: string): Promise<FilesHelpers> {
   return invoke<FilesHelpers>("set_pc_models_folder", { folder });
 }
 
-export function addPcPrinter(endpoint: string): Promise<FilesHelpers> {
-  return invoke<FilesHelpers>("add_pc_printer", { endpoint });
+export function addPcPrinter(endpoint: string, apiKey?: string): Promise<FilesHelpers> {
+  return invoke<FilesHelpers>("add_pc_printer", apiKey ? { endpoint, apiKey } : { endpoint });
 }
 
 export function findPcPrinters(): Promise<DiscoveredPrinter[]> {

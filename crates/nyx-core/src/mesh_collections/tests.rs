@@ -1273,3 +1273,181 @@ fn sync_routine_claim_times_out_when_owner_stays_offline() {
     assert_eq!(epoch, 2);
     assert!(this_device_owns_routine(&dir, "dev-b", "night"));
 }
+
+fn write_local_routine(dir: &std::path::Path, name: &str) {
+    let folder = dir.join("routines").join(name);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("routine.json"),
+        serde_json::json!({
+            "version": 1, "name": name, "about": "start the day", "triggers": [],
+            "steps": [{ "id": "ping", "tool": "notify", "args": {} }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn write_local_automation(dir: &std::path::Path, id: &str) {
+    fs::write(
+        dir.join("automations.json"),
+        serde_json::json!([{
+            "id": id, "name": "board", "schedule": "daily", "time": "09:00",
+            "instructions": "summarize the workboard"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn write_join_cursor(dir: &std::path::Path, hub: &str, me: &str) {
+    fs::write(
+        dir.join("fleet-sync-cursors.json"),
+        serde_json::json!({ hub: { "localDeviceId": me } }).to_string(),
+    )
+    .unwrap();
+}
+
+fn send_all(from: &std::path::Path, from_id: &str, to: &std::path::Path, now: u64) {
+    let recs: Vec<_> = scan_live_collections(from, from_id, now)
+        .into_values()
+        .collect();
+    apply_collections(to, from_id, &recs, now).unwrap();
+}
+
+#[test]
+fn joiner_without_hub_state_keeps_running_its_own_jobs() {
+    use crate::mesh_collections::{
+        local_device_may_run_automation as may_auto, local_device_may_run_routine as may_run,
+        local_hub_device_id,
+    };
+    let (host, joiner) = (tmp("join-host"), tmp("join-guest"));
+    for dir in [&host, &joiner] {
+        set_category(dir, SyncCategory::Routines, true).unwrap();
+    }
+    write_hub_device(&host, "d-host");
+    write_join_cursor(&joiner, "d-host", "d-guest");
+    write_local_routine(&host, "theirs");
+    write_local_automation(&host, "auto-theirs");
+    write_local_routine(&joiner, "mine");
+    write_local_automation(&joiner, "auto-mine");
+
+    send_all(&host, "d-host", &joiner, 1_000);
+    send_all(&joiner, "d-guest", &host, 1_100);
+
+    assert_eq!(
+        routine_owner_meta(&joiner, "mine").unwrap().owner_device_id,
+        "d-guest"
+    );
+    assert!(may_run(&joiner, "mine"));
+    assert!(may_auto(&joiner, "auto-mine"));
+    assert!(!may_run(&joiner, "theirs"));
+    assert!(!may_auto(&joiner, "auto-theirs"));
+    assert!(!may_run(&host, "mine"));
+    assert!(may_run(&host, "theirs"));
+
+    let me = local_hub_device_id(&joiner).expect("joiner has a device id");
+    assert_eq!(me, "d-guest");
+    assert_eq!(
+        claim_routine_owner(&joiner, "theirs", &me, 2_000).unwrap(),
+        RoutineClaimOutcome::Pending { epoch: 2 }
+    );
+    send_all(&joiner, "d-guest", &host, 2_100);
+    send_all(&host, "d-host", &joiner, 2_200);
+    assert!(may_run(&joiner, "theirs"));
+    assert!(!may_run(&host, "theirs"));
+
+    // Unpairing drops the cursor; a later share mints another id.
+    fs::remove_file(joiner.join("fleet-sync-cursors.json")).unwrap();
+    assert!(may_run(&joiner, "theirs"));
+    write_hub_device(&joiner, "d-later");
+    assert!(may_run(&joiner, "theirs"));
+    assert!(may_auto(&joiner, "auto-mine"));
+}
+
+#[test]
+fn jobs_stuck_under_a_lost_pairing_id_run_again() {
+    use crate::mesh_collections::{
+        local_device_may_run_automation as may_auto, local_device_may_run_routine as may_run,
+    };
+    let dir = tmp("stuck");
+    write_local_routine(&dir, "mine");
+    write_local_automation(&dir, "auto-mine");
+    let stamp = serde_json::json!({ "ownerDeviceId": "d-lost", "ownershipEpoch": 1 });
+    fs::write(
+        dir.join("routines/mine/routine.sync.json"),
+        stamp.to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("mesh-automation-owners.json"),
+        serde_json::json!({ "owners": { "auto-mine": stamp } }).to_string(),
+    )
+    .unwrap();
+    assert!(may_run(&dir, "mine"));
+    assert!(may_auto(&dir, "auto-mine"));
+
+    // A routine handed to another device stays theirs.
+    fs::write(
+        dir.join("routines/mine/routine.sync.json"),
+        serde_json::json!({ "ownerDeviceId": "d-other", "ownershipEpoch": 2 }).to_string(),
+    )
+    .unwrap();
+    assert!(!may_run(&dir, "mine"));
+}
+
+#[test]
+fn automations_sync_without_a_routines_folder() {
+    let (a, b) = (tmp("auto-only-a"), tmp("auto-only-b"));
+    for dir in [&a, &b] {
+        set_category(dir, SyncCategory::Routines, true).unwrap();
+    }
+    write_local_automation(&a, "auto-1");
+    send_all(&a, "d-a", &b, 1_000);
+    assert!(b.join("mesh-automation-auto-1.json").is_file());
+    assert!(!crate::mesh_collections::local_device_may_run_automation(
+        &b, "auto-1"
+    ));
+    assert!(scan_live_collections(&b, "d-b", 2_000).contains_key("automation:auto-1"));
+}
+
+#[test]
+fn synced_belief_loads_and_forget_all_removes_it() {
+    use crate::learn::{store, Beliefs, Shape, Subject};
+    let (a, b) = (tmp("belief-a"), tmp("belief-b"));
+    for dir in [&a, &b] {
+        set_category(dir, SyncCategory::Learning, true).unwrap();
+    }
+    let key = Subject::parse("setting:theme").unwrap();
+    let mut learned = Beliefs::default();
+    learned.vote(&key, true, 1_000, "signals");
+    learned.vote(&key, true, 1_000, "signals");
+    store::save_beliefs(&a, &learned).unwrap();
+
+    let sent = scan_live_collections(&a, "d-a", 2_000)["learnbelief:setting:theme"].clone();
+    apply_collections(&b, "d-a", std::slice::from_ref(&sent), 2_000).unwrap();
+    let got = store::load_beliefs(&b);
+    assert_eq!(
+        got.get(&key).map(|b| b.shape),
+        Some(Shape::Rate { yes: 2.0, no: 0.0 })
+    );
+
+    // The engine saving it back does not turn it into a new edit.
+    store::save_beliefs(&b, &got).unwrap();
+    let again = scan_live_collections(&b, "d-b", 3_000)["learnbelief:setting:theme"].clone();
+    assert_eq!(again.payload, sent.payload);
+
+    // Forgetting one line here outlasts the synced copy.
+    let mut forgot = got.clone();
+    forgot.forget(&key, 3_500);
+    store::save_beliefs(&b, &forgot).unwrap();
+    assert_eq!(
+        store::load_beliefs(&b).get(&key).map(|b| b.standing),
+        Some(crate::learn::Standing::Forgotten { at_ms: 3_500 })
+    );
+
+    store::forget_all(&b, 4_000).unwrap();
+    assert!(store::load_beliefs(&b).is_empty());
+    assert!(!b.join("learn/mesh-beliefs.json").exists());
+    assert!(!scan_live_collections(&b, "d-b", 5_000).contains_key("learnbelief:setting:theme"));
+}

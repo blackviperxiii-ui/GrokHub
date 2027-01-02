@@ -1,0 +1,7 @@
+- Model library: any downloaded model can be removed, including the one in use or the only one installed. Removing it stops the model and returns to Auto.
+- Model library: a pinned model follows its replacement after a catalog update, and models replaced or dropped by an app update are now replaced or cleaned up too.
+- Local AI: switching to a faster model when one is too slow now loads the smaller model.
+- Model library: a dropped connection while checking a model no longer marks it unsafe or discards its progress.
+- Model library: a speech or image model missing its engine can be resumed, and the engine is fetched at startup. On-device speech models are now offered on macOS, and models with no engine for this computer are hidden.
+- Local AI: Ollama models load and show by name, and split models are listed once.
+- Model library: Hugging Face downloads join the download queue, can be cancelled, and can be removed afterwards.

@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ImagineKind, ImagineMade, SessionMode, Settings, SlashEffect, SlashHit } from "./api";
+import type { ChatProject } from "./features/projects/api";
 
 const api = vi.hoisted(() => ({
   sendChat: vi.fn<(id: string, text: string, mode?: SessionMode) => Promise<string>>(),
@@ -14,6 +15,7 @@ const api = vi.hoisted(() => ({
   imagineGenerate: vi.fn<(prompt: string, aspect: string, count: number, kind: ImagineKind) => Promise<ImagineMade>>(),
   imagineImage: vi.fn<(name: string) => Promise<string>>(),
   imagineCancel: vi.fn<() => Promise<boolean>>(),
+  chatProjectGet: vi.fn<(id: string) => Promise<ChatProject | null>>(),
 }));
 
 vi.mock("./api", async () => {
@@ -51,6 +53,11 @@ vi.mock("./api", async () => {
   removeAttachment: vi.fn(),
 };
 });
+
+vi.mock("./features/projects/api", async (original) => ({
+  ...(await original<typeof import("./features/projects/api")>()),
+  chatProjectGet: api.chatProjectGet,
+}));
 
 import { Chat, NO_PLAN, PLAN_NEXT, UNDO_NA } from "./Chat";
 import { isShellLine, isSlashCommand } from "./SlashMenu";
@@ -90,6 +97,7 @@ describe("composer slash commands", () => {
     api.slashHits.mockImplementation((draft) => Promise.resolve(rowsFor(draft)));
     api.sendChat.mockResolvedValue("end_turn");
     api.closeChat.mockResolvedValue();
+    api.chatProjectGet.mockResolvedValue(null);
   });
 
   it("tells commands from messages", () => {
@@ -599,5 +607,38 @@ describe("composer slash commands", () => {
     await waitFor(() => expect(api.slashHits).toHaveBeenCalledWith("/"));
     expect(box).toHaveValue("/");
     expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("lists a project chat's own skills and refreshes its project after /project", async () => {
+    const project: ChatProject = { path: "/home/user/my-app", name: "my-app", dirty: 0, isRepo: false, missing: false };
+    api.runSlash.mockImplementation(async () => {
+      api.chatProjectGet.mockResolvedValue(project);
+      return { kind: "notice", text: "Bound /home/user/my-app" };
+    });
+    api.slashHits.mockImplementation((draft, opts) =>
+      Promise.resolve(
+        opts?.conversationId && "/harbor-check".startsWith(draft)
+          ? [{ cmd: "/harbor-check", hint: "Check the harbor", insert: "/harbor-check", runOnPick: true, disabled: null }]
+          : [],
+      ),
+    );
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByLabelText("Message");
+    await userEvent.type(box, "/project bind /home/user/my-app{Enter}");
+    await waitFor(() => expect(api.runSlash).toHaveBeenCalled());
+    const id = (api.runSlash.mock.calls[0] as unknown[])[1];
+    expect(await screen.findByRole("toolbar", { name: "Project actions" })).toBeVisible();
+
+    await userEvent.type(box, "/har");
+    expect(await screen.findByRole("option", { name: /harbor-check/ })).toBeVisible();
+    expect(api.slashHits).toHaveBeenLastCalledWith("/har", { conversationId: id, codeSession: true });
+
+    await userEvent.clear(box);
+    api.runSlash.mockImplementation(async () => {
+      api.chatProjectGet.mockResolvedValue(null);
+      return { kind: "notice", text: "Unbound — full desktop" };
+    });
+    await userEvent.type(box, "/project clear{Enter}");
+    await waitFor(() => expect(screen.queryByRole("toolbar", { name: "Project actions" })).toBeNull());
   });
 });

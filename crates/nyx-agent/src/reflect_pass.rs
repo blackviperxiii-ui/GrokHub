@@ -188,12 +188,12 @@ pub fn reflect_sessions(
         return Ok(pass);
     }
     let forgotten = store.forgotten_turns();
-    let (older, facts) = match read {
-        Some((label, (from, facts))) => {
+    let (older, cut, facts) = match read {
+        Some((label, read)) => {
             pass.by = Some(label.to_string());
-            (from, facts)
+            (read.from, read.cut, read.facts)
         }
-        None => (chats.len(), Vec::new()),
+        None => (chats.len(), 0, Vec::new()),
     };
     for chat in &chats[..older] {
         if fallback_chat(store, chat, &forgotten, now_ms, &mut pass, &mut new_ids)? {
@@ -203,6 +203,16 @@ pub fn reflect_sessions(
                 pass.uninspected += 1;
                 pass.needs_model = true;
             }
+        }
+    }
+    if cut > 0 {
+        // The earlier turns of a chat too long for the on-device model.
+        let chat = &mut chats[older];
+        let later = chat.exchanges.split_off(cut);
+        let left_out = fallback_chat(store, chat, &forgotten, now_ms, &mut pass, &mut new_ids);
+        chat.exchanges.extend(later);
+        if left_out? {
+            pass.overflow += 1;
         }
     }
     for fact in &facts {
@@ -373,9 +383,9 @@ fn note_card(
     }
 }
 
-#[derive(serde::Deserialize, Default)]
+/// `facts` is required: any other JSON object is no answer.
+#[derive(serde::Deserialize)]
 struct ModelReply {
-    #[serde(default)]
     facts: Vec<ModelFact>,
 }
 
@@ -397,62 +407,108 @@ struct ModelFact {
     replaces: Option<String>,
 }
 
-/// One call over the newest chats that fit [`CHAT_BUDGET`], sent oldest
-/// first: where in `chats` they start, and the contextual insights it
-/// synthesized. `None` when no safe turns exist, the
-/// call fails, or the reply is not usable.
-fn ask_model(
-    model: ReflectModel<'_>,
-    chats: &[Chat<'_>],
-    known: &[Node],
-) -> Option<(usize, Vec<ModelFact>)> {
-    if !chats.iter().any(Chat::has_safe_turns) {
-        return None;
-    }
-    let mut parts = Vec::new();
-    let mut used = 0;
-    let mut from = chats.len();
-    for (n, chat) in chats.iter().enumerate().rev() {
-        let mut part = String::new();
-        for ex in &chat.exchanges {
-            if !ex.safe || ex.user.is_empty() {
-                continue;
-            }
-            part.push_str(&format!("  turn {}: {}\n", ex.turn, ex.user));
-            if !ex.assistant.is_empty() {
-                part.push_str(&format!("    assistant: {}\n", ex.assistant));
-            }
-            if !ex.outcomes.is_empty() {
-                part.push_str(&format!("    outcomes: {}\n", ex.outcomes.join("; ")));
-            }
-        }
-        let cost = part.len() + format!("Chat {}:\n", n + 1).len();
-        if !parts.is_empty() && used + cost > CHAT_BUDGET {
-            break;
-        }
-        used += cost;
-        parts.push(part);
-        from = n;
-    }
-    if !chats[from..].iter().any(Chat::has_safe_turns) {
-        return None;
-    }
-    let body: String = parts
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(n, part)| format!("Chat {}:\n{part}", n + 1))
-        .collect();
+/// The strict reply shape, so the on-device model writes this JSON too.
+const REFLECT_FORMAT: crate::client::TextFormat = crate::client::TextFormat {
+    name: "reflect_facts",
+    schema: r#"{"type":"object","properties":{"facts":{"type":"array","items":{"type":"object","properties":{"chat":{"type":"integer"},"turn":{"type":"integer"},"summary":{"type":"string"},"why_saved":{"type":"string"},"learned":{"type":"string"},"continue_learning":{"type":"string"},"category":{"type":"string"},"replaces":{"type":["string","null"]}},"required":["chat","turn","summary","why_saved","learned","continue_learning","category","replaces"],"additionalProperties":false}}},"required":["facts"],"additionalProperties":false}"#,
+};
+
+const KNOWN_HEAD: &str = "Existing learned cards:\n";
+const CHATS_HEAD: &str = "\nMulti-turn conversations, oldest chat first:\n";
+
+/// What the model read: the chats from `from` on, less the first `cut`
+/// exchanges of that one, and the insights it drew.
+struct ModelRead {
+    from: usize,
+    cut: usize,
+    facts: Vec<ModelFact>,
+}
+
+/// The prompt for one call: where in `chats` it starts, how many exchanges
+/// of that first chat it leaves out, and its text. `room` is the on-device
+/// model's limit for the text.
+fn prompt_for(chats: &[Chat<'_>], known: &[Node], room: Option<usize>) -> (usize, usize, String) {
     let mut lines = String::new();
     for node in known
         .iter()
         .filter(|node| !node_contains_tier_a_secret(node) && !node_is_private_sensitive(node))
         .take(KNOWN_LINES)
     {
-        lines.push_str(&format!("- {}\n", node.body.trim()));
+        let line = format!("- {}\n", node.body.trim());
+        if room.is_some_and(|room| lines.len() + line.len() > room / 4) {
+            break;
+        }
+        lines.push_str(&line);
+    }
+    let budget = room.map_or(CHAT_BUDGET, |room| {
+        room.saturating_sub(KNOWN_HEAD.len() + lines.len() + CHATS_HEAD.len())
+            .min(CHAT_BUDGET)
+    });
+    let mut parts = Vec::new();
+    let mut used = 0;
+    let mut from = chats.len();
+    let mut cut = 0;
+    for (n, chat) in chats.iter().enumerate().rev() {
+        let mut turns = Vec::new();
+        for (at, ex) in chat.exchanges.iter().enumerate() {
+            if !ex.safe || ex.user.is_empty() {
+                continue;
+            }
+            let mut turn = format!("  turn {}: {}\n", ex.turn, ex.user);
+            if !ex.assistant.is_empty() {
+                turn.push_str(&format!("    assistant: {}\n", ex.assistant));
+            }
+            if !ex.outcomes.is_empty() {
+                turn.push_str(&format!("    outcomes: {}\n", ex.outcomes.join("; ")));
+            }
+            turns.push((at, turn));
+        }
+        let mut cost =
+            turns.iter().map(|(_, t)| t.len()).sum::<usize>() + format!("Chat {}:\n", n + 1).len();
+        if !parts.is_empty() && used + cost > budget {
+            break;
+        }
+        let mut skip = 0;
+        if room.is_some() && cost > budget {
+            // The newest chat alone is too long for the device: its latest turns.
+            while cost > budget && skip < turns.len() {
+                cost -= turns[skip].1.len();
+                skip += 1;
+            }
+            cut = turns.get(skip).map_or(chat.exchanges.len(), |(at, _)| *at);
+            cost = budget;
+        }
+        used += cost;
+        parts.push(turns[skip..].iter().map(|(_, t)| t.as_str()).collect());
+        from = n;
+    }
+    let body: String = parts
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(n, part): (usize, &String)| format!("Chat {}:\n{part}", n + 1))
+        .collect();
+    (from, cut, format!("{KNOWN_HEAD}{lines}{CHATS_HEAD}{body}"))
+}
+
+/// One call over the newest chats that fit [`CHAT_BUDGET`] (or the on-device
+/// model's window, when that model answers), sent oldest first. `None` when
+/// no safe turns exist, the call fails, or the reply is not usable.
+fn ask_model(model: ReflectModel<'_>, chats: &[Chat<'_>], known: &[Node]) -> Option<ModelRead> {
+    if !chats.iter().any(Chat::has_safe_turns) {
+        return None;
+    }
+    let (mut from, mut cut, mut body) = prompt_for(chats, known, None);
+    let bytes = SYSTEM.len() + body.len();
+    if let Some(room) = crate::route::local::whole_prompt_budget(CLASS, model.model, bytes) {
+        (from, cut, body) = prompt_for(chats, known, Some(room.saturating_sub(SYSTEM.len())));
+    }
+    let mut read = chats[from..].iter().flat_map(|c| &c.exchanges).skip(cut);
+    if !read.any(|ex| ex.safe && !ex.user.is_empty()) {
+        return None;
     }
     let req = ResponsesRequest {
-        text_format: None,
+        text_format: Some(REFLECT_FORMAT),
         model: model.model.to_string(),
         effort: Some("low".into()),
         input: vec![
@@ -462,9 +518,7 @@ fn ask_model(
             },
             InputItem::Message {
                 role: "user".into(),
-                content: vec![ContentPart::InputText(format!(
-                    "Existing learned cards:\n{lines}\nMulti-turn conversations, oldest chat first:\n{body}"
-                ))],
+                content: vec![ContentPart::InputText(body)],
             },
         ],
         conversation_id: CLASS.into(),
@@ -477,7 +531,11 @@ fn ask_model(
             .ok()?;
     let reply: ModelReply =
         serde_json::from_str(crate::dream_model::strip_fence(&turn.text)).ok()?;
-    Some((from, reply.facts))
+    Some(ModelRead {
+        from,
+        cut,
+        facts: reply.facts,
+    })
 }
 
 const SYSTEM: &str =
@@ -501,7 +559,7 @@ third-person synthesized contextual insight (NOT a raw user quote or command). w
 why this context is durable outside SOUL, MEMORY, and USER. learned states what was learned about the \
 user or workflow. continue_learning names what to keep watching or validating next. category is \
 one of preferences, work, habits, goals, hardware, games, people, how_to_help, about. replaces \
-is an existing learned card body, copied exactly, that this insight supersedes; omit otherwise. \
+is an existing learned card body, copied exactly, that this insight supersedes; null otherwise. \
 Do not invent facts or echo raw commands/chitchat. Reply {\"facts\":[]} when there are none.";
 
 /// Validate and write one contextual card synthesized by the model.

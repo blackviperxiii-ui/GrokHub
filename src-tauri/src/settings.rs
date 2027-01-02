@@ -5,7 +5,7 @@
 
 use nyx_core::personality::Heat;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "shell.json";
@@ -558,10 +558,36 @@ static SAVE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// Writes through a unique temp file, sync, and rename, so concurrent saves
 /// never collide and a crash never leaves half a file.
 pub fn save(config_dir: &Path, settings: &ShellSettings) -> Result<(), String> {
-    use std::io::Write;
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    let next = match serde_json::to_value(settings).map_err(|e| e.to_string())? {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    nyx_core::app_json::save_shell_prefs(config_dir, next, |kept| {
+        let raw = match kept {
+            Some(map) => serde_json::to_string_pretty(map),
+            None => serde_json::to_string_pretty(settings),
+        }
+        .map_err(|e| e.to_string())?;
+        write(config_dir, &raw)
+    })
+}
+
+/// `settings` with the values sync brought from another computer laid over.
+pub(crate) fn with_synced(
+    settings: ShellSettings,
+    synced: Map<String, Value>,
+) -> Result<ShellSettings, String> {
+    let mut all = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
+    if let Value::Object(map) = &mut all {
+        map.extend(synced);
+    }
+    serde_json::from_value(all).map_err(|e| e.to_string())
+}
+
+fn write(config_dir: &Path, raw: &str) -> Result<(), String> {
+    use std::io::Write;
     let seq = SAVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = config_dir.join(format!("{FILE}.{}.{seq}.tmp", std::process::id()));
     let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
@@ -1448,6 +1474,48 @@ mod tests {
         assert!(report.cleared_stores.contains(&"autotune".to_string()));
         assert!(!nyx_core::autotune::store::path(&dir).exists());
         assert!(!load(&dir).close_to_tray);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synced_keys_match_what_the_app_saves() {
+        let dir = temp_dir("synced-keys");
+        let defaults = ShellSettings::default();
+        save(&dir, &defaults).unwrap();
+        assert!(nyx_core::app_json::export_safe_app_prefs(&dir, 1_000)
+            .unwrap()
+            .is_empty());
+
+        let mut chosen = ShellSettings {
+            theme: Theme::SoftCharcoal,
+            reduce_motion: true,
+            chat_objectives: true,
+            dynamic_chat: false,
+            always_collapse_thoughts: true,
+            show_thinking: false,
+            ..ShellSettings::default()
+        };
+        chosen.behavior = Behavior {
+            autocomplete: true,
+            composer_glow: true,
+            suggestions: false,
+            send_reply_chips: true,
+            quiet_start: "21:30".into(),
+            quiet_end: "06:00".into(),
+            lane: Lane::Life,
+        };
+        save(&dir, &chosen).unwrap();
+        let sent: Map<String, Value> = nyx_core::app_json::export_safe_app_prefs(&dir, 2_000)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.key, p.value))
+            .collect();
+        let saved = serde_json::to_value(&chosen).unwrap();
+        assert_eq!(sent.len(), 7);
+        for (key, value) in &sent {
+            assert_eq!(&saved[key], value, "{key}");
+        }
+        assert_eq!(with_synced(defaults, sent).unwrap(), chosen);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

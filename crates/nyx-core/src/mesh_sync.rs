@@ -300,6 +300,12 @@ fn editable_doc_key(kind: &str, item_id: &str) -> String {
     format!("{}{kind}/{item_id}", ItemKind::EditableDoc.prefix())
 }
 
+/// SOUL.md and USER.md travel only as [`ItemKind::MemoryDoc`] and routines
+/// only as owner-gated collections; older peers still send raw copies here.
+fn editable_doc_syncs(kind: &str) -> bool {
+    kind == "workboard_card"
+}
+
 fn editable_doc_category(kind: &str) -> crate::sync_settings::SyncCategory {
     match kind {
         "workboard_card" => crate::sync_settings::SyncCategory::Workboard,
@@ -517,7 +523,7 @@ pub fn bump_conflict_resolution(
     );
     let item_key = match kind {
         "skill" => Some(ItemKind::Skill.key(item_id)),
-        "memory_doc" | "workboard_card" | "routine" => Some(editable_doc_key(kind, item_id)),
+        "workboard_card" => Some(editable_doc_key(kind, item_id)),
         _ => None,
     };
     if let Some(ikey) = item_key {
@@ -581,7 +587,8 @@ pub fn count_pending_items_for(config_dir: &Path, peer_id: &str, since_items: u6
                 }
                 Some((ItemKind::EditableDoc, rest)) => {
                     let kind = rest.split_once('/').map(|(k, _)| k).unwrap_or("memory_doc");
-                    settings.categories.is_enabled(editable_doc_category(kind))
+                    editable_doc_syncs(kind)
+                        && settings.categories.is_enabled(editable_doc_category(kind))
                 }
                 Some((ItemKind::MemoryDoc, _)) => settings.categories.memory,
                 Some((ItemKind::ConflictCopy, _)) => true,
@@ -808,32 +815,8 @@ fn excluded_session_for_key(key: &str) -> Option<&str> {
     }
 }
 
-fn scan_editable_docs(config_dir: &Path, now_ms: u64) -> BTreeMap<String, EditableItemRecord> {
+fn scan_editable_docs(config_dir: &Path) -> BTreeMap<String, EditableItemRecord> {
     let mut out = BTreeMap::new();
-    // memory/SOUL.md and memory/USER.md
-    for name in ["SOUL.md", "USER.md"] {
-        let p = config_dir.join("memory").join(name);
-        if let Ok(body) = fs::read_to_string(&p) {
-            let hash = crate::sync_conflicts::body_hash(&body);
-            let mtime = file_mtime_ms(&p);
-            out.insert(
-                editable_doc_key("memory_doc", name),
-                EditableItemRecord {
-                    kind: "memory_doc".into(),
-                    item_id: name.into(),
-                    title: name.into(),
-                    body,
-                    content_hash: hash,
-                    updated_ms: if mtime > 0 { mtime } else { now_ms },
-                    hlc: None,
-                    vv: None,
-                    resolution_for: None,
-                    deleted: false,
-                    deleted_at_ms: 0,
-                },
-            );
-        }
-    }
     // workboard.json cards
     let wb_path = config_dir.join("workboard.json");
     if let Ok(raw) = fs::read_to_string(&wb_path)
@@ -878,52 +861,11 @@ fn scan_editable_docs(config_dir: &Path, now_ms: u64) -> BTreeMap<String, Editab
             );
         }
     }
-    // routines/<name>/routine.json
-    let rdir = crate::routine::routines_dir(config_dir);
-    if let Ok(entries) = fs::read_dir(&rdir) {
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if name.starts_with('.') || !entry.path().is_dir() {
-                continue;
-            }
-            let rpath = entry.path().join(crate::routine::FILE);
-            if let Ok(body) = fs::read_to_string(&rpath) {
-                let hash = crate::sync_conflicts::body_hash(&body);
-                let mtime = file_mtime_ms(&rpath);
-                out.insert(
-                    editable_doc_key("routine", &name),
-                    EditableItemRecord {
-                        kind: "routine".into(),
-                        item_id: name.clone(),
-                        title: name,
-                        body,
-                        content_hash: hash,
-                        updated_ms: if mtime > 0 { mtime } else { now_ms },
-                        hlc: None,
-                        vv: None,
-                        resolution_for: None,
-                        deleted: false,
-                        deleted_at_ms: 0,
-                    },
-                );
-            }
-        }
-    }
     out
 }
 
 fn write_editable_doc(config_dir: &Path, rec: &EditableItemRecord) -> Result<(), String> {
     match rec.kind.as_str() {
-        "memory_doc" => {
-            if !matches!(rec.item_id.as_str(), "SOUL.md" | "USER.md") {
-                return Ok(());
-            }
-            let dir = config_dir.join("memory");
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            crate::work_file::write_private_atomic(&dir.join(&rec.item_id), rec.body.as_bytes())
-        }
         "workboard_card" => {
             if rec.item_id.trim().is_empty() || rec.item_id.contains(['/', '\\', '\0']) {
                 return Ok(());
@@ -952,21 +894,6 @@ fn write_editable_doc(config_dir: &Path, rec: &EditableItemRecord) -> Result<(),
             }
             let text = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
             crate::work_file::write_private_atomic(&path, &text)
-        }
-        "routine" => {
-            if rec.item_id.trim().is_empty()
-                || rec.item_id.starts_with('.')
-                || rec.item_id.contains(['/', '\\', '\0'])
-                || rec.item_id.contains("..")
-            {
-                return Ok(());
-            }
-            let dir = crate::routine::routines_dir(config_dir).join(&rec.item_id);
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            crate::work_file::write_private_atomic(
-                &dir.join(crate::routine::FILE),
-                rec.body.as_bytes(),
-            )
         }
         _ => Ok(()),
     }
@@ -1120,7 +1047,7 @@ fn refresh_items(
             }
         }
     }
-    for (k, rec) in scan_editable_docs(config_dir, now_ms) {
+    for (k, rec) in scan_editable_docs(config_dir) {
         if settings
             .categories
             .is_enabled(editable_doc_category(&rec.kind))
@@ -1134,11 +1061,22 @@ fn refresh_items(
         }
     }
     for copy in crate::sync_conflicts::list_all_conflicts(config_dir) {
-        live.conflict_copies
-            .insert(ItemKind::ConflictCopy.key(&copy.conflict_id), copy);
+        if let Some(copy) =
+            mesh_docs::shareable_conflict(config_dir, copy, settings.categories.memory)
+        {
+            live.conflict_copies
+                .insert(ItemKind::ConflictCopy.key(&copy.conflict_id), copy);
+        }
     }
 
-    let mut dirty = false;
+    let logged = log.items.len();
+    log.items.retain(|key, _| match ItemKind::parse(key) {
+        Some((ItemKind::EditableDoc, rest)) => rest
+            .split_once('/')
+            .is_some_and(|(k, _)| editable_doc_syncs(k)),
+        _ => true,
+    });
+    let mut dirty = log.items.len() != logged;
     for (key, rec) in &live.skills {
         let enabled: &[u8] = if rec.enabled { b"on" } else { b"off" };
         let helpers = rec
@@ -1503,7 +1441,9 @@ fn apply_resume_bumps(
                         Some((ItemKind::Attachment, _)) => {
                             cat_key == "attachments" || cat_key == "chats"
                         }
-                        Some((ItemKind::MemoryDoc, _)) => cat_key == "memory",
+                        Some((ItemKind::MemoryDoc | ItemKind::ConflictCopy, _)) => {
+                            cat_key == "memory"
+                        }
                         Some((kind, _)) if kind.is_collection() => {
                             mesh_collections::category_for_kind_token(
                                 kind.prefix().trim_end_matches(':'),
@@ -1949,35 +1889,6 @@ fn export_page_in(
     )
 }
 
-/// Snapshot page body: same as [`export_page_in`] but never re-enters the
-/// `cursor_expired` restart gate (used for paginated expired snapshots).
-fn export_page_snapshot(
-    store: &AmrStore,
-    config_dir: &Path,
-    since: SyncCursor,
-    device_id: &str,
-    now_ms: u64,
-    max_bytes: usize,
-    newest_first: bool,
-    caps: &SyncCaps,
-) -> Result<SyncPage, MeshError> {
-    export_page_in_gated(
-        store,
-        config_dir,
-        since,
-        None,
-        device_id,
-        now_ms,
-        max_bytes,
-        newest_first,
-        None,
-        caps,
-        PeerCapabilities::default(),
-        false,
-        false,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn export_page_in_gated(
     store: &AmrStore,
@@ -2048,6 +1959,9 @@ fn export_page_in_gated(
             more: false,
         });
     }
+    if settings.categories.memory {
+        catch_up_deferred_docs(store, config_dir, now_ms)?;
+    }
     let resumed = if check_expired && !newest_first {
         snapshot_export_at(config_dir, for_peer, since.items)
     } else {
@@ -2063,15 +1977,21 @@ fn export_page_in_gated(
         let covers_skills = !newest_first
             && resumed.is_none_or(|e| e.covers_skills)
             && snapshot_covers_skills(config_dir, &settings, device_id, now_ms)?;
-        let mut page = export_page_snapshot(
+        // Never re-enters this gate, so a snapshot can span several pages.
+        let mut page = export_page_in_gated(
             store,
             config_dir,
             start,
+            None,
             device_id,
             now_ms,
             max_bytes,
             newest_first,
+            None,
             caps,
+            peer_caps,
+            false,
+            false,
         )?;
         page.delta.cursor_expired = true;
         page.delta.snapshot_start = resumed.is_none();
@@ -2911,6 +2831,24 @@ fn record_memory_doc_outcome(
     Ok(())
 }
 
+/// Documents held back while memory writes were off land on the next sync,
+/// even when no peer has anything new to send.
+fn catch_up_deferred_docs(
+    store: &AmrStore,
+    config_dir: &Path,
+    now_ms: u64,
+) -> Result<(), MeshError> {
+    let _remote = crate::sync_signal::remote_apply();
+    let local_device_id = crate::sync_clock::local_vv_node_id(config_dir, "");
+    let mut report = ApplyReport::default();
+    for (rec, outcome) in
+        mesh_docs::apply_deferred_memory_docs(store, config_dir, &local_device_id, now_ms)?
+    {
+        record_memory_doc_outcome(config_dir, &rec, outcome, &mut report)?;
+    }
+    Ok(())
+}
+
 pub fn apply_page_from(
     store: &AmrStore,
     config_dir: &Path,
@@ -3056,6 +2994,16 @@ pub fn apply_page_from(
                     .map_err(MeshError::Failed)?;
         }
     }
+    if report.prefs_applied > 0 {
+        // Pushes a hub receives never pass through `sync_with_peer` here.
+        crate::sync_signal::remote_applied(
+            crate::sync_signal::Applied {
+                prefs: true,
+                ..Default::default()
+            },
+            crate::mesh_sync_pass::catchup_active(),
+        );
+    }
     if !delta.gone_prefs.is_empty() {
         let allowed_gone: Vec<crate::hub_sync::GonePref> = delta
             .gone_prefs
@@ -3079,8 +3027,12 @@ pub fn apply_page_from(
                     .map_err(MeshError::Failed)?;
         }
     }
-    {
+    if !settings.categories.memory {
+        report.skipped_by_category += delta.memory_docs.len();
+    } else {
         let local_device_id = crate::sync_clock::local_vv_node_id(config_dir, "");
+        let open_before = crate::sync_conflicts::list_unresolved_conflicts(config_dir).len();
+        let conflicts_before = report.memory_docs_conflicts;
         let deferred_outcomes =
             mesh_docs::apply_deferred_memory_docs(store, config_dir, &local_device_id, now_ms)?;
         for (rec, outcome) in deferred_outcomes {
@@ -3090,6 +3042,10 @@ pub fn apply_page_from(
             let outcome =
                 mesh_docs::apply_memory_doc(store, config_dir, rec, &local_device_id, now_ms)?;
             record_memory_doc_outcome(config_dir, rec, outcome, &mut report)?;
+        }
+        if report.memory_docs_conflicts > conflicts_before {
+            let open = crate::sync_conflicts::list_unresolved_conflicts(config_dir).len();
+            report.conflicts_created += open.saturating_sub(open_before);
         }
     }
     if !delta.chat_states.is_empty() {
@@ -3106,8 +3062,11 @@ pub fn apply_page_from(
     }
     if !delta.editable_items.is_empty() {
         let current_log = read_item_log(config_dir).unwrap_or_default();
-        let current_docs = scan_editable_docs(config_dir, now_ms);
+        let current_docs = scan_editable_docs(config_dir);
         for rec in &delta.editable_items {
+            if !editable_doc_syncs(&rec.kind) {
+                continue;
+            }
             if !settings
                 .categories
                 .is_enabled(editable_doc_category(&rec.kind))
@@ -3150,8 +3109,13 @@ pub fn apply_page_from(
         }
     }
     for copy in &delta.conflict_copies {
+        let Some(copy) =
+            mesh_docs::shareable_conflict(config_dir, copy.clone(), settings.categories.memory)
+        else {
+            continue;
+        };
         if let Ok((created, resolved)) =
-            crate::sync_conflicts::merge_remote_conflict_copy(config_dir, copy.clone())
+            crate::sync_conflicts::merge_remote_conflict_copy(config_dir, copy)
         {
             if created {
                 report.conflicts_created += 1;
@@ -3942,6 +3906,12 @@ fn sync_pass(
     let pass = crate::mesh_sync_pass::SyncPassGuard::begin(me.config_dir, catchup);
     // One scan at the start of the pass; later export_page calls reuse the
     // on-disk item log without a full attachment re-hash when the scan cache hits.
+    if crate::sync_settings::load_sync_settings(me.config_dir)
+        .categories
+        .memory
+    {
+        catch_up_deferred_docs(me.store, me.config_dir, now_ms)?;
+    }
     let _ = refresh_items(me.config_dir, me.device_id, now_ms).map_err(MeshError::Failed)?;
     pass.mark_refresh_done();
     let mut run = SyncRun::default();
