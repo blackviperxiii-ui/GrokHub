@@ -221,8 +221,8 @@ pub struct Notice {
     head: String,
     body: String,
     source: &'static str,
-    /// The subagent whose result this notice carries, if any.
-    agent: Option<String>,
+    /// The subagent or command whose result this notice carries, if any.
+    task: Option<String>,
 }
 
 impl Notice {
@@ -231,7 +231,7 @@ impl Notice {
             head: head.into().trim().to_string(),
             body: String::new(),
             source: "background-task",
-            agent: None,
+            task: None,
         }
     }
 
@@ -281,8 +281,8 @@ struct HubInner {
     tasks: HashMap<String, Arc<TaskSlot>>,
     monitors: HashMap<String, MonitorSlot>,
     notices: VecDeque<Notice>,
-    /// Subagents whose finished result the model already read, so their
-    /// finish notice would only repeat it.
+    /// Subagents and commands whose finished result the model already read,
+    /// so their finish notice would only repeat it.
     joined: HashSet<String>,
     halted: bool,
     /// Everything was halted, not only this session.
@@ -594,8 +594,16 @@ impl TaskHub {
     }
 
     fn output_of(&self, id: &str, slot: &TaskSlot, phase: Phase) -> String {
-        let text = format_output(slot, phase, &self.session_id());
-        if slot.agent && !matches!(phase, Phase::Running) {
+        let session = self.session_id();
+        let text = format_output(slot, phase, &session);
+        // An exited command's output is all in: its notice and exit code
+        // say nothing this read did not.
+        let read_whole = if slot.agent {
+            !matches!(phase, Phase::Running)
+        } else {
+            matches!(phase, Phase::Exited(_)) && crate::code_guard::is_project_chat(&session)
+        };
+        if read_whole {
             self.joined(id);
         }
         text
@@ -701,7 +709,7 @@ impl TaskHub {
                 Notice::new(format!("Subagent {id} finished."))
                     .with_body("subagent", notice_tail(&slot))
             };
-        note.agent = Some(id.to_string());
+        note.task = Some(id.to_string());
         {
             let mut hub = self.lock();
             if !hub.joined.contains(id) {
@@ -878,12 +886,17 @@ impl TaskHub {
         }
     }
 
-    /// The model read subagent `id`'s finished result: its finish notice,
+    /// The model read task `id`'s finished result: its finish notice,
     /// queued or still to come, would only repeat it.
-    fn joined(&self, id: &str) {
+    pub(crate) fn joined(&self, id: &str) {
         let mut hub = self.lock();
         hub.joined.insert(id.to_string());
-        hub.notices.retain(|note| note.agent.as_deref() != Some(id));
+        hub.notices.retain(|note| note.task.as_deref() != Some(id));
+    }
+
+    /// Why `id` names no task, without reading its output.
+    pub(crate) fn unknown_task(&self, id: &str) -> Option<String> {
+        self.task(id).err()
     }
 
     /// Kill commands and child agents started by `owner`.
@@ -1272,7 +1285,7 @@ fn supervise(
     if adopted {
         thread::sleep(ADOPTED_SETTLE);
     }
-    let note = match phase {
+    let mut note = match phase {
         Phase::Exited(code) => {
             Notice::new(format!("Background task {id} finished with exit {code}."))
                 .with_body("background-task", notice_tail(&slot))
@@ -1283,6 +1296,7 @@ fn supervise(
     };
     // The notice is queued before the phase flips, so a waiter that sees
     // a finished status can drain this notice in the same turn.
+    note.task = Some(id);
     hub.push_notice(note);
     let mut current = slot.phase.lock().unwrap_or_else(|err| err.into_inner());
     if matches!(*current, Phase::Running) {

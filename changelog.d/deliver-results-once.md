@@ -1,0 +1,1 @@
+- Helpers: in a project chat, the model now gets each helper result and each finished background command's output only once. Worktree results now say the merge runs directly.
