@@ -1,13 +1,12 @@
 //! Project chat Settings panel: per-project toggles for local-only nonstop coding
-//! and thresholds. Risky actions always take a backup first; there is no
-//! setting for it.
+//! and thresholds. With nonstop on, risky actions take a checkpoint first.
 //!
 //! The toggles are off by default and saved per project in the app config
 //! folder (never inside the user's repo).
 //!
 //! Safety invariants enforced unconditionally:
-//! - Checkpoints never commit to `main` or the repo's detected default branch
-//!   and never force-push.
+//! - Checkpoints never commit to a branch, never touch the index or the
+//!   stash list, and never force-push.
 //! - Backups are never auto-deleted; exceeding the retention threshold only
 //!   surfaces a warning.
 //! - Hard-class and dangerous commands are refused while nonstop is on,
@@ -188,10 +187,13 @@ impl RiskyActionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupStrategy {
-    /// Snapshot commit on a safe work branch (never main or default branch).
+    /// Older entries: a snapshot commit on a work branch.
     GitCommit,
-    /// Non-destructive git stash commit SHA (working tree kept intact).
+    /// Older entries: a git stash commit SHA.
     GitStash,
+    /// Commit object of the working files, built in a scratch index and on
+    /// no branch.
+    GitSnapshot,
     /// Git ref pinned to HEAD in a clean repo before a risky action.
     GitHeadRef,
     /// File copy under `<workspace>/.loadout-backups/<timestamp>`.
@@ -1111,40 +1113,16 @@ fn count_tracked_files(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// AC-3: Checkpoint before a risky step during nonstop coding.
-/// Commits to a safe work branch (never `main`, never the detected default
-/// branch, never force-push) when uncommitted changes exist on a work branch;
-/// otherwise takes a non-destructive snapshot (`GitStash`, `GitHeadRef`, or
-/// `.loadout-backups/<timestamp>`).
+/// AC-3: Checkpoint before a risky step during nonstop coding. In a git repo
+/// the working files are saved in a commit object under
+/// `refs/loadout-backups/<id>`; the branch, the index, the stash list and
+/// the files stay as they are. Elsewhere files are copied to
+/// `.loadout-backups/<timestamp>`.
 pub fn checkpoint_before_risky_step(
     config_dir: &Path,
     workspace: &Path,
     action_kind: RiskyActionKind,
     label: &str,
-) -> Result<BackupEntry, String> {
-    create_backup_inner(config_dir, workspace, action_kind, label, true)
-}
-
-/// AC-5: Create a backup before a risky action runs.
-/// In a git repo: snapshot commit on a work branch (when on a non-protected
-/// branch with changes), non-destructive git stash (when on a protected branch
-/// or detached HEAD with changes), or a pinned git ref to HEAD (when clean).
-/// Outside a git repo: copy files to `<workspace>/.loadout-backups/<timestamp>`.
-pub fn create_backup(
-    config_dir: &Path,
-    workspace: &Path,
-    action_kind: RiskyActionKind,
-    label: &str,
-) -> Result<BackupEntry, String> {
-    create_backup_inner(config_dir, workspace, action_kind, label, false)
-}
-
-fn create_backup_inner(
-    config_dir: &Path,
-    workspace: &Path,
-    action_kind: RiskyActionKind,
-    label: &str,
-    prefer_work_branch_commit: bool,
 ) -> Result<BackupEntry, String> {
     let now_ms = nyx_core::now_ms();
     let key = project_key(workspace);
@@ -1159,14 +1137,7 @@ fn create_backup_inner(
     let id = next_backup_id(now_ms, existing);
 
     let entry = if is_git_repo(workspace) {
-        backup_git_repo(
-            workspace,
-            &id,
-            now_ms,
-            action_kind,
-            label,
-            prefer_work_branch_commit,
-        )?
+        backup_git_repo(workspace, &id, now_ms, action_kind, label)?
     } else {
         backup_folder_copy(workspace, &id, now_ms, action_kind, label)?
     };
@@ -1189,39 +1160,33 @@ fn backup_git_repo(
     now_ms: u64,
     action_kind: RiskyActionKind,
     label: &str,
-    prefer_work_branch_commit: bool,
 ) -> Result<BackupEntry, String> {
     let branch = current_branch(workspace);
-    let safe_work_branch = branch
-        .as_deref()
-        .is_some_and(|b| !is_protected_branch(workspace, b));
-    let dirty = has_uncommitted_changes(workspace);
+    let ref_name = format!("refs/loadout-backups/{id}");
+    let head = git_ok(workspace, &["rev-parse", "--verify", "--quiet", "HEAD"]);
 
-    if dirty && safe_work_branch && prefer_work_branch_commit {
-        if let Some(entry) =
-            try_work_branch_commit(workspace, id, now_ms, action_kind, label, branch.clone())
-        {
-            return Ok(entry);
+    if has_uncommitted_changes(workspace) {
+        let files_count = count_changed_files(workspace);
+        let msg = format!("loadout-checkpoint({id}): {label}");
+        let sha = git_snapshot(workspace, id, head.as_deref(), &msg)?;
+        let (code, out) = run_git(workspace, &["update-ref", &ref_name, &sha])?;
+        if code != 0 {
+            return Err(format!("could not keep git snapshot {sha}: {out}"));
         }
+        return Ok(BackupEntry {
+            id: id.to_string(),
+            created_at_ms: now_ms,
+            label: label.to_string(),
+            action_kind,
+            strategy: BackupStrategy::GitSnapshot,
+            ref_value: sha,
+            branch,
+            files_count,
+            restored_at_ms: None,
+        });
     }
 
-    if dirty {
-        if let Some(entry) =
-            try_git_stash_snapshot(workspace, id, now_ms, action_kind, label, branch.clone())
-        {
-            return Ok(entry);
-        }
-        if safe_work_branch {
-            if let Some(entry) =
-                try_work_branch_commit(workspace, id, now_ms, action_kind, label, branch.clone())
-            {
-                return Ok(entry);
-            }
-        }
-    }
-
-    if let Some(head) = git_ok(workspace, &["rev-parse", "HEAD"]) {
-        let ref_name = format!("refs/loadout-backups/{id}");
+    if let Some(head) = head {
         let _ = run_git(workspace, &["update-ref", &ref_name, &head]);
         return Ok(BackupEntry {
             id: id.to_string(),
@@ -1240,113 +1205,79 @@ fn backup_git_repo(
     backup_folder_copy(workspace, id, now_ms, action_kind, label)
 }
 
-fn try_work_branch_commit(
-    workspace: &Path,
-    id: &str,
-    now_ms: u64,
-    action_kind: RiskyActionKind,
-    label: &str,
-    branch: Option<String>,
-) -> Option<BackupEntry> {
-    // Re-check branch safety unconditionally: never commit to main or default.
-    let b = branch.as_deref()?;
-    if is_protected_branch(workspace, b) {
-        return None;
-    }
-    let files_count = count_changed_files(workspace);
-    let (add_code, _) = run_git(workspace, &["add", "-A"]).ok()?;
-    if add_code != 0 {
-        return None;
-    }
-    let msg = format!("loadout-checkpoint({id}): {label}");
-    let (commit_code, _) = run_git(
-        workspace,
-        &[
-            "-c",
-            "user.name=Nyx Agent Checkpoint",
-            "-c",
-            "user.email=checkpoint@local",
-            "commit",
-            "--no-verify",
-            "-m",
-            &msg,
-        ],
-    )
-    .ok()?;
-    if commit_code != 0 {
-        return None;
-    }
-    let sha = git_ok(workspace, &["rev-parse", "HEAD"])?;
-    Some(BackupEntry {
-        id: id.to_string(),
-        created_at_ms: now_ms,
-        label: label.to_string(),
-        action_kind,
-        strategy: BackupStrategy::GitCommit,
-        ref_value: sha,
-        branch,
-        files_count,
-        restored_at_ms: None,
-    })
-}
-
-/// A backup stash keeps and puts back the exact bytes: with the user's
-/// `core.autocrlf=true` (Git for Windows' default) the re-apply would turn an
-/// LF file into CRLF before the tool even runs.
+/// A snapshot keeps and puts back the exact bytes: with the user's
+/// `core.autocrlf=true` (Git for Windows' default) a restore would turn an
+/// LF file into CRLF.
 const STASH_RAW_BYTES: &str = "core.autocrlf=false";
 
-fn try_git_stash_snapshot(
+/// A commit object, on no branch, that holds the working files with the
+/// untracked ones. It is built in a scratch copy of the index, so the real
+/// index, conflicted entries included, is never written.
+fn git_snapshot(
     workspace: &Path,
     id: &str,
-    now_ms: u64,
-    action_kind: RiskyActionKind,
-    label: &str,
-    branch: Option<String>,
-) -> Option<BackupEntry> {
-    // Needs at least one commit for `git stash push`.
-    git_ok(workspace, &["rev-parse", "--verify", "HEAD"])?;
-    let files_count = count_changed_files(workspace);
-    let msg = format!("loadout-backup({id}): {label}");
-    let (push_code, _) = run_git(
+    head: Option<&str>,
+    msg: &str,
+) -> Result<String, String> {
+    let real = git_ok(
         workspace,
-        &[
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )
+    .map(PathBuf::from)
+    .ok_or_else(|| "could not find the git index".to_string())?;
+    let scratch = real.with_file_name(format!("nyx-index-{}-{id}", std::process::id()));
+    let _ = fs::remove_file(&scratch);
+    if real.is_file() {
+        fs::copy(&real, &scratch).map_err(|e| format!("could not copy the git index: {e}"))?;
+        // The copy keeps the index's time, so git still rehashes a file
+        // changed in the same second the index was written.
+        if let Ok(when) = fs::metadata(&real).and_then(|m| m.modified()) {
+            let _ = fs::File::options()
+                .write(true)
+                .open(&scratch)
+                .and_then(|f| f.set_modified(when));
+        }
+    }
+    let git = |args: &[&str]| -> Result<String, String> {
+        let mut cmd = nyx_core::git_cmd::git();
+        cmd.args([
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "core.splitIndex=false",
+            "-c",
+            STASH_RAW_BYTES,
             "-c",
             "user.name=Nyx Agent Backup",
             "-c",
             "user.email=backup@local",
-            "-c",
-            STASH_RAW_BYTES,
-            "stash",
-            "push",
-            "--include-untracked",
-            "-m",
-            &msg,
-        ],
-    )
-    .ok()?;
-    if push_code != 0 {
-        return None;
-    }
-    let sha = git_ok(workspace, &["rev-parse", "stash@{0}"])?;
-    // Pin an immutable ref so stash indices shifting can never lose this entry.
-    let ref_name = format!("refs/loadout-backups/{id}");
-    let _ = run_git(workspace, &["update-ref", &ref_name, &sha]);
-    // Immediately re-apply so the working tree is unchanged before the tool runs.
-    let _ = run_git(
-        workspace,
-        &["-c", STASH_RAW_BYTES, "stash", "apply", "--quiet", &sha],
-    );
-    Some(BackupEntry {
-        id: id.to_string(),
-        created_at_ms: now_ms,
-        label: label.to_string(),
-        action_kind,
-        strategy: BackupStrategy::GitStash,
-        ref_value: sha,
-        branch,
-        files_count,
-        restored_at_ms: None,
-    })
+        ])
+        .args(args)
+        .current_dir(workspace)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_INDEX_FILE", &scratch);
+        let out = output_whole(&mut cmd, GIT_TIMEOUT, GIT_OUTPUT_CAP)
+            .map_err(|e| format!("git gave no answer: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let built = (|| {
+        git(&["add", "-A"])?;
+        let tree = git(&["write-tree"])?;
+        let mut args = vec!["commit-tree", "--no-gpg-sign", tree.as_str(), "-m", msg];
+        if let Some(head) = head {
+            args.extend(["-p", head]);
+        }
+        git(&args)
+    })();
+    let _ = fs::remove_file(&scratch);
+    built
 }
 
 fn backup_folder_copy(
@@ -1475,6 +1406,21 @@ pub fn restore_backup(
         BackupStrategy::GitCommit | BackupStrategy::GitHeadRef => {
             let sha = entry.ref_value.clone();
             let (code, out) = run_git(workspace, &["checkout", &sha, "--", "."])?;
+            if code != 0 {
+                return Err(format!("Could not restore git snapshot {sha}: {out}"));
+            }
+            let short: String = sha.chars().take(7).collect();
+            (
+                entry.files_count,
+                format!("Restored workspace files from git snapshot {short}."),
+            )
+        }
+        BackupStrategy::GitSnapshot => {
+            let sha = entry.ref_value.clone();
+            let (code, out) = run_git(
+                workspace,
+                &["-c", STASH_RAW_BYTES, "checkout", &sha, "--", "."],
+            )?;
             if code != 0 {
                 return Err(format!("Could not restore git snapshot {sha}: {out}"));
             }

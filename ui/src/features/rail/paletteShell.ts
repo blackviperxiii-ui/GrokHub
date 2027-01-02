@@ -2,7 +2,7 @@
 // helpers, kept separate from match-sorter / settingsSearchIndex so the lazy
 // Palette chunk stays off the startup critical path.
 import { listChats, searchChats, slashHits, type Capabilities, type ChatRow, type QuickChip } from "../../api";
-import { pageViews, type View } from "../views/viewRegistry";
+import { isDesktopApp, pageViews, type View } from "../views/viewRegistry";
 import { RAIL_SECTIONS, type RailPrefs, type RailSectionDef, type RailSectionId } from "../../railPrefs";
 import type { Section } from "../../sections";
 import { keyLabel } from "./keyLabel";
@@ -48,7 +48,7 @@ export const COMMANDS: readonly Command[] = [
     label: "Halt",
     keys: "Ctrl+Alt+H",
     literalKeys: true,
-    shows: (caps) => caps.desktopControl && !caps.remote,
+    shows: isDesktopApp,
   },
   // The web app signs in on the computer, so it has no Sign in row.
   {

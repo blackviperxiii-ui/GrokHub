@@ -1337,3 +1337,254 @@ fn default_idle_timeout_is_twenty_minutes() {
     assert_eq!(cfg.idle_unload_secs(), local_perf::IDLE_UNLOAD_SECS);
     assert_eq!(cfg.idle_unload_secs(), 1_200);
 }
+
+#[test]
+fn leaving_a_pin_releases_keep_loaded_and_spares_the_users_own_choice() {
+    let dir = test_dir("pin-releases-keep-loaded");
+    let pick = "qwen3.8-flash-next";
+    let loaded = |_: &Path| Ok(local_sidecar::PreferredEnsure::Loaded);
+
+    let pinned = set_preferred_with(&dir, pick, loaded, view_isolated).unwrap();
+    assert!(pinned.running.kept_loaded);
+    let auto = set_preferred_with(&dir, "", loaded, view_isolated).unwrap();
+    assert!(!local_sidecar::keep_loaded());
+    assert!(!auto.running.kept_loaded);
+
+    set_preferred_with(&dir, pick, loaded, view_isolated).unwrap();
+    assert!(local_sidecar::keep_loaded());
+    set_dynamic_with(&dir, true, loaded, view_isolated).unwrap();
+    assert!(!local_sidecar::keep_loaded());
+
+    // Chosen by hand in Auto: asking for Auto again leaves it on.
+    local_sidecar::set_keep_loaded(true);
+    let again = set_preferred_with(&dir, "", loaded, view_isolated).unwrap();
+    assert!(again.running.kept_loaded);
+
+    local_sidecar::set_keep_loaded(false);
+    local_sidecar::clear_paths_cache();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn saving_the_page_never_changes_the_stored_pin() {
+    let dir = test_dir("save-keeps-pin");
+    let pick = "qwen3.8-flash-next";
+    let loaded = |_: &Path| Ok(local_sidecar::PreferredEnsure::Loaded);
+
+    let stale = set_preferred_with(&dir, pick, loaded, view_isolated)
+        .unwrap()
+        .config;
+    set_dynamic_with(&dir, true, loaded, view_isolated).unwrap();
+    let mut edited = stale.clone();
+    edited.manual.idle_minutes = 7;
+    let saved = save_view_isolated(&dir, edited).unwrap();
+    assert_eq!(saved.config.preferred_model, "");
+    assert_eq!(load(&dir).preferred_model, "");
+    assert_eq!(load(&dir).manual.idle_minutes, 7);
+
+    // A page read before the pin was set doesn't drop it either.
+    set_preferred_with(&dir, pick, loaded, view_isolated).unwrap();
+    let saved = save_view_isolated(&dir, saved.config).unwrap();
+    assert_eq!(saved.config.preferred_model, pick);
+
+    set_preferred_with(&dir, "", loaded, view_isolated).unwrap();
+    local_sidecar::set_keep_loaded(false);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A local engine that records each start and fails with a GPU reset until
+/// `dir/fixed` exists, then serves `/health`.
+#[cfg(unix)]
+fn flaky_engine(dir: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let script = r#"#!/usr/bin/env python3
+import http.server, json, os, sys
+here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if "--version" in sys.argv:
+    print("version: 12963 (fake000)")
+    sys.exit(0)
+if "--help" in sys.argv:
+    print("usage: llama-server --host HOST --port PORT -m MODEL -c N -ngl N")
+    sys.exit(0)
+if "--port" not in sys.argv:
+    sys.exit(0)
+with open(os.path.join(here, "starts.log"), "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+if not os.path.exists(os.path.join(here, "fixed")):
+    print("ggml_vulkan: VK_ERROR_DEVICE_LOST", file=sys.stderr)
+    sys.exit(1)
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        body = json.dumps({"status": "ok", "default_generation_settings": {"n_ctx": 8192}, "total_slots": 1}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        self.send_response(404)
+        self.end_headers()
+port = int(sys.argv[sys.argv.index("--port") + 1])
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#;
+    let binary = dir.join("bin").join("llama-server");
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut gguf = b"GGUF".to_vec();
+    gguf.extend_from_slice(&3u32.to_le_bytes());
+    gguf.extend_from_slice(&0u64.to_le_bytes());
+    gguf.extend_from_slice(&1u64.to_le_bytes());
+    gguf.extend_from_slice(&20u64.to_le_bytes());
+    gguf.extend_from_slice(b"general.architecture");
+    gguf.extend_from_slice(&8u32.to_le_bytes());
+    gguf.extend_from_slice(&5u64.to_le_bytes());
+    gguf.extend_from_slice(b"llama");
+    let model = dir.join("models").join("test-local.gguf");
+    std::fs::write(&model, gguf).unwrap();
+    std::fs::write(dir.join("app.json"), r#"{"localModel":true}"#).unwrap();
+    local_sidecar::clear_paths_cache();
+    nyx_agent::route::host::sync(dir);
+    model.to_string_lossy().into_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn an_auto_start_failure_shows_crash_advice() {
+    use nyx_agent::route::local_crash::{CrashActionKind, CrashKind};
+    let dir = test_dir("auto-start-failure");
+    flaky_engine(&dir);
+    assert_eq!(view_isolated(&dir).load_error, None);
+
+    let err = local_sidecar::ensure_global(&dir).expect_err("the engine fails");
+    let view = view_isolated(&dir);
+    assert_eq!(view.load_error, Some(err));
+    let advice = view.crash_advice.expect("advice for Auto");
+    assert_eq!(advice.kind, CrashKind::GpuDriverReset);
+    assert_eq!(
+        advice.actions.iter().map(|a| a.kind).collect::<Vec<_>>(),
+        [
+            CrashActionKind::LowerContext,
+            CrashActionKind::RunOnCpu,
+            CrashActionKind::RetryStart,
+        ]
+    );
+
+    // With Local AI off there is nothing to fix.
+    std::fs::write(dir.join("app.json"), r#"{"localModel":false}"#).unwrap();
+    assert_eq!(view_isolated(&dir).load_error, None);
+
+    local_sidecar::stop_global();
+    local_sidecar::clear_paths_cache();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_crash_fix_saves_then_reloads_the_pinned_model() {
+    let dir = test_dir("crash-fix-pinned");
+    let custom = dir.join("models").join("my-app.gguf");
+    std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    std::fs::write(&custom, b"GGUF").unwrap();
+    let pick = custom.to_string_lossy().into_owned();
+    let own = LocalAiConfig {
+        own_files: vec![pick.clone()],
+        ..LocalAiConfig::default()
+    };
+    save(&dir, &own).unwrap();
+    let failed =
+        set_preferred_with(&dir, &pick, |_| Err("GPU hang".into()), view_isolated).unwrap();
+    assert_eq!(failed.load_error.as_deref(), Some("GPU hang"));
+
+    let mut fix = failed.config;
+    fix.manual.ngl = Some(0);
+    let no_auto = |_: &Path| panic!("a pinned model reloads as the pin");
+    let fixed = save_and_reload_with(
+        &dir,
+        fix,
+        |d| {
+            assert_eq!(load(d).manual.ngl, Some(0));
+            Ok(local_sidecar::PreferredEnsure::Loaded)
+        },
+        no_auto,
+        view_isolated,
+    )
+    .unwrap();
+    assert_eq!(fixed.config.preferred_model, pick);
+    assert_eq!(fixed.load_error, None);
+    assert_eq!(fixed.crash_advice, None);
+
+    set_preferred_with(&dir, "", |_| unreachable!(), view_isolated).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_crash_fix_in_auto_reloads_and_leaves_routing_alone() {
+    let dir = test_dir("crash-fix-auto");
+    flaky_engine(&dir);
+    local_task::set_dynamic(&dir, false).unwrap();
+    let starts = || std::fs::read_to_string(dir.join("starts.log")).unwrap();
+    let reload = |config: LocalAiConfig| {
+        save_and_reload_with(
+            &dir,
+            config,
+            local_sidecar::ensure_preferred,
+            local_sidecar::ensure_global,
+            view_isolated,
+        )
+        .unwrap()
+    };
+    local_sidecar::ensure_global(&dir).expect_err("the engine fails");
+    let mut fix = view_isolated(&dir).config;
+    fix.manual.ctx = Some(4096);
+
+    let again = reload(fix.clone());
+    assert!(again.crash_advice.is_some());
+    assert!(!again.running.loaded);
+
+    std::fs::write(dir.join("fixed"), "").unwrap();
+    // Automatic starts are paused by now; the user's own try still runs.
+    for _ in 0..3 {
+        local_gov::start_failed(nyx_core::now_ms());
+    }
+    assert!(local_gov::may_start(nyx_core::now_ms()).is_err());
+    let before = starts().lines().count();
+    let fixed = reload(fix);
+    assert_eq!(fixed.load_error, None);
+    assert!(fixed.running.loaded);
+    assert_eq!(starts().lines().count(), before + 1);
+    assert_eq!(fixed.config.preferred_model, "");
+    assert!(!fixed.running.dynamic);
+
+    local_sidecar::stop_global();
+    local_sidecar::clear_paths_cache();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn engine_selection_reads_only_a_fresh_gpu_cache() {
+    let dir = test_dir("cached-gpus");
+    assert_eq!(cached_gpus(&dir), None);
+    let gpus = vec![gpu("RTX 4090", 24_576)];
+    let store = |scanned_at_ms| {
+        let machine = machine(gpus.clone(), 32_768);
+        write_cache(
+            &dir,
+            &CachedHardware {
+                version: HARDWARE_CACHE_VERSION,
+                scanned_at_ms,
+                fingerprint: HardwareFingerprint::from_machine(&machine),
+                machine,
+            },
+        );
+    };
+    store(nyx_core::now_ms());
+    assert_eq!(cached_gpus(&dir), Some(gpus.clone()));
+    store(nyx_core::now_ms() - HARDWARE_CACHE_TTL_MS);
+    assert_eq!(cached_gpus(&dir), None);
+    invalidate_hardware_cache(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}

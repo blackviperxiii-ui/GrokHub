@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use nyx_core::amr::{
-    unsafe_to_learn, upsert_personal_slot, AmrStore, PersonalGroup, SlotUpsert,
-    DIALOGUE_REFLECT_SOURCE, REFLECT_MIN_CONFIDENCE,
+    unsafe_to_learn, upsert_personal_slot, PersonalGroup, SlotUpsert, DIALOGUE_REFLECT_SOURCE,
+    REFLECT_MIN_CONFIDENCE,
 };
 use nyx_core::learn::store as learn_store;
 use nyx_core::learn_notes::{is_valid_soul_line, sanitize_soul_markdown};
@@ -30,7 +30,7 @@ use crate::harness::{
     ChangeTarget, Origin, Reverted, UndoAsk,
 };
 use crate::identity::write_user_md;
-use crate::memory::amr_enabled_at;
+use crate::memory::{amr_enabled_at, amr_store_at};
 
 /// Snippet-style ledger id for `{config}/memory/SOUL.md` auto-writes.
 pub const SOUL_LEDGER_ID: &str = "soul";
@@ -159,7 +159,7 @@ pub fn apply_personal_updates(
     if !amr_enabled_at(config_dir) {
         return Ok(result);
     }
-    let store = AmrStore::at(config_dir.join("amr"));
+    let store = amr_store_at(config_dir);
     store.init().map_err(|e| e.to_string())?;
     if !store.memory_writes() {
         return Ok(result);

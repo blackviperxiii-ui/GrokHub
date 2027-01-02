@@ -1970,6 +1970,9 @@ fn export_sync_page(
         ),
         (None, _) => nyx_core::mesh_sync::export_legacy_page(store, cfg, since.amr, hub_id, now),
     };
+    if let (Ok(page), Some(_), Some(peer)) = (&result, page_bytes, for_peer) {
+        nyx_core::mesh_sync::note_served_page(cfg, peer, since, page);
+    }
     result.map_err(|e| match e {
         nyx_core::mesh_sync::MeshError::ResetRequired(reset) => (
             409,

@@ -207,7 +207,7 @@ fn hit(row: &Row, pack: &str) -> bool {
 
 /// The shared notes file, with the [`OLDER`] notes moved 90 days back.
 fn seed(cfg: &Path, ws: &Path) {
-    fs::write(cfg.join("app.json"), "{}\n").unwrap();
+    fs::write(cfg.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
     let mut text = String::new();
     for i in 0..20 {
         text.push_str(&format!("the shelf note number {i} sits by the door\n\n"));
