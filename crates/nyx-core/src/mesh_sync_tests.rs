@@ -1,5 +1,6 @@
 use super::*;
 use crate::amr::{AmrStore, EdgeRel, MemoryEngine, NodeDraft, NodeType, Sealer, Sensitivity};
+use crate::sync_settings::SyncCategory as SyncCat;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -297,6 +298,7 @@ struct Direct<'a> {
     blob_pushes: usize,
     fail_after_pulls: Option<usize>,
     fail_after_blob_pulls: Option<usize>,
+    fail_push: bool,
 }
 
 impl<'a> Direct<'a> {
@@ -316,6 +318,7 @@ impl<'a> Direct<'a> {
             blob_pushes: 0,
             fail_after_pulls: None,
             fail_after_blob_pulls: None,
+            fail_push: false,
         }
     }
 }
@@ -375,6 +378,7 @@ impl PeerLink for Direct<'_> {
                 &self.caps,
             )?
         };
+        note_served_page(&self.peer.dir, &self.from_id, since, &page);
         self.pulled.push(page.delta.clone());
         Ok(PulledPage {
             delta: page.delta.clone(),
@@ -386,6 +390,9 @@ impl PeerLink for Direct<'_> {
     }
 
     fn push(&mut self, page: &SyncPage) -> Result<PushReceipt, MeshError> {
+        if self.fail_push {
+            return Err(MeshError::Failed("push dropped".into()));
+        }
         let mut report = apply_page_from(
             &self.peer.store,
             &self.peer.dir,
@@ -2822,6 +2829,8 @@ fn finish_expired_snapshot_page_hub_style_waits_for_more_false() {
 
     let page1 = AmrDelta {
         cursor_expired: true,
+        snapshot_start: true,
+        snapshot_covers_skills: true,
         skills: vec![SkillSyncRecord {
             name: "from-peer".into(),
             skill_md: "held\n".into(),
@@ -2841,6 +2850,7 @@ fn finish_expired_snapshot_page_hub_style_waits_for_more_false() {
 
     let page2 = AmrDelta {
         cursor_expired: true,
+        snapshot_covers_skills: true,
         skills: vec![SkillSyncRecord {
             name: "from-peer".into(),
             skill_md: "held\n".into(),
@@ -3435,4 +3445,403 @@ fn sync_conflict_concurrent_resolutions_converge() {
     assert!(crate::sync_conflicts::list_unresolved_conflicts(&a.dir).is_empty());
     assert!(crate::sync_conflicts::list_unresolved_conflicts(&b.dir).is_empty());
     assert_eq!(a.skill_text("merge-me"), b.skill_text("merge-me"));
+}
+
+const FIVE_SKILLS: [&str; 5] = ["one", "two", "three", "four", "five"];
+
+fn live_skills(dev: &Device) -> Vec<&'static str> {
+    FIVE_SKILLS
+        .into_iter()
+        .filter(|name| dev.skill_text(name).is_some())
+        .collect()
+}
+
+fn set_sync(dev: &Device, cat: crate::sync_settings::SyncCategory, on: bool) {
+    crate::sync_settings::set_category_enabled(&dev.dir, cat, on).unwrap();
+    let mesh = match cat {
+        SyncCat::Workboard => mesh_collections::SyncCategory::Workboard,
+        SyncCat::Routines => mesh_collections::SyncCategory::Routines,
+        _ => return,
+    };
+    mesh_collections::set_category(&dev.dir, mesh, on).unwrap();
+}
+
+#[test]
+fn sync_resync_from_saved_cursor_after_gc_keeps_live_skills() {
+    let now = crate::now_ms();
+    for push_side in [false, true] {
+        let (a, b) = (Device::new("a"), Device::new("b"));
+        for name in FIVE_SKILLS {
+            a.write_skill(name, "Keep this skill.");
+        }
+        a.write_skill("sixth", "Gone later.");
+        let mut cur = Cursors::default();
+        let (me, peer) = if push_side { (&a, &b) } else { (&b, &a) };
+        cur.sync(me, peer, now);
+        cur.sync(me, peer, now);
+        assert!(b.skill_text("sixth").is_some());
+
+        let later = force_gc_skill(&a, &b.id, "sixth", now);
+        let saved = cur.0[&(me.id.clone(), peer.id.clone())].clone();
+        let stale = if push_side {
+            saved.pushed
+        } else {
+            saved.pulled
+        };
+        assert!(crate::sync_gc::cursor_expired(&a.dir, stale.items));
+        assert!(load_item_log(&a.dir)
+            .items
+            .values()
+            .any(|m| m.rev == stale.items));
+
+        cur.sync(me, peer, later);
+        cur.sync(me, peer, later + 1);
+        assert_eq!(live_skills(&b), FIVE_SKILLS.to_vec());
+        assert_eq!(live_skills(&a), FIVE_SKILLS.to_vec());
+        assert_eq!(b.skill_text("sixth"), None);
+        assert!(b.dir.join("skills/.archived/sixth/SKILL.md").is_file());
+    }
+}
+
+#[test]
+fn sync_expired_snapshot_without_skills_archives_nothing() {
+    let now = crate::now_ms();
+    for off_on_sender in [true, false] {
+        let (a, b) = (Device::new("a"), Device::new("b"));
+        for name in FIVE_SKILLS {
+            a.write_skill(name, "Keep this skill.");
+        }
+        a.write_skill("sixth", "Gone later.");
+        let mut cur = Cursors::default();
+        cur.sync(&b, &a, now);
+        let later = force_gc_skill(&a, &b.id, "sixth", now);
+        set_sync(if off_on_sender { &a } else { &b }, SyncCat::Skills, false);
+        cur.0
+            .get_mut(&(b.id.clone(), a.id.clone()))
+            .unwrap()
+            .pulled
+            .items = 0;
+
+        let mut link = Direct::to(&a, later);
+        let run = cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
+        assert!(link.pulled[0].cursor_expired);
+        assert_eq!(run.applied.skills_archived, 0);
+        assert_eq!(live_skills(&b), FIVE_SKILLS.to_vec());
+        assert!(b.skill_text("sixth").is_some());
+    }
+}
+
+#[test]
+fn sync_expired_snapshot_with_paged_memory_finishes() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let filler = "m".repeat(600);
+    for i in 0..8 {
+        a.remember(
+            &format!("fact-{i}"),
+            &format!("{filler} {i}\n"),
+            "2026-12-20T00:00:00Z",
+        );
+    }
+    for name in FIVE_SKILLS {
+        a.write_skill(name, "Keep this skill.");
+    }
+    a.write_skill("sixth", "Gone later.");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    let later = force_gc_skill(&a, &b.id, "sixth", now);
+
+    let run = cur
+        .sync_over(&b, &a, &mut Direct::to(&a, later), MIN_PAGE_BYTES)
+        .unwrap();
+    assert!(
+        !run.more_pending,
+        "snapshot stalled after {} pages",
+        run.pages_pulled
+    );
+    assert_eq!(live_skills(&b), FIVE_SKILLS.to_vec());
+    assert_eq!(b.skill_text("sixth"), None);
+}
+
+#[test]
+fn sync_failed_push_is_delivered_on_retry() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("old", "Old skill.");
+    let mut cur = Cursors::default();
+    cur.sync(&a, &b, now);
+    cur.sync(&a, &b, now);
+    assert!(b.skill_text("old").is_some());
+
+    a.write_skill("fresh", "Fresh skill.");
+    fs::remove_dir_all(a.dir.join("skills/old")).unwrap();
+    let mut link = Direct::to(&b, now + 10);
+    link.fail_push = true;
+    assert_eq!(
+        cur.sync_over(&a, &b, &mut link, PAGE_BYTES).unwrap_err(),
+        MeshError::Failed("push dropped".into())
+    );
+    assert_eq!(b.skill_text("fresh"), None);
+
+    cur.sync(&a, &b, now + 20);
+    assert!(b.skill_text("fresh").unwrap().contains("Fresh skill."));
+    assert_eq!(b.skill_text("old"), None);
+
+    let mut quiet = Direct::to(&b, now + 30);
+    let run = cur.sync_over(&a, &b, &mut quiet, PAGE_BYTES).unwrap();
+    assert_eq!(run.pages_pushed, 0);
+    assert!(quiet.pulled[0].skills.is_empty());
+}
+
+fn hub_page(hub: &Device, peer: &str, since: SyncCursor, now: u64, bytes: usize) -> SyncPage {
+    let page = export_page_for(
+        &hub.store,
+        &hub.dir,
+        since,
+        &hub.id,
+        now,
+        bytes,
+        Some(peer),
+        &SyncCaps::default(),
+    )
+    .unwrap();
+    note_served_page(&hub.dir, peer, since, &page);
+    page
+}
+
+fn page_skills(page: &SyncPage) -> Vec<&str> {
+    page.delta.skills.iter().map(|s| s.name.as_str()).collect()
+}
+
+#[test]
+fn sync_discarded_hub_page_is_served_again() {
+    let now = crate::now_ms();
+    let hub = Device::new("hub");
+    hub.write_skill("base", "Base skill.");
+    let first = hub_page(&hub, "peer", SyncCursor::default(), now, PAGE_BYTES);
+    hub.write_skill("next", "Next skill.");
+    let lost = hub_page(&hub, "peer", first.next, now, PAGE_BYTES);
+    assert_eq!(page_skills(&lost), vec!["next"]);
+    let again = hub_page(&hub, "peer", first.next, now, PAGE_BYTES);
+    assert_eq!(page_skills(&again), vec!["next"]);
+    let held = |name: &str| load_item_log(&hub.dir).items[name].held_by.contains("peer");
+    assert!(held("skill:base"));
+    assert!(!held("skill:next"));
+    hub_page(&hub, "peer", again.next, now, PAGE_BYTES);
+    assert!(held("skill:next"));
+}
+
+#[test]
+fn sync_full_resend_ignores_stale_delivery_marks_on_every_page() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    let filler = "s".repeat(600);
+    for name in ["s1", "s2", "s3", "s4"] {
+        a.write_skill(name, &filler);
+    }
+    let (mut log, _) = refresh_items(&a.dir, &a.id, now).unwrap();
+    for meta in log.items.values_mut() {
+        meta.held_by.insert("b".into());
+    }
+    save_item_log(&a.dir, &log);
+
+    let mut since = SyncCursor::default();
+    let mut got = Vec::new();
+    loop {
+        let page = hub_page(&a, "b", since, now, MIN_PAGE_BYTES);
+        got.extend(page.delta.skills.iter().map(|s| s.name.clone()));
+        since = page.next;
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(got, vec!["s1", "s2", "s3", "s4"]);
+}
+
+fn write_routine(dev: &Device, name: &str) {
+    let dir = dev.dir.join("routines").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("routine.json"),
+        serde_json::json!({
+            "version": 1,
+            "name": name,
+            "about": "start the day",
+            "triggers": [],
+            "steps": [{ "id": "ping", "tool": "notify", "args": {} }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn routine_owner(dev: &Device, name: &str) -> Option<String> {
+    mesh_collections::routine_owner_meta(&dev.dir, name).map(|m| m.owner_device_id)
+}
+
+fn write_card(dev: &Device, id: &str) {
+    crate::work_file::update_board(&dev.dir.join("workboard.json"), |cards| {
+        let mut card = crate::workboard::BoardCard::new("Ship sync", "detail", "med");
+        card.id = id.into();
+        cards.push(card);
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn card_ids(dev: &Device) -> Vec<String> {
+    crate::work_file::read_board(&dev.dir.join("workboard.json"))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.id)
+        .collect()
+}
+
+#[test]
+fn sync_routines_enabled_later_brings_existing_routines() {
+    let now = crate::now_ms();
+    for a_drives in [true, false] {
+        let (a, b) = (Device::new("dev-a"), Device::new("dev-b"));
+        a.write_skill("base", "Base skill.");
+        b.write_skill("other", "Other skill.");
+        write_routine(&a, "morning");
+        set_sync(&a, SyncCat::Routines, true);
+        let mut cur = Cursors::default();
+        let (me, peer) = if a_drives { (&a, &b) } else { (&b, &a) };
+        cur.sync(me, peer, now);
+        cur.sync(me, peer, now + 1);
+        assert_eq!(routine_owner(&b, "morning"), None);
+
+        set_sync(&b, SyncCat::Routines, true);
+        cur.sync(me, peer, now + 2);
+        assert_eq!(routine_owner(&b, "morning").as_deref(), Some("dev-a"));
+
+        cur.sync(me, peer, now + 3);
+        let mut quiet = Direct::to(peer, now + 4);
+        let run = cur.sync_over(me, peer, &mut quiet, PAGE_BYTES).unwrap();
+        assert_eq!(run.pages_pushed, 0, "{:?}", quiet.pushed);
+        assert!(quiet.pulled[0].is_empty(), "{:?}", quiet.pulled);
+    }
+}
+
+#[test]
+fn sync_workboard_reenabled_on_sender_resends_cards() {
+    let now = crate::now_ms();
+    for a_drives in [true, false] {
+        let (a, b) = (Device::new("dev-a"), Device::new("dev-b"));
+        write_card(&a, "w-1");
+        refresh_items(&a.dir, &a.id, now).unwrap();
+        set_sync(&a, SyncCat::Workboard, false);
+        a.write_skill("later", "Moves the cursor past the card.");
+        let mut cur = Cursors::default();
+        let (me, peer) = if a_drives { (&a, &b) } else { (&b, &a) };
+        cur.sync(me, peer, now);
+        assert!(card_ids(&b).is_empty());
+
+        set_sync(&a, SyncCat::Workboard, true);
+        cur.sync(me, peer, now + 1);
+        assert_eq!(card_ids(&b), vec!["w-1"]);
+    }
+}
+
+#[test]
+fn sync_skills_and_memory_reenabled_on_receiver_catch_up() {
+    let now = crate::now_ms();
+    for a_drives in [true, false] {
+        let (a, b) = (Device::new("a"), Device::new("b"));
+        set_sync(&b, SyncCat::Skills, false);
+        set_sync(&b, SyncCat::Memory, false);
+        a.write_skill("alpha", "Alpha text.");
+        a.remember("fact-missed", "missed note\n", "2026-12-20T00:00:00Z");
+        let mut cur = Cursors::default();
+        let (me, peer) = if a_drives { (&a, &b) } else { (&b, &a) };
+        cur.sync(me, peer, now);
+        assert_eq!(b.skill_text("alpha"), None);
+        assert!(b.node_ids().is_empty());
+
+        set_sync(&b, SyncCat::Skills, true);
+        set_sync(&b, SyncCat::Memory, true);
+        cur.sync(me, peer, now + 1);
+        assert!(b.skill_text("alpha").unwrap().contains("Alpha text."));
+        assert_eq!(b.node_ids(), vec!["fact-missed"]);
+    }
+}
+
+#[test]
+fn sync_backfill_keeps_deletions_made_just_before() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("alpha", "Alpha text.");
+    a.write_skill("beta", "Beta text.");
+    a.write_chat(
+        "shell-gone",
+        "Gone",
+        now - 5000,
+        "/work/a",
+        false,
+        0,
+        &[("q", "a", now - 4000)],
+    );
+    a.write_chat(
+        "shell-kept",
+        "Kept",
+        now - 5000,
+        "/work/a",
+        false,
+        0,
+        &[("q", "a", now - 4000)],
+    );
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    cur.sync(&b, &a, now);
+    assert_eq!(b.read_chat_title("shell-gone").as_deref(), Some("Gone"));
+
+    fs::remove_dir_all(b.dir.join("skills/alpha")).unwrap();
+    mesh_chat::remove_session_files(&b.dir, "shell-gone").unwrap();
+    b.append_chat_turn("shell-kept", "q2", "a2", now + 5);
+    set_sync(&b, SyncCat::Routines, true);
+    cur.sync(&b, &a, now + 60_000);
+    cur.sync(&b, &a, now + 60_010);
+
+    for dev in [&a, &b] {
+        assert_eq!(dev.skill_text("alpha"), None);
+        assert!(dev.skill_text("beta").is_some());
+        assert_eq!(dev.read_chat_title("shell-gone"), None);
+        assert_eq!(
+            dev.read_chat_texts("shell-kept"),
+            vec!["q", "a", "q2", "a2"]
+        );
+        let dir = mesh_chat::session_path(&dev.dir, "shell-kept");
+        let sessions = fs::read_dir(dir.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension() == dir.extension())
+            .count();
+        assert_eq!(sessions, 1);
+    }
+}
+
+#[test]
+fn sync_rewound_pull_cursor_keeps_unsent_local_changes() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("alpha", "Alpha text.");
+    a.write_skill("beta", "Beta text.");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    cur.sync(&b, &a, now);
+
+    fs::remove_dir_all(b.dir.join("skills/alpha")).unwrap();
+    b.write_skill("beta", "Edited on b.");
+    cur.0
+        .get_mut(&(b.id.clone(), a.id.clone()))
+        .unwrap()
+        .pulled
+        .items = 0;
+    cur.sync(&b, &a, now + 60_000);
+
+    for dev in [&a, &b] {
+        assert_eq!(dev.skill_text("alpha"), None);
+        assert!(dev.skill_text("beta").unwrap().contains("Edited on b."));
+    }
 }
