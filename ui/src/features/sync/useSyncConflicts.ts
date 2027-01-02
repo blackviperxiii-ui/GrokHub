@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { errorText } from "../../errorText";
 import {
   getSyncConflicts,
   resolveSyncConflict,
@@ -9,34 +10,53 @@ import {
 
 /**
  * Loads unresolved sync conflicts and refreshes when sync status events arrive.
- * Silently degrades to an empty list when the transport/command is unavailable.
+ * Keeps the last known conflicts when a refresh fails and ignores out-of-order
+ * responses (including refreshes started before a successful resolution).
  */
 export function useSyncConflicts(enabled = true) {
   const [conflicts, setConflicts] = useState<SyncConflictCopy[]>([]);
-
-  const refresh = useCallback(() => {
-    if (!enabled) return;
-    Promise.resolve()
-      .then(() => getSyncConflicts())
-      .then(
-        (list) => setConflicts(Array.isArray(list) ? list : []),
-        () => setConflicts([]),
-      );
-  }, [enabled]);
+  const [error, setError] = useState<string | null>(null);
+  const seqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const enabledRef = useRef(enabled);
 
   useEffect(() => {
-    if (!enabled) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const refresh = useCallback(() => {
+    if (!enabledRef.current) return;
+    const seq = ++seqRef.current;
+    let req: Promise<SyncConflictCopy[]>;
+    try {
+      req = Promise.resolve(getSyncConflicts());
+    } catch (err) {
+      req = Promise.reject(err);
+    }
+    req.then(
+      (list) => {
+        if (!mountedRef.current || seq !== seqRef.current) return;
+        setConflicts(Array.isArray(list) ? list : []);
+        setError(null);
+      },
+      (err) => {
+        if (!mountedRef.current || seq !== seqRef.current) return;
+        setError(errorText(err, "Couldn't load sync conflicts."));
+      },
+    );
+  }, []);
+
+  useEffect(() => {
+    enabledRef.current = enabled;
+    if (!enabled) {
+      seqRef.current += 1;
+      return;
+    }
     let live = true;
-    Promise.resolve()
-      .then(() => getSyncConflicts())
-      .then(
-        (list) => {
-          if (live) setConflicts(Array.isArray(list) ? list : []);
-        },
-        () => {
-          if (live) setConflicts([]);
-        },
-      );
+    refresh();
     let unlisten: (() => void) | undefined;
     Promise.resolve()
       .then(() =>
@@ -53,16 +73,21 @@ export function useSyncConflicts(enabled = true) {
       );
     return () => {
       live = false;
+      seqRef.current += 1;
       unlisten?.();
     };
   }, [enabled, refresh]);
 
   const resolve = useCallback(async (conflictId: string, choice: ConflictChoice) => {
     const next = await resolveSyncConflict(conflictId, choice);
-    setConflicts(Array.isArray(next) ? next : []);
+    seqRef.current += 1;
+    if (mountedRef.current) {
+      setConflicts(Array.isArray(next) ? next : []);
+      setError(null);
+    }
   }, []);
 
-  return { conflicts, refresh, resolve };
+  return { conflicts, error, refresh, resolve };
 }
 
 export function findConflictForItem(

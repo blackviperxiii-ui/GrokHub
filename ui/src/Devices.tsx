@@ -779,7 +779,12 @@ export function Devices({
   const [activityKey, setActivityKey] = useState(0);
   const [devices, setDevices] = useState<Shape | null>(null);
   const { note, ok, fail, clear } = useNote();
-  const { conflicts: syncConflicts, resolve: resolveSyncConflict } = useSyncConflicts(shown);
+  const {
+    conflicts: syncConflicts,
+    error: syncConflictsError,
+    refresh: refreshSyncConflicts,
+    resolve: resolveSyncConflict,
+  } = useSyncConflicts(shown);
   const [devicesError, setDevicesError] = useState(false);
   const [shareError, setShareError] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -996,6 +1001,8 @@ export function Devices({
       )}
       <SyncConflictsList
         conflicts={syncConflicts}
+        refreshError={syncConflictsError}
+        onRetryRefresh={refreshSyncConflicts}
         onResolve={resolveSyncConflict}
       />
       <div className="devices-overview">

@@ -287,7 +287,12 @@ export function Memory({
   restored?: { notes: MemoryNotes; n: number } | null;
 } = {}) {
   const [notes, setNotes] = useState<MemoryNotes | null>(null);
-  const { conflicts: syncConflicts, resolve: resolveSyncConflict } = useSyncConflicts();
+  const {
+    conflicts: syncConflicts,
+    error: syncConflictsError,
+    refresh: refreshSyncConflicts,
+    resolve: resolveSyncConflict,
+  } = useSyncConflicts();
   const [files, setFiles] = useState<Record<Scope, File>>({
     workspace: { base: "", draft: "" },
     global: { base: "", draft: "" },
@@ -1081,6 +1086,8 @@ export function Memory({
             )}
             <SyncConflictBadge
               conflict={findConflictForItem(syncConflicts, "amr_node", line.id)}
+              refreshError={syncConflictsError}
+              onRetryRefresh={refreshSyncConflicts}
               onResolve={resolveSyncConflict}
             />
           </div>
@@ -1657,6 +1664,8 @@ export function Memory({
           <div className="memory-file">
             <SyncConflictBadge
               conflict={findConflictForItem(syncConflicts, "memory_doc", tab)}
+              refreshError={syncConflictsError}
+              onRetryRefresh={refreshSyncConflicts}
               onResolve={resolveSyncConflict}
             />
             <label>

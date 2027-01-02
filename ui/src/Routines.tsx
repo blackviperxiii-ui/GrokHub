@@ -85,7 +85,12 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
   const [asking, setAsking] = useState<Asking | null>(null);
   const [results, setResults] = useState<Record<string, string>>({});
   const [now, setNow] = useState(() => Date.now());
-  const { conflicts: syncConflicts, resolve: resolveSyncConflict } = useSyncConflicts(active);
+  const {
+    conflicts: syncConflicts,
+    error: syncConflictsError,
+    refresh: refreshSyncConflicts,
+    resolve: resolveSyncConflict,
+  } = useSyncConflicts(active);
   const busyRef = useRef(false);
   const seqRef = useRef(0);
 
@@ -281,6 +286,8 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
                 <div className="card-title">{row.name}</div>
                 <SyncConflictBadge
                   conflict={findConflictForItem(syncConflicts, "routine", row.name)}
+                  refreshError={syncConflictsError}
+                  onRetryRefresh={refreshSyncConflicts}
                   onResolve={resolveSyncConflict}
                 />
               </div>
