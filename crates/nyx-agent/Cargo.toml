@@ -47,6 +47,9 @@ rusqlite = { workspace = true, features = ["hooks"] }
 ring = "0.17"
 zeroize = "1"
 keyring = { workspace = true }
+# Lists keychain entries by service for the uninstall wipe; already in the
+# lock through keyring.
+keyring-core = "1"
 
 # rustls on the ring provider with webpki roots, the same ureq already builds
 # on every OS: WebSocket mode.
@@ -92,7 +95,6 @@ apple-native-keyring-store = { version = "1", features = ["protected"] }
 # keyring-core + android-native-keyring-store (see keyring_blob::ensure_android_store).
 [target.'cfg(target_os = "android")'.dependencies]
 android-native-keyring-store = "2"
-keyring-core = "1"
 
 [dev-dependencies]
 # Keeps the tests out of the app's real data folder.

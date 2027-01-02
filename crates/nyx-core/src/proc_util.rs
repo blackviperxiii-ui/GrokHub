@@ -15,16 +15,46 @@ const NIGHT_CHECK_STDOUT_CAP: u64 = 64 * 1024;
 /// Run `cmd` the way the cabin's night gate does, and return a host receipt
 /// that [`crate::skip_night_check_receipt`] can read. A non-zero exit, a
 /// timeout, or a spawn failure become a failing receipt so the job is
-/// skipped.
+/// skipped, keeping the exit code and what stderr said.
 pub fn run_night_check_command(cmd: &str) -> String {
     let start = Instant::now();
     let mut shell = night_check_shell(cmd);
-    match output_within(&mut shell, NIGHT_CHECK_TIMEOUT, NIGHT_CHECK_STDOUT_CAP) {
-        Some(stdout) => format!(
-            "$ {cmd}\nexit 0 · {}ms\n{stdout}",
-            start.elapsed().as_millis()
+    let ran = run_raw_with(
+        &mut shell,
+        NIGHT_CHECK_TIMEOUT,
+        NIGHT_CHECK_STDOUT_CAP,
+        || false,
+        None,
+        false,
+    );
+    let ms = start.elapsed().as_millis();
+    let (code, why) = match ran {
+        RawOutcome::Completed(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return format!("$ {cmd}\nexit 0 · {ms}ms\n{stdout}");
+        }
+        RawOutcome::Completed(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let code = match out.status.code() {
+                // PowerShell exits 1 for a command it can't find.
+                Some(_) if cfg!(windows) && stderr.contains("CommandNotFoundException") => {
+                    crate::automation_preflight::COMMAND_NOT_FOUND
+                }
+                Some(code) if code > 0 => code,
+                _ => 1,
+            };
+            (code, stderr)
+        }
+        RawOutcome::TimedOut | RawOutcome::Cancelled => (
+            1,
+            format!("no answer in {} seconds", NIGHT_CHECK_TIMEOUT.as_secs()),
         ),
-        None => format!("$ {cmd}\nexit 1 · {}ms\n", start.elapsed().as_millis()),
+        RawOutcome::Failed(err) => (1, format!("the shell did not start: {err}")),
+    };
+    if why.is_empty() {
+        format!("$ {cmd}\nexit {code} · {ms}ms\n")
+    } else {
+        format!("$ {cmd}\nexit {code} · {ms}ms\n[stderr]\n{why}")
     }
 }
 
@@ -39,8 +69,33 @@ fn night_check_shell(cmd: &str) -> Command {
     {
         let mut c = command("bash");
         c.arg("-lc").arg(cmd);
+        if let Some(path) = path_with_user_bins() {
+            c.env("PATH", path);
+        }
         c
     }
+}
+
+/// PATH with the usual Homebrew and user bin folders after it. An app
+/// started from the desktop often lacks them, and `bash -lc` does not read
+/// the zsh profile that adds them.
+#[cfg(not(windows))]
+fn path_with_user_bins() -> Option<std::ffi::OsString> {
+    let now = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<std::path::PathBuf> = std::env::split_paths(&now).collect();
+    let mut extra = vec![
+        std::path::PathBuf::from("/opt/homebrew/bin"),
+        "/usr/local/bin".into(),
+    ];
+    if let Some(home) = crate::user_home() {
+        extra.push(home.join(".local/bin"));
+    }
+    for dir in extra {
+        if dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).ok()
 }
 
 /// Build a child [`Command`] with console-hiding (`CREATE_NO_WINDOW`) and
@@ -408,6 +463,19 @@ fn run_raw(
     cancelled: impl Fn() -> bool,
     tap: Option<Sender<Vec<u8>>>,
 ) -> RawOutcome {
+    run_raw_with(cmd, timeout, cap, cancelled, tap, true)
+}
+
+/// [`run_raw`]. Without `wait_stderr`, a process left behind holding only
+/// stderr neither delays nor fails the command.
+fn run_raw_with(
+    cmd: &mut Command,
+    timeout: Duration,
+    cap: u64,
+    cancelled: impl Fn() -> bool,
+    tap: Option<Sender<Vec<u8>>>,
+    wait_stderr: bool,
+) -> RawOutcome {
     if cancelled() {
         return RawOutcome::Cancelled;
     }
@@ -456,9 +524,19 @@ fn run_raw(
         tree.kill_now();
         return RawOutcome::TimedOut;
     };
-    let Ok(stderr) = stderr.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
-        tree.kill_now();
-        return RawOutcome::TimedOut;
+    let left = timeout.saturating_sub(start.elapsed());
+    let stderr = if wait_stderr {
+        let Ok(stderr) = stderr.recv_timeout(left) else {
+            tree.kill_now();
+            return RawOutcome::TimedOut;
+        };
+        stderr
+    } else if status.success() {
+        Vec::new()
+    } else {
+        stderr
+            .recv_timeout(left.min(Duration::from_millis(500)))
+            .unwrap_or_default()
     };
     tree.disarm();
     RawOutcome::Completed(Output {
