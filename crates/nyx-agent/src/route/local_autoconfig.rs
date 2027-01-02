@@ -494,6 +494,8 @@ pub fn on_cpu(prev: &LaunchArgs) -> LaunchArgs {
                 ..run_with_slots(1).slots
             },
             numa: prev.run.numa,
+            family: prev.run.family.clone(),
+            grown: prev.run.grown,
             ..Default::default()
         },
         ..prev.clone()
@@ -714,6 +716,12 @@ struct Beside<'a> {
     ple: Option<PathBuf>,
     /// The hardware tier's context ceiling ([`super::hardware_profiler`]).
     tier_ctx: Option<u32>,
+    /// Prompt tokens per second this model measured on this machine and
+    /// backend ([`measured_prefill`]).
+    prefill: Option<u32>,
+    /// The family writes long replies, so a whole-GPU launch may take the
+    /// coding context when that costs no cache quality.
+    long_output: bool,
 }
 
 /// MB one model (or drafter) takes at `ctx`: its file, KV cache and buffers.
@@ -755,6 +763,85 @@ fn fits(
 const PARTIAL_CTX_CAP: u32 = 16_384;
 /// CPU-only launches keep prompt processing short.
 const CPU_CTX_CAP: u32 = 8_192;
+
+/// Seconds a context grown past the fixed caps may take to fill at the
+/// measured prefill speed. The speed comes from a short prompt and falls as
+/// the context fills, so this stays well under the tier's own budget.
+const GROWN_FILL_S: u32 = 120;
+/// The furthest measured prefill grows a CPU-only context.
+const GROWN_CPU_CTX: u32 = 32_768;
+/// The furthest measured prefill grows a partly offloaded context.
+const GROWN_PARTIAL_CTX: u32 = 65_536;
+/// Share of the memory budget a grown context may take, in percent.
+const GROWN_ROOM_PCT: u64 = 90;
+/// A grown context may make each token of a split model this much dearer.
+const GROWN_COST: f64 = 1.5;
+
+/// The longest context `prefill` tokens per second fill in [`GROWN_FILL_S`].
+fn fillable_ctx(prefill: u32, on_gpu: bool) -> u32 {
+    let most = if on_gpu {
+        GROWN_PARTIAL_CTX
+    } else {
+        GROWN_CPU_CTX
+    };
+    let fillable = prefill.saturating_mul(GROWN_FILL_S).min(most);
+    CTX_STEPS.into_iter().find(|c| *c <= fillable).unwrap_or(0)
+}
+
+/// The longest context past `base` that measured prefill allows a launch off
+/// the GPU or split across it, at the same KV type. It leaves a tenth of the
+/// memory over and keeps most of the model where `base` put it.
+fn grown_ctx(
+    p: &LocalProfile,
+    meta: &GgufMeta,
+    beside: &Beside<'_>,
+    steps: &[u32],
+    (gpu_mb, ram_mb): (u64, u64),
+    (base, kv): (u32, KvType),
+    slots: &dyn Fn(u32) -> u32,
+) -> u32 {
+    let Some(prefill) = beside.prefill else {
+        return base;
+    };
+    let limit = fillable_ctx(prefill, gpu_mb > 0);
+    let all = meta.block_count + 1;
+    let place = |ctx: u32| {
+        let seqs = slots(ctx);
+        let left = gpu_mb.saturating_sub(beside.mb(meta, ctx, kv, seqs));
+        let (ngl, n, part) = offload(meta, left, ctx, kv, seqs);
+        let cost = local_moe::token_cost(
+            meta,
+            (ngl, all),
+            n.unwrap_or(0),
+            part,
+            local_moe::ram_cost(p),
+        );
+        (ngl, cost)
+    };
+    let (base_ngl, base_cost) = place(base);
+    let room = (gpu_mb + ram_mb) * GROWN_ROOM_PCT / 100;
+    steps
+        .iter()
+        .copied()
+        .filter(|c| *c > base && *c <= limit)
+        .find(|c| {
+            if !fits(meta, beside, *c, kv, room, slots) {
+                return false;
+            }
+            if gpu_mb == 0 {
+                return true;
+            }
+            let seqs = slots(*c);
+            let held =
+                kv_mb_for(meta, *c, kv, seqs) + overhead_mb(*c) + beside.mb(meta, *c, kv, seqs);
+            let (ngl, cost) = place(*c);
+            held <= gpu_mb / 2
+                && ngl > 0
+                && ngl * 4 >= base_ngl * 3
+                && (!meta.is_moe() || cost <= base_cost * GROWN_COST)
+        })
+        .unwrap_or(base)
+}
 
 /// The largest context (and KV type) whose plan fits `limit` MB. Ladder:
 /// q8/q8, then q8 K + q4 V, then q4/q4 last. Prefer a higher-quality rung that
@@ -822,8 +909,7 @@ pub fn autoconfig(
             projector_mb: 0,
             coding: false,
             catalog: None,
-            ple: None,
-            tier_ctx: None,
+            ..Beside::default()
         },
     )
 }
@@ -850,8 +936,7 @@ pub fn autoconfig_coding(
             projector_mb: 0,
             coding: true,
             catalog: None,
-            ple: None,
-            tier_ctx: None,
+            ..Beside::default()
         },
     )
 }
@@ -921,6 +1006,33 @@ fn autoconfig_beside(
         })
         .or_else(|| pick_ctx(meta, &beside, &capped, gpu_mb + ram_mb, floor, o.kv, &slots))
         .unwrap_or((4_096, o.kv.unwrap_or(KvType::Q4)));
+    let grows = full.is_none()
+        && beside.prefill.is_some()
+        && state != GovState::Throttle
+        && o.ngl.is_none()
+        && o.n_cpu_moe.is_none();
+    let ctx = if grows {
+        let most = fillable_ctx(beside.prefill.unwrap_or(0), gpu_mb > 0);
+        // A low tier ceiling was set before this model's speed was known.
+        let lifted = tier.map(|t| t.max(most.min(state.ctx_cap_for(beside.coding))));
+        let wider: Vec<u32> = ctx_steps(meta, state, o.ctx, beside.coding, lifted).collect();
+        grown_ctx(
+            p,
+            meta,
+            &beside,
+            &wider,
+            (gpu_mb, ram_mb),
+            (ctx, kv),
+            &slots,
+        )
+    } else if full.is_some() && beside.long_output && !beside.coding && !single_slot {
+        let wider: Vec<u32> = ctx_steps(meta, state, o.ctx, true, tier).collect();
+        pick_ctx(meta, &beside, &wider, gpu_mb, floor, Some(kv), &slots)
+            .map_or(ctx, |(c, _)| c.max(ctx))
+    } else {
+        ctx
+    };
+    let grown = full.is_none() && ctx > cap;
     let all_layers = meta.block_count + 1;
     let seqs = if single_slot && full.is_some() {
         1
@@ -1006,6 +1118,7 @@ fn autoconfig_beside(
     let batch = p.batch_size(backend);
     let mut run = run_with_slots(seqs);
     run.fit_off = manual_moe.is_some() && ngl > 0;
+    run.grown = grown;
     if batch < local_profile::BATCH_DEFAULT {
         run.ubatch = Some(batch);
     }
@@ -2022,7 +2135,93 @@ pub fn launch_with(
 /// `None` before the hardware is read or when the header can't be;
 /// `Some(None)` when the model can't fit this computer at all.
 pub(super) fn planned_window(binary: &Path, model: &Path) -> Option<Option<u64>> {
-    planned(binary, model, None).map(|p| p.too_big.is_none().then_some(u64::from(p.args.ctx)))
+    launch_ceiling(binary, model).map(|c| c.map(|c| c.ctx))
+}
+
+/// What a launch of one model gets, known before it starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ceiling {
+    /// The context the launch runs with.
+    pub ctx: u64,
+    pub placement: Placement,
+    pub backend: Backend,
+    /// Measured prompt tokens per second on this machine and backend.
+    pub prefill_tok_s: Option<f64>,
+}
+
+/// The context [`launch_for`] gives `model` as a fresh start, with the
+/// running model's own memory counted as free. `None` before the hardware
+/// is read or when the header can't be; `Some(None)` when the model can't
+/// fit this computer at all.
+pub fn launch_ceiling(binary: &Path, model: &Path) -> Option<Option<Ceiling>> {
+    let p = planned(binary, model, Some(replan_free()))?;
+    Some(
+        p.too_big
+            .is_none()
+            .then(|| ceiling_of(&p.dir, model, &p.args)),
+    )
+}
+
+/// [`launch_ceiling`] for a launch with the model's vision projector.
+pub fn vision_ceiling(binary: &Path, model: &Path) -> Option<Ceiling> {
+    let projector = projector_args(binary, model).ok()?;
+    let p = planned_as(binary, model, Some(replan_free()), false, Some(&projector))?;
+    (p.too_big.is_none() && p.projector_fits).then(|| ceiling_of(&p.dir, model, &p.args))
+}
+
+/// The [`Ceiling`] of `model` launched as `l`.
+pub(super) fn ceiling_of(dir: &Path, model: &Path, l: &LaunchArgs) -> Ceiling {
+    let backend = if l.cpu_only { Backend::Cpu } else { l.backend };
+    Ceiling {
+        ctx: u64::from(l.ctx),
+        placement: l.placement,
+        backend,
+        prefill_tok_s: measured_prefill(dir, model, backend),
+    }
+}
+
+/// Prompt tokens per second the first-load bench measured for `model` on
+/// this machine under `backend`: the installed engine build's, else the
+/// newest. `dir` is the tune folder.
+fn measured_prefill(dir: &Path, model: &Path, backend: Backend) -> Option<f64> {
+    use nyx_core::local_picker::BenchCache;
+    let config = dir.parent()?;
+    let cache = BenchCache::load(config);
+    if cache.is_empty() {
+        return None;
+    }
+    let p = launch_profile()?;
+    let gpu = p.gpus.iter().max_by_key(|g| g.vram_mb);
+    let want = super::local_bench::machine_key_for_backend(
+        gpu.map_or("cpu", |g| g.name.as_str()),
+        p.gpus.iter().map(|g| g.vram_mb).sum(),
+        p.ram_mb,
+        p.disk_kind,
+        Some(backend),
+    );
+    let id = catalog_model_for(model).map_or_else(
+        || {
+            model
+                .file_stem()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
+        },
+        |m| m.id.to_string(),
+    );
+    let build = nyx_core::runtime_download::installed_build(config);
+    cache
+        .entries()
+        .filter_map(|(stored, e)| {
+            let machine = e.machine.as_deref()?;
+            let (_, hw) = machine.strip_prefix("exact-engine-v1:")?.split_once('|')?;
+            let speed = e.prefill_tok_s.filter(|s| s.is_finite() && *s >= 1.0)?;
+            (hw == want && stored == BenchCache::scoped_key(machine, &id, e.engine_build))
+                .then_some((
+                    (build.is_some() && e.engine_build == build, e.engine_build),
+                    speed,
+                ))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, speed)| speed)
 }
 
 /// Where a vision launch that didn't fit was sized.
@@ -2325,9 +2524,23 @@ static LAST_START: Mutex<Option<(Backend, Placement, bool)>> = Mutex::new(None);
 /// Record the launch that just came up, for [`note_slow_gpu`] and
 /// [`note_slow_split`].
 pub fn note_started(l: &LaunchArgs) {
+    note_grown(l);
     if let Ok(mut last) = LAST_START.lock() {
         *last = Some((l.backend, l.placement, dense_split(l)));
     }
+}
+
+static GROWN_CTX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn note_grown(l: &LaunchArgs) {
+    let ctx = if l.run.grown { l.ctx } else { 0 };
+    GROWN_CTX.store(ctx, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The context measured prefill grew the running launch to; 0 when it runs
+/// within the usual caps.
+pub fn grown_ctx_now() -> u64 {
+    u64::from(GROWN_CTX.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The tuning tag under the backend that loaded. Never score an arm whose
@@ -2358,6 +2571,7 @@ pub(crate) fn observed_tune_tag(
 }
 
 pub(crate) fn note_started_loaded(l: &LaunchArgs, backend: Backend) {
+    note_grown(l);
     let placement = if backend == Backend::Cpu {
         Placement::Cpu
     } else if l.backend == backend {
@@ -2557,6 +2771,7 @@ fn planned_as(
     let flags = local_spec::help_flags(binary);
     let projector_mb = projector.map_or(0, |v| v.mb);
     let coding = is_coding_model(model);
+    let family = super::local_flags::family_profile(model);
     let catalog = catalog_model_for(model);
     if let Some(cat) = catalog {
         let disk_shard_mb = cat
@@ -2577,6 +2792,10 @@ fn planned_as(
     });
     let in_game =
         gaming || gaming_test() || super::local_scale::gaming_reason(super::local_gov::reason());
+    let prefill = (!in_game)
+        .then(|| measured_prefill(&dir, model, backend))
+        .flatten()
+        .map(|s| s as u32);
     let launch = |args: &LaunchArgs, device: &str, pairing: local_spec::Pairing| {
         local_spec::plan_with(
             &local_spec::Launch {
@@ -2610,6 +2829,11 @@ fn planned_as(
             catalog,
             ple: ple.clone(),
             tier_ctx: super::hardware_profiler::ctx_ceiling(),
+            prefill,
+            long_output: !in_game
+                && family
+                    .as_deref()
+                    .is_some_and(super::local_flags::long_output),
         };
         let args = autoconfig_beside(&p, &meta, backend, state, &o, beside);
         let mut args = match load_tuned(&dir).get(&key) {
@@ -2685,6 +2909,8 @@ fn planned_as(
                     catalog,
                     ple: ple.clone(),
                     tier_ctx: super::hardware_profiler::ctx_ceiling(),
+                    prefill: None,
+                    long_output: false,
                 };
                 let ram = autoconfig_beside(&p, &meta, Backend::Cpu, state, &capped, beside);
                 args.ctx = ram.ctx;
@@ -2761,6 +2987,7 @@ fn planned_as(
     // Kept up under Throttle, it shares the machine: no spinning threads,
     // low priority, and short GPU submissions so other apps' frames wait less.
     let mtp_fit_off = args.run.fit_off;
+    let grown = args.run.grown;
     args.run = if state == GovState::Throttle {
         let on_gpu = !args.cpu_only && (args.fit || args.ngl > 0);
         super::local_flags::shared(&options, args.backend, on_gpu)
@@ -2768,6 +2995,7 @@ fn planned_as(
         Default::default()
     };
     args.run.slots = slots;
+    args.run.grown = grown;
     args.run.numa = local_load::numa(o.numa, nyx_core::local_sysmem::numa_nodes(), &options);
     // The engine defaults to fit on, even for unset arguments in an explicit
     // launch. Do not let it undo the Windows dedicated-budget plan.
@@ -2835,6 +3063,16 @@ fn planned_as(
         } else if b < local_profile::BATCH_DEFAULT && options.contains("--ubatch-size") {
             args.run.ubatch = Some(args.run.ubatch.map_or(b, |u| u.min(b)));
         }
+    }
+    args.run.draft_tools = args.draft.is_some() && local_spec::tools_verified(&plan, &dir);
+    if let Some(family) = &family {
+        args.run.family = super::local_flags::family_flags(
+            family,
+            &options,
+            args.ctx,
+            coding,
+            args.projector.is_some(),
+        );
     }
     // Tuned caps and gaming moved weights since the launch was sized. A game
     // needs its RAM back, so nothing is locked beside it.
