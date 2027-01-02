@@ -377,8 +377,9 @@ fn join_and(parts: &[&str]) -> String {
     }
 }
 
-/// App names from desktop entries (`Name=` in `*.desktop`, Linux) and Start
-/// Menu shortcuts (`*.lnk` file names, Windows), one level of subfolders deep.
+/// App names from desktop entries (`Name=` in `*.desktop`, Linux), Start
+/// Menu shortcuts (`*.lnk` file names, Windows) and app bundles (`*.app`
+/// folders, macOS), one level of subfolders deep.
 pub fn installed_names(roots: &[PathBuf]) -> Vec<String> {
     let mut names = BTreeSet::new();
     let mut stack: Vec<(PathBuf, usize)> = roots.iter().map(|r| (r.clone(), 0)).collect();
@@ -388,15 +389,17 @@ pub fn installed_names(roots: &[PathBuf]) -> Vec<String> {
         };
         for entry in read.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let kind = ext(&name);
+            // A bundle is one app; the helpers inside it are not.
+            if path.is_dir() && kind != "app" {
                 if depth < 2 {
                     stack.push((path, depth + 1));
                 }
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            match ext(&name).as_str() {
-                "lnk" => {
+            match kind.as_str() {
+                "lnk" | "app" => {
                     if let Some((head, _)) = name.rsplit_once('.') {
                         names.insert(head.trim().to_string());
                     }
@@ -683,6 +686,26 @@ mod tests {
             installed_names(std::slice::from_ref(&dir)),
             vec!["Discord", "GIMP", "Steam"]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_app_bundles_match_their_installers() {
+        let dir = std::env::temp_dir().join(format!("grokhub-mac-apps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Inkwell Studio.app/Contents/Helper.app")).unwrap();
+        std::fs::create_dir_all(dir.join("Utilities/Diskwright.app")).unwrap();
+        let installed = installed_names(std::slice::from_ref(&dir));
+        assert_eq!(installed, vec!["Diskwright", "Inkwell Studio"]);
+        let found = classify(
+            &[file("InkwellStudio-3.2-arm64.dmg", 80 * MB, 20)],
+            &BTreeSet::new(),
+            &installed,
+            NOW,
+            &mut |_| None,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].why, "Inkwell Studio is already installed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

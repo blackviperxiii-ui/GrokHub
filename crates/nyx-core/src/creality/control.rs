@@ -399,6 +399,9 @@ pub fn act(
         }
         Link::Lan { ip, ports } => (*ip, *ports),
     };
+    if matches!(action, Action::Pause) {
+        crate::print_alerts::note_own_pause(ip);
+    }
     if now.fingerprint.creality_ws {
         let mut ws = stock::Session::open(ip, ports.stock).map_err(ControlError::not_sent)?;
         same_job(&seen.telemetry, &ws.telemetry())?;
