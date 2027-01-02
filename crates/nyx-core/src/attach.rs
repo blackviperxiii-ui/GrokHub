@@ -267,10 +267,7 @@ pub fn attach_chip_of_line(line: &str) -> Option<String> {
 /// A sent message split into the words typed and the chip labels of the
 /// files attached after them. `is_image` knows the lines that stand for a
 /// picture itself; those are dropped too.
-pub fn split_attached<'a>(
-    text: &'a str,
-    is_image: impl Fn(&str) -> bool,
-) -> (&'a str, Vec<String>) {
+pub fn split_attached(text: &str, is_image: impl Fn(&str) -> bool) -> (&str, Vec<String>) {
     let mut rest = text.trim_end();
     let mut chips = Vec::new();
     while !rest.is_empty() {
