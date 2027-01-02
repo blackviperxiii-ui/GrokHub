@@ -518,6 +518,8 @@ fn landing_path(root: &Path) -> PathBuf {
 #[derive(Debug)]
 pub(crate) struct Live {
     _file: Locked,
+    /// Build caches only this tree's helper uses while it runs.
+    leases: Vec<Locked>,
 }
 
 impl Live {
@@ -531,6 +533,7 @@ impl Live {
         }
         Ok(Self {
             _file: Locked(file),
+            leases: Vec::new(),
         })
     }
 }
@@ -1829,7 +1832,9 @@ pub(crate) struct Opened {
 
 /// Gives a helper its own tree of the project `workspace` is in: a linked
 /// worktree at the project's HEAD, holding the project's tracked and
-/// untracked files as they are on disk now, and nothing that is ignored.
+/// untracked files as they are on disk now, and nothing that is ignored. In
+/// a project chat the tree then gets links to shared dependency folders and
+/// build caches, which go again before it is sealed.
 /// The tree's content is kept as the `base` commit in the store.
 ///
 /// `root` is `<config>/helper-work`. On any failure nothing is left behind.
@@ -1869,7 +1874,7 @@ pub(crate) fn open(
     }
 
     let key = new_key();
-    let live = Live::take(root, session, &key)?;
+    let mut live = Live::take(root, session, &key)?;
     let now = now_ms();
     let mut work = Work {
         tree: session_dir(root, session).join(&key),
@@ -1898,7 +1903,7 @@ pub(crate) fn open(
         merged_ms: None,
     };
     let made = put(root, session, &work).and_then(|()| {
-        fill(root, session, &project, &mut work)?;
+        live.leases = fill(root, session, &project, &mut work)?;
         work.state = WorkState::Running;
         work.updated_ms = now_ms();
         put(root, session, &work)
@@ -1921,7 +1926,12 @@ pub(crate) fn open(
 /// Makes the tree of an `Opening` record and its base commit. The landing
 /// lock is shared for as long as the project is read, so the copy is never
 /// of a half-landed project.
-fn fill(root: &Path, session: &str, project: &Project, work: &mut Work) -> Result<(), String> {
+fn fill(
+    root: &Path,
+    session: &str,
+    project: &Project,
+    work: &mut Work,
+) -> Result<Vec<Locked>, String> {
     let _landing = LandingGuard::shared(root)?;
     let store = Store::open(root)?;
     let exclude = exclude_path(root, session, &work.key);
@@ -1966,7 +1976,17 @@ fn fill(root: &Path, session: &str, project: &Project, work: &mut Work) -> Resul
         .map_err(|err| err.to_string())?;
     store.set_ref(&ref_name(&work.key, "base"), &base.commit)?;
     work.base = Some(base.commit);
-    Ok(())
+    if crate::code_guard::is_project_chat(session) {
+        return Ok(shared::share(
+            root,
+            &store,
+            session,
+            work,
+            &listing.names,
+            &listing.ignored,
+        ));
+    }
+    Ok(Vec::new())
 }
 
 /// Copies `names` from the project into a new tree, byte for byte and with
@@ -2190,7 +2210,9 @@ fn forget_tree(work: &Work) {
 /// store refs and its copy of the exclude file. The record's new state is
 /// written before this is called. True when the tree is gone.
 fn clean_up(root: &Path, session: &str, work: &Work, refs: &[&str]) -> bool {
-    let gone = trash(root, &work.tree, &work.key).is_ok();
+    let gone = shared::unshare(root, session, work)
+        .and_then(|()| trash(root, &work.tree, &work.key))
+        .is_ok();
     if gone {
         forget_tree(work);
     }
@@ -2202,6 +2224,9 @@ fn clean_up(root: &Path, session: &str, work: &Work, refs: &[&str]) -> bool {
         }
     }
     let _ = std::fs::remove_file(exclude_path(root, session, &work.key));
+    if gone {
+        shared::forget(root, session, &work.key);
+    }
     gone
 }
 
@@ -2255,6 +2280,7 @@ fn seal(root: &Path, session: &str, work: &mut Work, ended: &Ended) -> WorkState
         same(&work.tree.join(".git"), &work.pointer) && same(&work.admin.join("HEAD"), &work.head);
 
     let snapped = (|| {
+        shared::unshare(root, session, work).map_err(SealError::Failed)?;
         let store = Store::open(root).map_err(SealError::Failed)?;
         let base = work
             .base
@@ -3088,8 +3114,8 @@ fn seal_again(
 ) -> Option<WorkState> {
     let held = |why: Held| Some(WorkState::Held { why });
     let exclude = exclude_path(root, session, &work.key);
-    let snapped = store
-        .entries(base)
+    let snapped = shared::unshare(root, session, work)
+        .and_then(|()| store.entries(base))
         .map_err(SealError::Failed)
         .and_then(|(known, base_bytes)| {
             store.snap(
@@ -4111,6 +4137,7 @@ fn tidy_harness(root: &Path) {
             }
         }
     }
+    shared::tidy(root);
     let store_dir = harness.join("store.git");
     if !store_dir.join("HEAD").is_file() {
         return;
@@ -9643,3 +9670,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[path = "work_shared.rs"]
+mod shared;

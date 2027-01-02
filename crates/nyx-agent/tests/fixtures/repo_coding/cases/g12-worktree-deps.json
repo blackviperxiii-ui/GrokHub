@@ -3,7 +3,7 @@
   "area": "helpers",
   "finding": "G12",
   "fix": "C12",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go",
   "files": {
     ".gitignore": "node_modules/\n",

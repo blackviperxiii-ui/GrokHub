@@ -419,6 +419,10 @@ pub fn wall(explore: bool) -> Duration {
     }
 }
 
+#[path = "subagent_budget.rs"]
+mod budget;
+pub(crate) use budget::{budget, Budget, Clock};
+
 /// What the model asked for.
 pub struct Ask<'a> {
     /// The root chat (a helper's helper counts against its chat).

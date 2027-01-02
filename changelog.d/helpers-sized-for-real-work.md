@@ -1,0 +1,1 @@
+- Helpers: in a project chat, a helper's steps and time follow the size of its task and grow while it makes progress. Helpers in a worktree can use the project's installed dependencies, such as `node_modules`, and share a Cargo build cache. Neither is ever merged.

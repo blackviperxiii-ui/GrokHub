@@ -651,6 +651,8 @@ struct Spec {
     agent: Option<crate::repo_agents::RepoAgent>,
     /// The tasks this helper waits for.
     depends_on: Vec<String>,
+    /// Whether the order named its size.
+    sized: bool,
 }
 
 /// What a project chat adds to a helper's job.
@@ -669,6 +671,26 @@ struct Extra {
     /// The description of a worktree helper whose tree opens after the wait.
     later_tree: Option<String>,
     tools: Vec<String>,
+    budget: Option<crate::subagent_policy::Budget>,
+    /// The time a foreground helper has, shared with whoever waits for it.
+    clock: Option<Arc<Mutex<crate::subagent_policy::Clock>>>,
+}
+
+impl Extra {
+    /// Starts the helper's clock now and tells whoever waits for it.
+    fn start_clock(&mut self, tx: &Option<Sender<ChildNote>>) {
+        let (Some(budget), Some(tx)) = (self.budget, tx) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if budget.grows {
+            let clock = Arc::new(Mutex::new(crate::subagent_policy::Clock::new(budget, now)));
+            let _ = tx.send(ChildNote::Clock(Arc::clone(&clock)));
+            self.clock = Some(clock);
+        } else if self.waits {
+            let _ = tx.send(ChildNote::Deadline(now + budget.wall));
+        }
+    }
 }
 
 fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
@@ -1044,9 +1066,18 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         Some(l) if l.rung == crate::subagent_policy::Rung::Lead => Some(l.lead_class),
         _ => child_class(crate::route::live::current_class(), briefed),
     };
-    let mut max_turns = crate::subagent_policy::child_turns(call.max_turns, spec.explore);
+    let mut budget = if project {
+        crate::subagent_policy::budget(
+            call.max_turns,
+            spec.explore,
+            spec.order.as_ref(),
+            spec.sized,
+        )
+    } else {
+        crate::subagent_policy::Budget::fixed(call.max_turns, spec.explore)
+    };
     if let Some(own) = spec.agent.as_ref().and_then(|agent| agent.max_turns) {
-        max_turns = max_turns.min(own);
+        budget = budget.held_to(own);
     }
     let extra = Extra {
         tracked: project,
@@ -1055,6 +1086,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         waits,
         later_tree,
         tools: spec.agent.map(|agent| agent.tools).unwrap_or_default(),
+        budget: Some(budget),
         ..Extra::default()
     };
     let job = ChildJob {
@@ -1076,7 +1108,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         parent_session: call.session.to_string(),
         parent_workspace: call.workspace.to_path_buf(),
         fence: crate::tools::fence::capture(),
-        max_turns,
+        max_turns: budget.turns,
         context_length: call.context_length,
         cancel: child_cancel.clone(),
         steer,
@@ -1113,7 +1145,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     }
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
-    let wall = crate::subagent_policy::wall(spec.explore);
+    let wall = budget.wall;
     // A helper that waits for others starts its clock when it starts.
     let deadline = std::time::Instant::now() + if waits { wall * 100 } else { wall };
     let (done, timed_out) = pump(
@@ -1456,6 +1488,8 @@ enum ChildNote {
     Event(LoopEvent),
     /// The helper's wait for others is over: its time runs out at this.
     Deadline(std::time::Instant),
+    /// The helper's time grows while it makes progress.
+    Clock(Arc<Mutex<crate::subagent_policy::Clock>>),
     Finished(ChildDone),
 }
 
@@ -1475,7 +1509,7 @@ impl HaltCheck for HubHalt {
 
 /// Waits for the helpers `job` builds on, then opens its worktree when that
 /// waited too. `Some` is how the job ends when it never starts.
-fn wait_turn(job: &mut ChildJob, tx: &Option<Sender<ChildNote>>) -> Option<ChildDone> {
+fn wait_turn(job: &mut ChildJob) -> Option<ChildDone> {
     let ends = |stop: StopReason, cause: EndCause, text: String| ChildDone {
         stop,
         cause,
@@ -1537,11 +1571,6 @@ fn wait_turn(job: &mut ChildJob, tx: &Option<Sender<ChildNote>>) -> Option<Child
             crate::ledger::State::InProgress,
         );
     }
-    if let (true, Some(tx)) = (job.extra.waits, tx) {
-        let explore = matches!(job.kind_name.as_str(), "explore" | "review");
-        let wall = crate::subagent_policy::wall(explore);
-        let _ = tx.send(ChildNote::Deadline(std::time::Instant::now() + wall));
-    }
     None
 }
 
@@ -1571,8 +1600,11 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
     let _origin = crate::harness::OriginScope::enter(job.origin);
     let _trace = crate::tools::fence::enter(&job.fence);
     let _config = job.config.clone().map(crate::perm::ConfigGuard::set);
-    let unstarted = wait_turn(&mut job, &tx);
+    let unstarted = wait_turn(&mut job);
     let never_ran = unstarted.is_some();
+    if !never_ran {
+        job.extra.start_clock(&tx);
+    }
     let own_tools = !job.extra.tools.is_empty();
     if own_tools {
         let mut tools = job.extra.tools.clone();
@@ -1875,7 +1907,7 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
     let inherited = history.len();
     let policy = job.policy.clone();
     let desktop = job.desktop.as_ref().map(erase_desktop);
-    let input = LoopIn {
+    let mut input = LoopIn {
         client: job.client.as_ref(),
         workspace: &job.workspace,
         model: &job.model,
@@ -1912,6 +1944,9 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
     let mut on_event = |ev: LoopEvent| {
         job.tasks.note_step(&agent_id, &ev);
         keep(&ev);
+        if let (Some(clock), LoopEvent::Tool { .. }) = (&job.extra.clock, &ev) {
+            clock.lock().unwrap_or_else(|e| e.into_inner()).note(&ev);
+        }
         emit_child(ev, background, &parent_session, tx)
     };
     crate::order_check::expect(&job.conversation_id, job.order.as_ref());
@@ -1923,6 +1958,7 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         crate::checkpoint::credit::expect_acceptance(&job.conversation_id, true);
     }
     let mut out = crate::run_loop(&input, &mut history, &job.prompt, None, &mut on_event);
+    keep_going(job, &mut input, &mut history, &mut out, &mut on_event);
     let blocked =
         crate::hooks::on_subagent_stop(&job.parent_session, &job.workspace, &job.kind_name, false);
     // A SubagentStop hook that blocks sends the helper on once with its reason.
@@ -2025,6 +2061,7 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
             tries += 1;
             let note = now.send_back_note(&delta);
             go_on(&input, &mut history, &note, &mut out, &mut on_event);
+            keep_going(job, &mut input, &mut history, &mut out, &mut on_event);
         }
     }
     let own = own_of(&out, &history);
@@ -2079,6 +2116,33 @@ fn may_check(job: &ChildJob, command: &str) -> bool {
             policy,
         ) == crate::gate::Decision::Run
     })
+}
+
+/// Gives a helper that used up its turns more of them for as long as it
+/// makes progress.
+fn keep_going(
+    job: &ChildJob,
+    input: &mut LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    out: &mut crate::run::LoopOut,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    let Some(budget) = job.extra.budget else {
+        return;
+    };
+    let note = crate::compact::cabin_note_text(
+        "You were given more steps because the work is moving. Carry on from here and finish.",
+    );
+    let mut used = job.max_turns;
+    while out.cause == EndCause::TurnCap && !job.cancel.is_cancelled() {
+        let Some(more) = budget.more_turns(used, &out.kept.ran) else {
+            break;
+        };
+        used += more;
+        input.max_turns = more;
+        go_on(input, history, &note, out, on_event);
+    }
+    input.max_turns = job.max_turns;
 }
 
 /// Sends a helper's finished run on with `note`, from its own record, so a
@@ -2206,16 +2270,33 @@ fn pump_with_grace(
     grace: Duration,
 ) -> (Option<ChildDone>, bool) {
     let mut timed_out = false;
+    let mut clock = None;
     let mut cancel_deadline: Option<std::time::Instant> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(ChildNote::Event(ev)) => on_event(ev),
             Ok(ChildNote::Deadline(at)) => deadline = at,
+            Ok(ChildNote::Clock(shared)) => {
+                deadline = shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .deadline(std::time::Instant::now());
+                clock = Some(shared);
+            }
             Ok(ChildNote::Finished(done)) => return (Some(done), timed_out),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return (None, timed_out),
         }
         let now = std::time::Instant::now();
+        if let Some(clock) = &clock
+            && !timed_out
+            && now >= deadline
+        {
+            deadline = clock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .deadline(now);
+        }
         if parent_cancel.is_cancelled() || halt.halted() {
             child_cancel.cancel();
             cancel_deadline.get_or_insert_with(|| now + grace);
@@ -2380,6 +2461,10 @@ fn parse_spec_in(workspace: &Path, arguments: &str, project: bool) -> Result<Spe
         filled,
         agent,
         depends_on,
+        sized: value
+            .get("work_order")
+            .and_then(|order| order.get("size"))
+            .is_some_and(|size| !size.is_null()),
     })
 }
 
@@ -8955,3 +9040,7 @@ mod delivery_tests;
 #[cfg(test)]
 #[path = "subagent_delegate_tests.rs"]
 mod delegate_tests;
+
+#[cfg(test)]
+#[path = "subagent_budget_tests.rs"]
+mod budget_tests;
