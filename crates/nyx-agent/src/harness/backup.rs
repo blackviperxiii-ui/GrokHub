@@ -130,16 +130,33 @@ pub fn is_auto_backup_covered(class: HardClass) -> bool {
 
 /// Refines backup strategy by inspecting the command text for OS actions.
 pub fn backup_strategy_for(class: HardClass, arguments: &str) -> BackupStrategy {
+    if class == HardClass::Delete && deletes_registry_key(arguments) {
+        return BackupStrategy::RegistryExport;
+    }
     if matches!(
         class,
         HardClass::SystemAdmin | HardClass::IrreversibleOs | HardClass::FlaggedDriver
     ) {
         let lower = arguments.to_ascii_lowercase();
+        if class == HardClass::IrreversibleOs
+            && super::hard::command_arg(arguments)
+                .is_some_and(|c| !super::hard::os_changes(&c).kinds.is_empty())
+        {
+            return BackupStrategy::RestorePoint;
+        }
         if extract_registry_key(arguments).is_some()
             || lower.contains("reg add")
             || lower.contains("reg delete")
             || lower.contains("reg import")
-            || lower.contains("set-itemproperty")
+            || [
+                "set-itemproperty",
+                "new-itemproperty",
+                "remove-itemproperty",
+                "rename-itemproperty",
+                "clear-itemproperty",
+            ]
+            .iter()
+            .any(|v| lower.contains(v))
         {
             return BackupStrategy::RegistryExport;
         }
@@ -164,6 +181,37 @@ pub fn backup_strategy_for(class: HardClass, arguments: &str) -> BackupStrategy 
         }
     }
     backup_strategy(class)
+}
+
+/// The app's own delete tools, which record their undo in the change ledger.
+fn keeps_own_undo(tool: &str) -> bool {
+    matches!(
+        crate::self_manage::self_tool(tool).unwrap_or(tool),
+        "skill_delete"
+            | "connection_remove"
+            | "automation_delete"
+            | "scheduler_delete"
+            | "connection_delete"
+    )
+}
+
+/// [`backup_strategy_for`] that also knows the tool.
+pub(crate) fn backup_strategy_of(class: HardClass, tool: &str, arguments: &str) -> BackupStrategy {
+    if class == HardClass::Delete && keeps_own_undo(tool) {
+        return BackupStrategy::ChangeLedgerRecord;
+    }
+    backup_strategy_for(class, arguments)
+}
+
+/// A shell delete of a registry key and of no file.
+fn deletes_registry_key(arguments: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return false;
+    };
+    let Some(cmd) = parsed.get("command").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    extract_registry_key(arguments).is_some() && targets::only_registry(cmd)
 }
 
 /// Whether raw disk/partition/bootloader/secure-erasure commands lack a local
@@ -210,6 +258,17 @@ pub struct GitBackup {
     pub backup_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_rel: Option<String>,
+    /// Deleted local branches. Undo makes them again and leaves the checked
+    /// out branch and the working files alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_branches: Vec<DeletedBranch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedBranch {
+    pub name: String,
+    pub oid: String,
+    pub backup_ref: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +279,9 @@ pub struct RegistryBackup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub bytes: u64,
+    /// Other keys the same `.reg` file changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<RegistryBackup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +334,21 @@ pub struct BackupManifest {
     pub verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_ms: Option<u64>,
+    /// Some of what the action changed could not be named beforehand, so
+    /// this backup does not hold it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+impl BackupManifest {
+    /// Whether Undo has anything to put back. A restore point and a driver
+    /// list are records only.
+    pub fn restorable(&self) -> bool {
+        !self.entries.is_empty()
+            || self.git_backup.is_some()
+            || self.registry_backup.is_some()
+            || self.service_backup.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -928,6 +1005,7 @@ fn snapshot_paths_at(
         total_bytes,
         verified: true,
         restored_ms: None,
+        partial: false,
     };
     write_manifest(&dir, &manifest)?;
     Ok(manifest)
@@ -1083,6 +1161,7 @@ pub fn snapshot_git_ref(
             branch_name: branch_out,
             backup_ref,
             patch_rel,
+            deleted_branches: Vec::new(),
         }),
         registry_backup: None,
         service_backup: None,
@@ -1092,17 +1171,29 @@ pub fn snapshot_git_ref(
         total_bytes,
         verified: true,
         restored_ms: None,
+        partial: false,
     };
     write_manifest(&dir, &manifest)?;
     Ok(manifest)
 }
 
 fn normalize_registry_key(raw: &str) -> Result<String, String> {
-    let trimmed = raw
-        .trim()
-        .trim_matches(|c| matches!(c, '"' | '\''))
-        .trim_start_matches("Registry::");
-    let normalized = trimmed.replace('/', "\\");
+    let mut trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\''));
+    for prefix in ["microsoft.powershell.core\\", "registry::"] {
+        if trimmed
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
+            trimmed = &trimmed[prefix.len()..];
+        }
+    }
+    let mut normalized = trimmed.replace('/', "\\");
+    // PowerShell writes a hive as a drive: `HKLM:\Software`.
+    if let Some((hive, rest)) = normalized.split_once(":\\") {
+        if !hive.contains('\\') {
+            normalized = format!("{hive}\\{rest}");
+        }
+    }
     let upper = normalized.to_ascii_uppercase();
     let ok = [
         "HKCU\\",
@@ -1132,13 +1223,126 @@ pub fn extract_registry_key(arguments: &str) -> Option<String> {
         .or_else(|| parsed.get("text"))
         .and_then(|v| v.as_str())
         .unwrap_or(arguments);
-    for raw in split_shell_words(text) {
-        let tok = raw.trim_matches(|c| matches!(c, '"' | '\'' | ';' | ','));
-        if let Ok(key) = normalize_registry_key(tok) {
-            return Some(key);
+    let words = split_shell_words(text);
+    let key_of = |raw: &str| {
+        let mut tok = raw.trim_matches(|c| matches!(c, '"' | '\'' | ';' | ',' | '(' | ')'));
+        // `-Path:HKLM:\x`
+        if tok.starts_with('-') {
+            tok = tok.split_once([':', '=']).map_or("", |(_, v)| v);
+        }
+        normalize_registry_key(tok).ok()
+    };
+    // The key a later part changes wins over one an earlier part only reads.
+    let writes = |w: &str| {
+        let w = w.to_ascii_lowercase();
+        (w.ends_with("-itemproperty") || w.ends_with("-item"))
+            && !w.starts_with("get-")
+            && !w.starts_with("test-")
+    };
+    let from = words.iter().position(|w| writes(w)).unwrap_or(0);
+    words[from..]
+        .iter()
+        .chain(&words[..from])
+        .find_map(|w| key_of(w))
+}
+
+/// The keys a `reg import <file>` changes, outermost only.
+fn reg_import_keys(arguments: &str, workspace: Option<&Path>) -> Vec<String> {
+    let parsed: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+    let Some(cmd) = parsed.get("command").and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
+    let words = split_shell_words(cmd);
+    let file = words.windows(3).find_map(|w| {
+        let head = w[0]
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        (matches!(head.as_str(), "reg" | "reg.exe") && w[1].eq_ignore_ascii_case("import"))
+            .then(|| w[2].trim_end_matches(';'))
+    });
+    let Some(file) = file else {
+        return Vec::new();
+    };
+    let dir = run_folder(&parsed, workspace);
+    let path = resolve_path(file, dir.as_deref());
+    if !path.is_absolute() || fs::metadata(&path).map_or(true, |m| m.len() > 16 * 1024 * 1024) {
+        return Vec::new();
+    }
+    fs::read(&path)
+        .map(|bytes| reg_file_keys(&bytes))
+        .unwrap_or_default()
+}
+
+/// The keys named in a `.reg` file, which `reg export` writes as UTF-16.
+fn reg_file_keys(bytes: &[u8]) -> Vec<String> {
+    let text = match bytes {
+        [0xff, 0xfe, rest @ ..] => String::from_utf16_lossy(
+            &rest
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect::<Vec<_>>(),
+        ),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    let mut keys: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix('[')?.strip_suffix(']'))
+        .filter_map(|k| normalize_registry_key(k.strip_prefix('-').unwrap_or(k)).ok())
+        .collect();
+    keys.sort_by_key(|k| k.to_lowercase());
+    let mut out: Vec<String> = Vec::new();
+    for key in keys {
+        let lower = key.to_lowercase();
+        let inside = out.iter().any(|o| {
+            let o = o.to_lowercase();
+            lower == o || lower.starts_with(&format!("{o}\\"))
+        });
+        if !inside {
+            out.push(key);
         }
     }
-    None
+    out
+}
+
+fn snapshot_registry_keys(
+    config_dir: &Path,
+    keys: &[String],
+    class: HardClass,
+    tool: &str,
+    summary: &str,
+) -> Result<BackupManifest, String> {
+    let (first, rest) = keys
+        .split_first()
+        .ok_or_else(|| format!("{summary}: registry key required for export"))?;
+    let mut manifest = snapshot_registry(config_dir, first, class, tool, summary)?;
+    if rest.is_empty() {
+        return Ok(manifest);
+    }
+    let dir = backup_dir(config_dir, &manifest.action_id)?;
+    for (n, key) in rest.iter().enumerate() {
+        let reg_rel = format!("registry-export-{}.reg", n + 2);
+        let (existed, sha256, bytes) =
+            export_registry_key(key, &dir.join(PAYLOAD_DIR).join(&reg_rel)).inspect_err(|_| {
+                let _ = fs::remove_dir_all(&dir);
+            })?;
+        manifest.total_bytes += bytes;
+        if let Some(reg) = manifest.registry_backup.as_mut() {
+            reg.also.push(RegistryBackup {
+                key: key.clone(),
+                reg_rel,
+                existed,
+                sha256,
+                bytes,
+                also: Vec::new(),
+            });
+        }
+    }
+    write_manifest(&dir, &manifest)?;
+    Ok(manifest)
 }
 
 /// Exports a Windows registry key via `reg export` and SHA-256 verifies the dump.
@@ -1159,7 +1363,10 @@ pub fn snapshot_registry(
     let reg_rel = "registry-export.reg".to_string();
     let reg_path = payload_dir.join(&reg_rel);
 
-    let (existed, sha256, total_bytes) = export_registry_key(&key, &reg_path)?;
+    let (existed, sha256, total_bytes) =
+        export_registry_key(&key, &reg_path).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&dir);
+        })?;
     let manifest = BackupManifest {
         action_id,
         created_ms: now_ms(),
@@ -1177,6 +1384,7 @@ pub fn snapshot_registry(
             existed,
             sha256,
             bytes: total_bytes,
+            also: Vec::new(),
         }),
         service_backup: None,
         driver_backup: None,
@@ -1185,15 +1393,39 @@ pub fn snapshot_registry(
         total_bytes,
         verified: true,
         restored_ms: None,
+        partial: false,
     };
     write_manifest(&dir, &manifest)?;
     Ok(manifest)
 }
 
+/// Whether `key`, which could not be read, is missing: the nearest parent
+/// that can be read does not list the next key down. `query` gives what
+/// `reg query` prints for a key it can read, in any language.
 #[cfg(any(windows, test))]
-fn is_reg_not_found(stderr: &[u8]) -> bool {
-    let msg = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    msg.contains("unable to find") || msg.contains("cannot find") || msg.contains("not found")
+fn reg_key_missing(key: &str, query: &dyn Fn(&str) -> Option<String>) -> bool {
+    let mut child = key.trim_end_matches('\\');
+    while let Some((parent, leaf)) = child.rsplit_once('\\') {
+        // `reg query` prints other alphabets in the console's code page.
+        if !leaf.is_ascii() {
+            return false;
+        }
+        if let Some(listing) = query(parent) {
+            let depth = parent.matches('\\').count() + 1;
+            let leaf = leaf.to_lowercase();
+            return !listing.lines().any(|line| {
+                let line = line.trim();
+                line.to_ascii_uppercase().starts_with("HKEY_")
+                    && line.matches('\\').count() == depth
+                    && line
+                        .rsplit('\\')
+                        .next()
+                        .is_some_and(|l| l.to_lowercase() == leaf)
+            });
+        }
+        child = parent;
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -1205,7 +1437,17 @@ fn export_registry_key(key: &str, reg_path: &Path) -> Result<(bool, Option<Strin
     )
     .map_err(|e| format!("reg query {key} failed: {e}"))?;
     if !q.status.success() {
-        if is_reg_not_found(&q.stderr) {
+        let query = |k: &str| {
+            output_whole(
+                nyx_core::proc_util::command("reg").args(["query", k]),
+                SNAPSHOT_TIMEOUT,
+                SNAPSHOT_CAP,
+            )
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        if reg_key_missing(key, &query) {
             return Ok((false, None, 0));
         }
         return Err(format!(
@@ -1350,6 +1592,7 @@ pub fn snapshot_service(
         total_bytes: 0,
         verified: true,
         restored_ms: None,
+        partial: false,
     };
     write_manifest(&dir, &manifest)?;
     Ok(manifest)
@@ -1425,6 +1668,7 @@ pub fn snapshot_drivers(
         total_bytes: bytes,
         verified: true,
         restored_ms: None,
+        partial: false,
     };
     write_manifest(&dir, &manifest)?;
     Ok(manifest)
@@ -1486,6 +1730,7 @@ pub fn snapshot_restore_point(
         total_bytes: 0,
         verified: true,
         restored_ms: None,
+        partial: false,
     };
     write_manifest(&dir, &manifest)?;
     Ok(manifest)
@@ -1572,13 +1817,8 @@ pub fn extract_action_targets(
         return targets;
     }
     // A command's own paths start at the folder it runs in.
-    let run_in = parsed
-        .get("working_directory")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| resolve_path(dir, workspace));
-    let run_in = run_in.as_deref().or(workspace);
+    let run_in = run_folder(&parsed, workspace);
+    let run_in = run_in.as_deref();
 
     for key in ["path", "file_path", "target_path", "target"] {
         if let Some(raw) = parsed.get(key).and_then(|v| v.as_str()) {
@@ -1599,10 +1839,18 @@ pub fn extract_action_targets(
         .or_else(|| parsed.get("text"))
         .and_then(|v| v.as_str())
     {
+        if class == HardClass::Delete {
+            for path in targets::read(cmd, run_in).paths {
+                if !targets.contains(&path) {
+                    targets.push(path);
+                }
+            }
+            return targets;
+        }
         for raw in super::hard::delete_targets(cmd) {
             push_resolved_target(&mut targets, &raw, run_in);
         }
-        // Fallback token scan for `Remove-Item`, `del`, `rmdir`, `unlink`, config file edits.
+        // Fallback token scan for config file edits.
         for tok in split_shell_words(cmd) {
             let clean = tok.trim_matches(|c| matches!(c, '"' | '\'' | ';' | ','));
             if clean.is_empty() || clean.starts_with('-') || clean.starts_with('/') && cfg!(windows)
@@ -1638,24 +1886,23 @@ pub fn extract_action_targets(
                     targets.push(p);
                 }
             }
-            if tool == "scheduler_delete" {
-                if let Some(name) = parsed
-                    .get("id")
-                    .or_else(|| parsed.get("name"))
-                    .and_then(|v| v.as_str())
-                {
-                    let p = config_dir.join("routines").join(name);
-                    if p.exists() && !targets.contains(&p) {
-                        targets.push(p);
-                    }
-                }
-            }
         }
         _ => {}
     }
 
     targets.retain(|t| !whole_tree(t));
     targets
+}
+
+/// The folder a command runs in.
+fn run_folder(parsed: &serde_json::Value, workspace: Option<&Path>) -> Option<PathBuf> {
+    parsed
+        .get("working_directory")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| resolve_path(dir, workspace))
+        .or_else(|| workspace.map(Path::to_path_buf))
 }
 
 /// A disk root, the home folder or a folder above it: a copy of it would
@@ -1703,11 +1950,7 @@ pub(crate) fn normalize_windows_drive_path(raw: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string());
     let bytes = without_url.as_bytes();
     // `/C:/…` or `/c:\…` — slash, drive letter, colon.
-    if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-    {
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
         without_url[1..].to_string()
     } else {
         without_url
@@ -1721,7 +1964,8 @@ fn percent_decode_path(raw: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            && let Ok(b) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
         {
             out.push(b);
             i += 3;
@@ -1807,7 +2051,7 @@ pub fn prepare_tool_backup(
         ));
     }
     let summary = summarize_tool_action(class, tool, arguments);
-    let strategy = backup_strategy_for(class, arguments);
+    let strategy = backup_strategy_of(class, tool, arguments);
     match strategy {
         BackupStrategy::GitRefCheckpoint => {
             let repo = workspace
@@ -1819,9 +2063,13 @@ pub fn prepare_tool_backup(
             snapshot_git_ref(config_dir, &repo, class, tool, &summary)
         }
         BackupStrategy::RegistryExport => {
-            let key = extract_registry_key(arguments)
-                .ok_or_else(|| format!("{summary}: registry key required for export"))?;
-            snapshot_registry(config_dir, &key, class, tool, &summary)
+            let mut keys = reg_import_keys(arguments, workspace);
+            if keys.is_empty() {
+                keys.extend(extract_registry_key(arguments));
+            }
+            // A key that can't be named or read leaves the restore point.
+            snapshot_registry_keys(config_dir, &keys, class, tool, &summary)
+                .or_else(|_| snapshot_restore_point(config_dir, &summary, class, tool, &summary))
         }
         BackupStrategy::ServiceSnapshot => {
             if let Some(svc) = extract_service_name(arguments) {
@@ -1834,18 +2082,24 @@ pub fn prepare_tool_backup(
         BackupStrategy::RestorePoint => {
             snapshot_restore_point(config_dir, &summary, class, tool, &summary)
         }
+        BackupStrategy::ChangeLedgerRecord if class == HardClass::Delete => snapshot_paths_at(
+            config_dir,
+            class,
+            strategy,
+            tool,
+            &summary,
+            workspace,
+            &[],
+            None,
+            now_ms(),
+        ),
+        BackupStrategy::FileSnapshot if class == HardClass::Delete => {
+            prepare_delete_backup(config_dir, workspace, tool, arguments, &summary)
+        }
         BackupStrategy::FileSnapshot
         | BackupStrategy::ChangeLedgerRecord
         | BackupStrategy::BackgroundJobCancel => {
             let targets = extract_action_targets(class, tool, arguments, workspace, config_dir);
-            if strategy == BackupStrategy::FileSnapshot
-                && class == HardClass::Delete
-                && targets.is_empty()
-            {
-                return Err(format!(
-                    "{summary}: no concrete delete target could be resolved for backup"
-                ));
-            }
             let meta = if class == HardClass::RunsLater {
                 Some(arguments.to_string())
             } else {
@@ -1858,6 +2112,151 @@ pub fn prepare_tool_backup(
             BackupStrategy::Uncoverable.as_str()
         )),
     }
+}
+
+/// The backup before a delete. Only what is there now is kept, so Undo
+/// never removes a file made later. A command whose targets can't all be
+/// named still runs, behind the workspace checkpoint, and is marked partial.
+fn prepare_delete_backup(
+    config_dir: &Path,
+    workspace: Option<&Path>,
+    tool: &str,
+    arguments: &str,
+    summary: &str,
+) -> Result<BackupManifest, String> {
+    let class = HardClass::Delete;
+    let parsed: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+    let unresolved =
+        || format!("{summary}: no concrete delete target could be resolved for backup");
+    let keepable = |p: &PathBuf| {
+        fs::symlink_metadata(p)
+            .is_ok_and(|m| m.is_file() || m.is_dir() || m.file_type().is_symlink())
+    };
+    let mut targets = extract_action_targets(class, tool, arguments, workspace, config_dir);
+    let command = parsed
+        .get("command")
+        .or_else(|| parsed.get("text"))
+        .and_then(|v| v.as_str());
+    let mut partial = false;
+    let mut branches = Vec::new();
+    if is_typed_delete_tool(tool) {
+        // The harness deletes these itself.
+        if targets.is_empty() {
+            return Err(unresolved());
+        }
+        targets.retain(keepable);
+    } else if crate::tools::file_ops::is_file_change(tool) {
+        if targets.is_empty() {
+            return Err(unresolved());
+        }
+        // A patch that deletes one file may add another.
+        let mut added = Vec::new();
+        for (raw, leaves) in crate::tools::file_ops::changes(tool, &parsed) {
+            if leaves == crate::tools::file_ops::Leaves::File {
+                push_resolved_target(&mut added, &raw, workspace);
+            }
+        }
+        targets.retain(|t| keepable(t) || added.contains(t));
+    } else if let Some(cmd) = command {
+        let found = targets::read(cmd, run_folder(&parsed, workspace).as_deref());
+        if found.whole && found.paths.is_empty() {
+            return Err(unresolved());
+        }
+        partial = found.partial || found.whole || !found.seen;
+        branches = found.branches;
+        targets = targets::outermost(targets.into_iter().filter(keepable).collect());
+    } else {
+        if targets.is_empty() {
+            return Err(unresolved());
+        }
+        targets.retain(keepable);
+    }
+
+    let mut manifest = snapshot_paths(config_dir, class, tool, summary, workspace, &targets, None)?;
+    if !branches.is_empty() {
+        let (git, missed) = save_branches(&branches)?;
+        partial |= missed;
+        if git.is_some() && manifest.entries.is_empty() {
+            manifest.strategy = BackupStrategy::GitRefCheckpoint;
+        }
+        manifest.git_backup = git;
+    }
+    if partial || manifest.git_backup.is_some() {
+        manifest.partial = partial;
+        write_manifest(&backup_dir(config_dir, &manifest.action_id)?, &manifest)?;
+    }
+    Ok(manifest)
+}
+
+/// Keeps the tip of each local branch about to be deleted. The flag is true
+/// when one could not be kept.
+fn save_branches(branches: &[(PathBuf, String)]) -> Result<(Option<GitBackup>, bool), String> {
+    let mut repo: Option<PathBuf> = None;
+    let mut saved = Vec::new();
+    let mut missed = false;
+    let id = new_action_id();
+    for (n, (dir, name)) in branches.iter().enumerate() {
+        let Some(top) = git_top_level(dir) else {
+            missed = true;
+            continue;
+        };
+        if repo.get_or_insert_with(|| top.clone()) != &top {
+            missed = true;
+            continue;
+        }
+        let full = format!("refs/heads/{name}");
+        let tip = git_within(
+            &top,
+            &["rev-parse", "--verify", "--quiet", &full],
+            SNAPSHOT_TIMEOUT,
+        )?;
+        let oid = tip.stdout.trim().to_string();
+        if !tip.success || oid.is_empty() {
+            // git refuses to delete a branch that isn't there.
+            continue;
+        }
+        let backup_ref = format!("refs/loadout-backups/{id}-{n}");
+        let out = git_within(&top, &["update-ref", &backup_ref, &oid], SNAPSHOT_TIMEOUT)?;
+        if !out.success {
+            return Err(format!(
+                "git update-ref {backup_ref} failed: {}",
+                out.stderr.trim()
+            ));
+        }
+        saved.push(DeletedBranch {
+            name: name.clone(),
+            oid,
+            backup_ref,
+        });
+    }
+    let (Some(repo), Some(first)) = (repo, saved.first().cloned()) else {
+        return Ok((None, missed));
+    };
+    Ok((
+        Some(GitBackup {
+            repo_root: repo.to_string_lossy().to_string(),
+            head_oid: first.oid,
+            branch_name: Some(first.name),
+            backup_ref: first.backup_ref,
+            patch_rel: None,
+            deleted_branches: saved,
+        }),
+        missed,
+    ))
+}
+
+/// Whether a failed step is put back on its own. A failed merge changed
+/// nothing or keeps its own journal. In a chain of commands a later one may
+/// be what failed, so the backup stays for Undo.
+pub(crate) fn rolls_back(manifest: &BackupManifest, arguments: &str) -> bool {
+    if !manifest.restorable() || manifest.git_backup.is_some() {
+        return false;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+    parsed
+        .get("command")
+        .and_then(|v| v.as_str())
+        .is_none_or(|cmd| targets::count(cmd) <= 1)
 }
 
 fn summarize_tool_action(class: HardClass, tool: &str, arguments: &str) -> String {
@@ -2051,6 +2450,9 @@ pub fn undo_backup(
     _ask: UndoAsk,
 ) -> Result<UndoBackupResult, String> {
     let manifest = load_backup(config_dir, action_id)?;
+    if !manifest.restorable() {
+        return Err(format!("{}: nothing to restore", manifest.summary));
+    }
     let kept = keep_before_git_undo(config_dir, &manifest)?;
     let mut undone = undo_manifest_inner(config_dir, action_id)?;
     if let Some(kept) = kept {
@@ -2070,6 +2472,9 @@ fn keep_before_git_undo(
     let Some(git) = &manifest.git_backup else {
         return Ok(None);
     };
+    if !git.deleted_branches.is_empty() {
+        return Ok(None);
+    }
     let repo = Path::new(&git.repo_root);
     let what = manifest.summary.strip_prefix(BEFORE_UNDO);
     let what = what.unwrap_or(&manifest.summary);
@@ -2156,8 +2561,11 @@ fn restore_manifest_registry(config_dir: &Path, manifest: &BackupManifest) -> Re
         return Ok(());
     };
     let payload_root = backup_dir(config_dir, &manifest.action_id)?.join(PAYLOAD_DIR);
-    let reg_path = resolve_payload_path(&payload_root, &reg.reg_rel, reg.existed)?;
-    import_registry_key(reg, &reg_path)
+    for reg in std::iter::once(reg).chain(&reg.also) {
+        let reg_path = resolve_payload_path(&payload_root, &reg.reg_rel, reg.existed)?;
+        import_registry_key(reg, &reg_path)?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -2450,6 +2858,41 @@ fn restore_manifest_git(
         return Ok(None);
     };
     let repo_root = Path::new(&git.repo_root);
+    if !git.deleted_branches.is_empty() {
+        for b in &git.deleted_branches {
+            let full = format!("refs/heads/{}", b.name);
+            let now = git_within(
+                repo_root,
+                &["rev-parse", "--verify", "--quiet", &full],
+                GIT_RESTORE_TIMEOUT,
+            )?;
+            match now.stdout.trim() {
+                "" => {
+                    // An empty old value: only when the branch is still absent.
+                    let out = git_within(
+                        repo_root,
+                        &["update-ref", &full, &b.oid, ""],
+                        GIT_RESTORE_TIMEOUT,
+                    )?;
+                    if !out.success {
+                        return Err(format!(
+                            "could not restore branch {}: {}",
+                            b.name,
+                            out.stderr.trim()
+                        ));
+                    }
+                }
+                tip if tip == b.oid => {}
+                _ => {
+                    return Err(format!(
+                        "branch {} exists again with other commits; its saved tip is {}",
+                        b.name, b.oid
+                    ));
+                }
+            }
+        }
+        return Ok(Some(git.head_oid.clone()));
+    }
     let out = match git.branch_name.as_deref().filter(|b| !b.is_empty()) {
         Some(branch) => git_within(
             repo_root,
@@ -2502,6 +2945,13 @@ fn cleanup_git_backup_ref(manifest: &BackupManifest) {
             &["update-ref", "-d", &git.backup_ref],
             GIT_REF_TIMEOUT,
         );
+        for b in git.deleted_branches.iter().skip(1) {
+            let _ = git_within(
+                Path::new(&git.repo_root),
+                &["update-ref", "-d", &b.backup_ref],
+                GIT_REF_TIMEOUT,
+            );
+        }
     }
 }
 
@@ -2625,6 +3075,1472 @@ fn dir_size_bytes(path: &Path) -> u64 {
         }
     }
     sum
+}
+
+/// Reads what a shell command deletes, the way the shell will read it:
+/// variables, globs and braces expanded, `cd` followed, and only the words
+/// of the parts that delete.
+mod targets {
+    use super::{has_windows_drive, home_dir, normalize_registry_key, resolve_path, whole_tree};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// Most paths one command's expansion may name.
+    const MAX_PATHS: usize = 20_000;
+    /// Most entries one `find` or recursive listing may look at.
+    const MAX_VISITS: usize = 200_000;
+
+    #[derive(Debug, Default)]
+    pub(super) struct Deletes {
+        pub paths: Vec<PathBuf>,
+        /// Local branches deleted, with the folder git runs in.
+        pub branches: Vec<(PathBuf, String)>,
+        /// Some of what goes could not be named.
+        pub partial: bool,
+        /// A disk root or the home folder was named.
+        pub whole: bool,
+        /// A delete was seen at all.
+        pub seen: bool,
+        registry: bool,
+        files: bool,
+    }
+
+    /// Whether every delete in `cmd` names a registry key.
+    pub(super) fn only_registry(cmd: &str) -> bool {
+        let found = read(cmd, None);
+        found.registry && !found.files && found.branches.is_empty()
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct Word {
+        /// As written, quotes kept.
+        raw: String,
+    }
+
+    #[derive(Debug, Default)]
+    struct Seg {
+        words: Vec<Word>,
+        /// Reads the output of the segment before it.
+        piped: bool,
+        open: usize,
+        close: usize,
+    }
+
+    fn lex(cmd: &str, posix: bool) -> Vec<Seg> {
+        let chars: Vec<char> = cmd.chars().collect();
+        let mut segs = Vec::new();
+        let mut seg = Seg::default();
+        let mut cur = String::new();
+        let mut skip_next = false;
+        let mut quote: Option<char> = None;
+        let mut depth = 0usize;
+        let mut i = 0;
+        fn flush(seg: &mut Seg, cur: &mut String, skip_next: &mut bool) {
+            if !cur.is_empty() {
+                let raw = std::mem::take(cur);
+                if !std::mem::take(skip_next) {
+                    seg.words.push(Word { raw });
+                }
+            }
+        }
+        fn end(segs: &mut Vec<Seg>, seg: &mut Seg, piped: bool) {
+            let close = seg.close;
+            let open = seg.open;
+            if seg.words.is_empty() {
+                if let Some(last) = segs.last_mut() {
+                    last.close += close;
+                }
+                *seg = Seg {
+                    piped: piped || seg.piped,
+                    open,
+                    ..Seg::default()
+                };
+                return;
+            }
+            segs.push(std::mem::replace(
+                seg,
+                Seg {
+                    piped,
+                    ..Seg::default()
+                },
+            ));
+        }
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            if let Some(q) = quote {
+                cur.push(c);
+                if q == '"' && ((posix && c == '\\') || (!posix && c == '`')) {
+                    if let Some(n) = next {
+                        cur.push(n);
+                        i += 1;
+                    }
+                } else if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if depth > 0 {
+                cur.push(c);
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    cur.push(c);
+                }
+                '\\' if posix => match next {
+                    Some('\n') => i += 1,
+                    Some(n) => {
+                        cur.push(c);
+                        cur.push(n);
+                        i += 1;
+                    }
+                    None => cur.push(c),
+                },
+                '`' if !posix && matches!(next, Some('\n' | '\r')) => {
+                    i += 1;
+                    if chars.get(i) == Some(&'\r') && chars.get(i + 1) == Some(&'\n') {
+                        i += 1;
+                    }
+                }
+                '#' if cur.is_empty() => {
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                '<' | '>' => {
+                    // The file number before it belongs to the redirection.
+                    if cur.chars().all(|d| d.is_ascii_digit()) || cur == "*" {
+                        cur.clear();
+                    }
+                    flush(&mut seg, &mut cur, &mut skip_next);
+                    while matches!(chars.get(i + 1), Some('<' | '>' | '|')) {
+                        i += 1;
+                    }
+                    if chars.get(i + 1) == Some(&'&') {
+                        i += 1;
+                    }
+                    skip_next = true;
+                }
+                '&' if next == Some('>') => {
+                    flush(&mut seg, &mut cur, &mut skip_next);
+                }
+                ';' | '\n' | '\r' | '&' | '|' => {
+                    flush(&mut seg, &mut cur, &mut skip_next);
+                    skip_next = false;
+                    let mut piped = false;
+                    if matches!(c, '&' | '|') && next == Some(c) {
+                        i += 1;
+                    } else if c == '|' {
+                        piped = true;
+                        if next == Some('&') {
+                            i += 1;
+                        }
+                    }
+                    if !(seg.words.is_empty() && seg.piped && matches!(c, '\n' | '\r')) {
+                        end(&mut segs, &mut seg, piped);
+                    }
+                }
+                '(' if cur.is_empty() && !seg.piped && (posix || seg.words.is_empty()) => {
+                    end(&mut segs, &mut seg, false);
+                    seg.open += 1;
+                }
+                '(' => {
+                    cur.push(c);
+                    depth += 1;
+                }
+                ')' => {
+                    flush(&mut seg, &mut cur, &mut skip_next);
+                    skip_next = false;
+                    seg.close += 1;
+                    end(&mut segs, &mut seg, false);
+                }
+                '{' | '}'
+                    if cur.is_empty()
+                        && (!posix
+                            || next
+                                .is_none_or(|n| n.is_whitespace() || matches!(n, ';' | ')'))) =>
+                {
+                    // `{}` of find and xargs is a word.
+                    if c == '{' && next == Some('}') {
+                        cur.push_str("{}");
+                        i += 1;
+                    } else {
+                        end(&mut segs, &mut seg, false);
+                    }
+                }
+                '}' if !posix && !cur.contains('{') => {
+                    flush(&mut seg, &mut cur, &mut skip_next);
+                    end(&mut segs, &mut seg, false);
+                }
+                c if c.is_whitespace() => {
+                    // `a, b` is one PowerShell list.
+                    if posix || !cur.ends_with(',') {
+                        flush(&mut seg, &mut cur, &mut skip_next);
+                    }
+                }
+                ',' if cur.is_empty() && !posix && !seg.words.is_empty() => {
+                    if let Some(w) = seg.words.pop() {
+                        cur = w.raw;
+                        cur.push(',');
+                    }
+                }
+                _ => cur.push(c),
+            }
+            i += 1;
+        }
+        flush(&mut seg, &mut cur, &mut skip_next);
+        end(&mut segs, &mut seg, false);
+        segs
+    }
+
+    /// A word with its quotes off and its variables as written.
+    fn plain(raw: &str) -> String {
+        raw.chars().filter(|c| !matches!(c, '"' | '\'')).collect()
+    }
+
+    fn head_of(raw: &str) -> String {
+        let w = plain(raw).to_ascii_lowercase();
+        let w = w.rsplit(['/', '\\']).next().unwrap_or(&w).to_string();
+        w.strip_suffix(".exe").map(str::to_string).unwrap_or(w)
+    }
+
+    fn looks_powershell(cmd: &str) -> bool {
+        let lower = cmd.to_ascii_lowercase();
+        cfg!(windows)
+            || lower.contains("$env:")
+            || lower.contains("${env:")
+            || [
+                "remove-item",
+                "get-childitem",
+                "set-location",
+                "push-location",
+                "get-item ",
+                "clear-recyclebin",
+            ]
+            .iter()
+            .any(|w| lower.contains(w))
+    }
+
+    struct Reader {
+        cwd: Option<PathBuf>,
+        stack: Vec<Option<PathBuf>>,
+        vars: BTreeMap<String, Option<String>>,
+        ps: bool,
+        /// An earlier part may have made files.
+        changed: bool,
+        out: Deletes,
+    }
+
+    pub(super) fn read(cmd: &str, cwd: Option<&Path>) -> Deletes {
+        let mut r = Reader {
+            cwd: cwd
+                .filter(|c| !c.as_os_str().is_empty())
+                .map(Path::to_path_buf),
+            stack: Vec::new(),
+            vars: BTreeMap::new(),
+            ps: looks_powershell(cmd),
+            changed: false,
+            out: Deletes::default(),
+        };
+        r.run(cmd, 0);
+        r.out
+    }
+
+    /// How many commands `cmd` joins.
+    pub(super) fn count(cmd: &str) -> usize {
+        lex(cmd, !looks_powershell(cmd)).len()
+    }
+
+    const DELETE_HEADS: &[&str] = &[
+        "rm",
+        "rmdir",
+        "unlink",
+        "trash",
+        "trash-put",
+        "del",
+        "erase",
+        "rd",
+        "ri",
+        "remove-item",
+        "remove-itemsafely",
+        "recycle",
+    ];
+    /// PowerShell parameters that take a value which is no path.
+    const PS_VALUE: &[&str] = &[
+        "-erroraction",
+        "-ea",
+        "-warningaction",
+        "-wa",
+        "-informationaction",
+        "-infa",
+        "-progressaction",
+        "-proga",
+        "-errorvariable",
+        "-ev",
+        "-warningvariable",
+        "-wv",
+        "-informationvariable",
+        "-iv",
+        "-outvariable",
+        "-ov",
+        "-outbuffer",
+        "-ob",
+        "-pipelinevariable",
+        "-pv",
+        "-credential",
+        "-stream",
+        "-attributes",
+        "-depth",
+    ];
+    const PS_PATH: &[&str] = &["-path", "-literalpath", "-lp", "-pspath", "-filepath"];
+
+    fn is_name(s: &str) -> bool {
+        s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    /// What a listing hands to the next part of a pipeline.
+    struct Listed {
+        paths: Vec<PathBuf>,
+        partial: bool,
+    }
+
+    impl Reader {
+        fn run(&mut self, cmd: &str, depth: u8) {
+            if depth > 4 {
+                self.out.partial = true;
+                return;
+            }
+            let segs = lex(cmd, !self.ps);
+            let mut outer: Vec<Option<PathBuf>> = Vec::new();
+            let mut listed: Option<Listed> = None;
+            for seg in &segs {
+                for _ in 0..seg.open {
+                    outer.push(self.cwd.clone());
+                }
+                let fed = if seg.piped { listed.take() } else { None };
+                listed = self.segment(&seg.words, seg.piped, fed, depth);
+                for _ in 0..seg.close {
+                    if let Some(cwd) = outer.pop() {
+                        self.cwd = cwd;
+                    }
+                }
+            }
+        }
+
+        fn segment(
+            &mut self,
+            words: &[Word],
+            piped: bool,
+            fed: Option<Listed>,
+            depth: u8,
+        ) -> Option<Listed> {
+            let mut at = 0;
+            let mut xargs = false;
+            while let Some(w) = words.get(at) {
+                let raw = w.raw.as_str();
+                // `$d = 'x'` and `$d='x'` in PowerShell.
+                if let Some(var) = raw.strip_prefix('$') {
+                    let (name, value) = match var.split_once('=') {
+                        Some((n, v)) if is_name(n) => {
+                            let v = if v.is_empty() {
+                                words.get(at + 1).map(|w| w.raw.as_str())
+                            } else {
+                                Some(v)
+                            };
+                            (Some(n), v)
+                        }
+                        _ if is_name(var) && words.get(at + 1).is_some_and(|w| w.raw == "=") => {
+                            (Some(var), words.get(at + 2).map(|w| w.raw.as_str()))
+                        }
+                        _ => (None, None),
+                    };
+                    if let Some(name) = name {
+                        let simple = words.len() <= 3;
+                        let value = value.filter(|_| simple).and_then(|v| {
+                            let first = head_of(v);
+                            if first.contains('-') && !v.starts_with(['"', '\'']) {
+                                None
+                            } else {
+                                self.expand(v)
+                            }
+                        });
+                        self.vars.insert(name.to_ascii_lowercase(), value);
+                        if simple {
+                            return None;
+                        }
+                        at += if raw.contains('=') { 1 } else { 2 };
+                        continue;
+                    }
+                }
+                if let Some((name, value)) = raw.split_once('=') {
+                    if is_name(name) && !self.ps {
+                        let value = self.expand(value);
+                        self.vars.insert(name.to_string(), value);
+                        at += 1;
+                        continue;
+                    }
+                }
+                let head = head_of(raw);
+                let skip_flags = |mut i: usize, valued: &[&str]| {
+                    while let Some(f) = words.get(i).filter(|f| f.raw.starts_with('-')) {
+                        i += if valued.contains(&f.raw.as_str()) {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                    i
+                };
+                match head.as_str() {
+                    "sudo" | "doas" | "gsudo" => {
+                        at = skip_flags(at + 1, &["-u", "-g", "-C", "-h", "-p", "-U"]);
+                    }
+                    "nohup" | "command" | "builtin" | "exec" | "time" | "pkexec" | "busybox"
+                    | "setsid" | "then" | "do" | "else" | "elif" | "if" | "while" | "until"
+                    | "!" | "call" => at += 1,
+                    "export" | "local" | "readonly" => at += 1,
+                    "env" => {
+                        at = skip_flags(at + 1, &["-u"]);
+                    }
+                    "nice" | "ionice" | "stdbuf" => {
+                        at = skip_flags(at + 1, &["-n", "-c", "-p"]);
+                    }
+                    "timeout" => at = skip_flags(at + 1, &["-s", "-k"]) + 1,
+                    "xargs" => {
+                        xargs = true;
+                        at = skip_flags(at + 1, &["-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a"]);
+                    }
+                    "bash" | "sh" | "zsh" | "dash" | "ksh" | "ash" => {
+                        let script = words[at + 1..]
+                            .iter()
+                            .position(|f| {
+                                f.raw.starts_with('-')
+                                    && !f.raw.starts_with("--")
+                                    && f.raw.contains('c')
+                            })
+                            .and_then(|p| words.get(at + 2 + p));
+                        if let Some(script) = script {
+                            self.inner(&script.raw, false, depth);
+                            return None;
+                        }
+                        break;
+                    }
+                    "powershell" | "pwsh" => {
+                        let mut i = at + 1;
+                        while let Some(f) = words.get(i).filter(|f| f.raw.starts_with('-')) {
+                            let flag = f.raw.to_ascii_lowercase();
+                            if flag.len() >= 2 && "-command".starts_with(&flag) {
+                                i += 1;
+                                break;
+                            }
+                            if matches!(flag.as_str(), "-file" | "-f") {
+                                i = words.len();
+                                break;
+                            }
+                            i += if matches!(
+                                flag.as_str(),
+                                "-executionpolicy" | "-ep" | "-windowstyle" | "-w"
+                            ) {
+                                2
+                            } else {
+                                1
+                            };
+                        }
+                        if i < words.len() {
+                            self.inner_words(&words[i..], true, depth);
+                            return None;
+                        }
+                        break;
+                    }
+                    "cmd" => {
+                        let mut i = at + 1;
+                        while words.get(i).is_some_and(|f| f.raw.starts_with('/')) {
+                            i += 1;
+                        }
+                        if i > at + 1 && i < words.len() {
+                            self.inner_words(&words[i..], true, depth);
+                            return None;
+                        }
+                        break;
+                    }
+                    "eval" | "invoke-expression" | "iex" => {
+                        self.inner_words(&words[at + 1..], self.ps, depth);
+                        return None;
+                    }
+                    _ => break,
+                }
+            }
+            let w = words.get(at)?;
+            let head = head_of(&w.raw);
+            let args = &words[at + 1..];
+            let lower: Vec<String> = args.iter().map(|a| a.raw.to_ascii_lowercase()).collect();
+            match head.as_str() {
+                "cd" | "chdir" | "set-location" | "sl" | "pushd" | "push-location" => {
+                    if head.starts_with("push") {
+                        self.stack.push(self.cwd.clone());
+                    }
+                    let target = args.iter().zip(&lower).find(|(a, l)| {
+                        !(l.starts_with('-') && l.len() > 1)
+                            && l.as_str() != "/d"
+                            && !a.raw.is_empty()
+                    });
+                    self.cwd = match target {
+                        Some((a, _)) if a.raw != "-" => {
+                            self.expand(&a.raw).and_then(|p| self.absolute(&p))
+                        }
+                        Some(_) => None,
+                        None if self.ps => self.cwd.clone(),
+                        None => home_dir(),
+                    };
+                    None
+                }
+                "popd" | "pop-location" => {
+                    self.cwd = self.stack.pop().flatten();
+                    None
+                }
+                "for" | "foreach" | "select" => {
+                    // The loop's variable takes many values.
+                    if let Some(v) = args.first() {
+                        let v = v.raw.trim_start_matches(['(', '$']);
+                        let v = v.split_whitespace().next().unwrap_or(v);
+                        let key = if self.ps {
+                            v.to_ascii_lowercase()
+                        } else {
+                            v.to_string()
+                        };
+                        self.vars.insert(key, None);
+                    }
+                    None
+                }
+                "clear-recyclebin" => {
+                    self.unknown();
+                    None
+                }
+                "gio" if matches!(lower.first().map(String::as_str), Some("trash" | "remove")) => {
+                    self.delete("gio", &args[1..], piped, fed, xargs);
+                    None
+                }
+                h if DELETE_HEADS.contains(&h) => {
+                    self.delete(h, args, piped, fed, xargs);
+                    None
+                }
+                "find" => self.find(args),
+                "get-childitem" | "gci" | "get-item" | "gi" | "dir" | "ls" | "resolve-path" => {
+                    self.list(&head, args)
+                }
+                "where-object" | "where" | "?" | "sort-object" | "sort" | "select-object" => fed,
+                "git" => {
+                    self.git(args);
+                    None
+                }
+                "echo" | "printf" | "write-host" | "write-output" | "pwd" | "true" | "false"
+                | "set" | "test" | "[" | "[[" | "test-path" | "cat" | "sleep" | "done" | "fi"
+                | "esac" | "exit" | "write-verbose" => None,
+                _ => {
+                    let text = format!("{head} {}", lower.join(" "));
+                    if text.contains("trash:/")
+                        || text.contains("sendtorecyclebin")
+                        || (text.contains("invokeverb") && text.contains("delete"))
+                        || text.contains("::delete(")
+                    {
+                        self.unknown();
+                    }
+                    self.changed = true;
+                    None
+                }
+            }
+        }
+
+        fn inner_words(&mut self, words: &[Word], ps: bool, depth: u8) {
+            if let [one] = words {
+                self.inner(&one.raw, ps, depth);
+            } else {
+                let joined: Vec<&str> = words.iter().map(|w| w.raw.as_str()).collect();
+                self.nested(&joined.join(" "), ps, depth);
+            }
+        }
+
+        fn inner(&mut self, raw: &str, ps: bool, depth: u8) {
+            let body = ['\'', '"']
+                .iter()
+                .find_map(|q| raw.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
+                .map(|b| {
+                    if raw.starts_with('"') {
+                        b.replace("\\\"", "\"")
+                            .replace("\\$", "$")
+                            .replace("`$", "$")
+                    } else {
+                        b.replace("'\\''", "'")
+                    }
+                })
+                .unwrap_or_else(|| raw.to_string());
+            self.nested(&body, ps, depth);
+        }
+
+        fn nested(&mut self, body: &str, ps: bool, depth: u8) {
+            let (cwd, was) = (self.cwd.clone(), self.ps);
+            self.ps = ps || (cfg!(windows) && was);
+            self.run(body, depth + 1);
+            self.cwd = cwd;
+            self.ps = was;
+        }
+
+        fn unknown(&mut self) {
+            self.out.seen = true;
+            self.out.files = true;
+            self.out.partial = true;
+        }
+
+        fn var(&self, name: &str, env_only: bool) -> Option<String> {
+            let key = if self.ps {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_string()
+            };
+            if !env_only {
+                if let Some(v) = self.vars.get(&key) {
+                    return v.clone();
+                }
+            }
+            let upper = name.to_ascii_uppercase();
+            let text = |p: PathBuf| Some(p.to_string_lossy().into_owned());
+            if name == "HOME" || (self.ps && upper == "HOME") {
+                return home_dir().and_then(text);
+            }
+            if !env_only && (name == "PWD" || (self.ps && upper == "PWD")) {
+                return self.cwd.clone().and_then(text);
+            }
+            std::env::var(name).ok().filter(|v| !v.is_empty())
+        }
+
+        /// `raw` with quotes off and variables filled in. `None` when a
+        /// value is only known while the command runs.
+        fn expand(&self, raw: &str) -> Option<String> {
+            self.expand_marked(raw).map(|(s, _)| s)
+        }
+
+        /// [`Self::expand`], and whether a glob or brace in it is live.
+        fn expand_marked(&self, raw: &str) -> Option<(String, bool)> {
+            let chars: Vec<char> = raw.chars().collect();
+            let mut out = String::new();
+            let mut live = false;
+            let mut quote: Option<char> = None;
+            let mut i = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                let next = chars.get(i + 1).copied();
+                match (quote, c) {
+                    (Some(q), c) if c == q => quote = None,
+                    (Some('\''), c) => out.push(c),
+                    (None, '"' | '\'') => quote = Some(c),
+                    (_, '\\') if !self.ps => match next {
+                        Some(n) if quote.is_none() || matches!(n, '"' | '\\' | '$' | '`') => {
+                            out.push(n);
+                            i += 1;
+                        }
+                        _ => out.push(c),
+                    },
+                    (_, '`') if self.ps => {
+                        if let Some(n) = next {
+                            out.push(n);
+                            i += 1;
+                        }
+                    }
+                    (_, '`') => return None,
+                    (None, '(' | ')') if self.ps => return None,
+                    (_, '$') => {
+                        if next == Some('(') {
+                            return None;
+                        }
+                        let (name, used) = if next == Some('{') {
+                            let len = chars[i + 2..].iter().position(|c| *c == '}')?;
+                            (
+                                chars[i + 2..i + 2 + len].iter().collect::<String>(),
+                                len + 2,
+                            )
+                        } else {
+                            let mut j = i + 1;
+                            while j < chars.len()
+                                && (chars[j].is_ascii_alphanumeric()
+                                    || chars[j] == '_'
+                                    || (self.ps
+                                        && chars[j] == ':'
+                                        && chars[i + 1..j]
+                                            .iter()
+                                            .collect::<String>()
+                                            .eq_ignore_ascii_case("env")))
+                            {
+                                j += 1;
+                            }
+                            (chars[i + 1..j].iter().collect::<String>(), j - i - 1)
+                        };
+                        if name.is_empty() {
+                            if next.is_some_and(|n| matches!(n, '@' | '*' | '?' | '#' | '!' | '$'))
+                            {
+                                return None;
+                            }
+                            out.push('$');
+                        } else {
+                            let env = name
+                                .get(..4)
+                                .filter(|p| p.eq_ignore_ascii_case("env:"))
+                                .map(|_| &name[4..]);
+                            let value = match env {
+                                Some(env) => self.var(env, true)?,
+                                None if is_name(&name) => self.var(&name, false)?,
+                                None => return None,
+                            };
+                            out.push_str(&value);
+                            i += used;
+                        }
+                    }
+                    (_, '%') if self.ps => {
+                        let len = chars[i + 1..].iter().position(|c| *c == '%');
+                        let name: String = len
+                            .map(|l| chars[i + 1..i + 1 + l].iter().collect())
+                            .unwrap_or_default();
+                        if is_name(&name) {
+                            out.push_str(&self.var(&name, true)?);
+                            i += name.len() + 1;
+                        } else {
+                            out.push(c);
+                        }
+                    }
+                    _ => {
+                        if matches!(c, '*' | '?' | '[' | '{') && (quote.is_none() || self.ps) {
+                            live = true;
+                        }
+                        out.push(c);
+                    }
+                }
+                i += 1;
+            }
+            Some((out, live))
+        }
+
+        fn absolute(&self, path: &str) -> Option<PathBuf> {
+            let path = if self.ps && !cfg!(windows) {
+                path.replace('\\', "/")
+            } else {
+                path.to_string()
+            };
+            if path.starts_with('~')
+                && path != "~"
+                && !path.starts_with("~/")
+                && !path.starts_with("~\\")
+            {
+                return None;
+            }
+            // `env:X` and `cert:\x` are PowerShell drives, not files.
+            if self.ps
+                && !has_windows_drive(&path)
+                && path
+                    .split_once(':')
+                    .is_some_and(|(d, _)| d.len() > 1 && is_name(d))
+            {
+                return None;
+            }
+            let resolved = resolve_path(&path, self.cwd.as_deref());
+            if !resolved.is_absolute() && !has_windows_drive(&path) {
+                return None;
+            }
+            Some(resolved.components().collect())
+        }
+
+        fn keep(&mut self, path: PathBuf) {
+            if whole_tree(&path) || whole_tree(&super::restorable_path(&path, None)) {
+                self.out.whole = true;
+                return;
+            }
+            if self.out.paths.len() >= MAX_PATHS {
+                self.out.partial = true;
+                return;
+            }
+            if !self.out.paths.contains(&path) {
+                self.out.paths.push(path);
+            }
+        }
+
+        /// The existing paths one word names.
+        fn paths_of(&mut self, raw: &str, literal: bool) -> Vec<PathBuf> {
+            let parts = if self.ps {
+                split_list(raw)
+            } else {
+                vec![raw.to_string()]
+            };
+            let mut out = Vec::new();
+            for part in parts {
+                let Some((text, live)) = self.expand_marked(&part) else {
+                    self.out.partial = true;
+                    self.out.files = true;
+                    continue;
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                if normalize_registry_key(&text).is_ok() {
+                    self.out.partial = true;
+                    self.out.registry = true;
+                    continue;
+                }
+                self.out.files = true;
+                let braced = if live && !literal && !self.ps_only() {
+                    braces(&text)
+                } else {
+                    vec![text]
+                };
+                for text in braced {
+                    let Some(path) = self.absolute(&text) else {
+                        self.out.partial = true;
+                        continue;
+                    };
+                    if exists(&path) || literal || !live || !has_glob(&text) {
+                        if exists(&path) || whole_tree(&path) {
+                            out.push(path);
+                        } else if self.changed {
+                            self.out.partial = true;
+                        }
+                        continue;
+                    }
+                    match glob(&path, self.ps) {
+                        Ok(found) => out.extend(found),
+                        Err(Glob::Whole) => self.out.whole = true,
+                        Err(Glob::Unknown) => self.out.partial = true,
+                    }
+                }
+            }
+            out
+        }
+
+        fn ps_only(&self) -> bool {
+            self.ps && !cfg!(windows)
+        }
+
+        fn delete(
+            &mut self,
+            head: &str,
+            args: &[Word],
+            piped: bool,
+            fed: Option<Listed>,
+            xargs: bool,
+        ) {
+            self.out.seen = true;
+            let cmd_style = matches!(head, "del" | "erase" | "rd" | "rmdir");
+            let mut named = false;
+            let mut only_paths = false;
+            let mut found = Vec::new();
+            let mut include: Vec<String> = Vec::new();
+            let mut exclude: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let raw = args[i].raw.as_str();
+                i += 1;
+                if !only_paths {
+                    if raw == "--" {
+                        only_paths = true;
+                        continue;
+                    }
+                    let lower = raw.to_ascii_lowercase();
+                    if cmd_style
+                        && lower.starts_with('/')
+                        && (lower.len() == 2 || lower.get(2..3) == Some(":"))
+                        && (self.ps || head != "rmdir")
+                    {
+                        continue;
+                    }
+                    if lower.starts_with('-') && lower.len() > 1 {
+                        let (flag, inline) = match raw.split_once(':') {
+                            Some((f, v)) if self.ps => (f.to_ascii_lowercase(), Some(v)),
+                            _ => (lower, None),
+                        };
+                        let mut value = || match inline {
+                            Some(v) => Some(v.to_string()),
+                            None => {
+                                i += 1;
+                                args.get(i - 1).map(|w| w.raw.clone())
+                            }
+                        };
+                        if PS_PATH.contains(&flag.as_str()) {
+                            named = true;
+                            if let Some(v) = value() {
+                                found.extend(self.paths_of(&v, flag != "-path"));
+                            }
+                        } else if matches!(flag.as_str(), "-filter" | "-include") {
+                            include.extend(value().map(|v| patterns(&v)).unwrap_or_default());
+                        } else if flag == "-exclude" {
+                            exclude.extend(value().map(|v| patterns(&v)).unwrap_or_default());
+                        } else if PS_VALUE.contains(&flag.as_str()) {
+                            value();
+                        } else if self.ps && (flag == "-whatif" || flag == "-wi") {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                if xargs {
+                    continue;
+                }
+                named = true;
+                found.extend(self.paths_of(raw, false));
+            }
+            if xargs || (!named && piped) {
+                self.out.files = true;
+                match fed {
+                    Some(fed) => {
+                        self.out.partial |= fed.partial;
+                        found.extend(fed.paths);
+                    }
+                    None => self.out.partial = true,
+                }
+            } else if !named {
+                self.out.partial = true;
+            }
+            if !include.is_empty() || !exclude.is_empty() {
+                // A filter on a folder picks among what is inside it.
+                let mut picked = Vec::new();
+                for path in found {
+                    let mut all = Vec::new();
+                    if is_real_dir(&path) {
+                        let mut visits = 0;
+                        if !walk(&path, 0, usize::MAX, &mut visits, &mut |p, _| {
+                            all.push(p.to_path_buf())
+                        }) {
+                            self.out.partial = true;
+                        }
+                    } else {
+                        all.push(path);
+                    }
+                    picked.extend(
+                        all.into_iter()
+                            .filter(|p| !is_real_dir(p) && filtered(p, &include, &exclude)),
+                    );
+                }
+                found = picked;
+            }
+            for path in found {
+                self.keep(path);
+            }
+        }
+
+        fn list(&mut self, head: &str, args: &[Word]) -> Option<Listed> {
+            let before = (self.out.partial, self.out.whole, self.out.files);
+            self.out.partial = false;
+            self.out.whole = false;
+            let mut roots: Vec<(String, bool)> = Vec::new();
+            let (mut include, mut exclude) = (Vec::new(), Vec::new());
+            let (mut recurse, mut files, mut dirs, mut names) = (false, false, false, false);
+            let mut depth = usize::MAX;
+            let mut i = 0;
+            while i < args.len() {
+                let raw = args[i].raw.as_str();
+                i += 1;
+                let lower = raw.to_ascii_lowercase();
+                if lower.starts_with('-') && lower.len() > 1 {
+                    let (flag, inline) = match raw.split_once(':') {
+                        Some((f, v)) => (f.to_ascii_lowercase(), Some(v.to_string())),
+                        None => (lower, None),
+                    };
+                    let mut value = || {
+                        inline.clone().or_else(|| {
+                            i += 1;
+                            args.get(i - 1).map(|w| w.raw.clone())
+                        })
+                    };
+                    match flag.as_str() {
+                        f if PS_PATH.contains(&f) => {
+                            if let Some(v) = value() {
+                                roots.push((v, f != "-path"));
+                            }
+                        }
+                        "-filter" | "-include" => {
+                            include.extend(value().map(|v| patterns(&v)).unwrap_or_default());
+                        }
+                        "-exclude" => {
+                            exclude.extend(value().map(|v| patterns(&v)).unwrap_or_default());
+                        }
+                        "-recurse" | "-r" | "-rec" => recurse = true,
+                        "-file" | "-af" => files = true,
+                        "-directory" | "-ad" => dirs = true,
+                        "-name" => names = true,
+                        "-depth" => {
+                            recurse = true;
+                            depth = value()
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .map_or(usize::MAX, |d| d.saturating_add(1));
+                        }
+                        f if PS_VALUE.contains(&f) => {
+                            value();
+                        }
+                        _ => {}
+                    }
+                } else if roots.is_empty() {
+                    roots.push((raw.to_string(), false));
+                } else {
+                    include.extend(patterns(raw));
+                }
+            }
+            if roots.is_empty() {
+                roots.push((".".into(), true));
+            }
+            let item = matches!(head, "get-item" | "gi" | "resolve-path");
+            let mut paths = Vec::new();
+            for (root, literal) in roots {
+                for path in self.paths_of(&root, literal) {
+                    if item || !is_real_dir(&path) {
+                        paths.push(path);
+                        continue;
+                    }
+                    if whole_tree(&path) {
+                        self.out.partial = true;
+                        continue;
+                    }
+                    if names && path != self.cwd.clone().unwrap_or_default() {
+                        // Names come out relative to that folder.
+                        self.out.partial = true;
+                        continue;
+                    }
+                    let limit = if recurse { depth } else { 1 };
+                    let mut visits = 0;
+                    let done = walk(&path, 0, limit, &mut visits, &mut |p, dir| {
+                        if (files && dir) || (dirs && !dir) || !filtered(p, &include, &exclude) {
+                            return;
+                        }
+                        paths.push(p.to_path_buf());
+                    });
+                    if !done {
+                        self.out.partial = true;
+                    }
+                }
+            }
+            let partial = self.out.partial || self.out.whole;
+            (self.out.partial, self.out.whole, self.out.files) = before;
+            Some(Listed {
+                paths: outermost(paths),
+                partial,
+            })
+        }
+
+        fn find(&mut self, args: &[Word]) -> Option<Listed> {
+            let words: Vec<String> = args.iter().map(|a| plain(&a.raw)).collect();
+            let deletes = words.iter().enumerate().any(|(i, w)| {
+                w == "-delete"
+                    || (matches!(w.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                        && words[i + 1..]
+                            .iter()
+                            .take(3)
+                            .any(|w| matches!(head_of(w).as_str(), "rm" | "rmdir" | "unlink")))
+            });
+            let before = (self.out.partial, self.out.whole, self.out.files);
+            if deletes {
+                self.out.seen = true;
+            } else {
+                self.out.partial = false;
+                self.out.whole = false;
+            }
+            let mut i = 0;
+            while words
+                .get(i)
+                .is_some_and(|w| matches!(w.as_str(), "-H" | "-L" | "-P"))
+            {
+                i += 1;
+            }
+            let mut roots = Vec::new();
+            let mut named = false;
+            while let Some(w) = words.get(i) {
+                if w.starts_with('-') || matches!(w.as_str(), "(" | "!") {
+                    break;
+                }
+                named = true;
+                roots.extend(self.paths_of(&args[i].raw, false));
+                i += 1;
+            }
+            if !named {
+                roots.extend(self.paths_of(".", true));
+            }
+            let mut tests: Vec<(&str, String)> = Vec::new();
+            let (mut min, mut max) = (0usize, usize::MAX);
+            let mut loose = false;
+            let mut unsure = false;
+            while i < words.len() {
+                let w = words[i].as_str();
+                let v = words.get(i + 1).cloned().unwrap_or_default();
+                i += 1;
+                match w {
+                    "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-type" => {
+                        tests.push((w, v));
+                        i += 1;
+                    }
+                    "-maxdepth" => {
+                        max = v.parse().unwrap_or(usize::MAX);
+                        i += 1;
+                    }
+                    "-mindepth" => {
+                        min = v.parse().unwrap_or(0);
+                        i += 1;
+                    }
+                    "-o" | "-or" | "!" | "-not" | "," | "(" | ")" => loose = true,
+                    "-delete" | "-print" | "-print0" | "-a" | "-and" | "-depth" | "-xdev"
+                    | "-mount" | "-follow" | "-noleaf" => {}
+                    "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                        while i < words.len() && !matches!(words[i].as_str(), ";" | "\\;" | "+") {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    // A test this doesn't read keeps every file it might pick.
+                    _ => unsure = true,
+                }
+            }
+            if loose {
+                tests.clear();
+            }
+            let mut paths = Vec::new();
+            for root in roots {
+                if whole_tree(&root) {
+                    self.out.partial = true;
+                    continue;
+                }
+                let mut pick = |p: &Path, dir: bool, level: usize| {
+                    if level >= min && tests.iter().all(|(t, v)| find_test(t, v, p, dir)) {
+                        paths.push(p.to_path_buf());
+                    }
+                };
+                pick(&root, is_real_dir(&root), 0);
+                if is_real_dir(&root) {
+                    let mut visits = 0;
+                    let done = walk_levels(&root, 0, max, &mut visits, &mut pick);
+                    if !done {
+                        self.out.partial = true;
+                    }
+                }
+            }
+            let paths = outermost(paths);
+            if deletes {
+                if unsure && tests.is_empty() && paths.len() > 1 {
+                    // Nothing narrows it: say so beside the wide copy.
+                    self.out.partial = true;
+                }
+                for p in paths {
+                    self.keep(p);
+                }
+                return None;
+            }
+            let partial = self.out.partial || self.out.whole;
+            (self.out.partial, self.out.whole, self.out.files) = before;
+            Some(Listed { paths, partial })
+        }
+
+        fn git(&mut self, args: &[Word]) {
+            let mut dir = self.cwd.clone();
+            let mut i = 0;
+            while let Some(a) = args.get(i) {
+                match a.raw.as_str() {
+                    "-C" => {
+                        let saved = std::mem::replace(&mut self.cwd, dir);
+                        dir = args
+                            .get(i + 1)
+                            .and_then(|d| self.expand(&d.raw))
+                            .and_then(|d| self.absolute(&d));
+                        self.cwd = saved;
+                        i += 2;
+                    }
+                    "-c" => i += 2,
+                    f if f.starts_with('-') => i += 1,
+                    _ => break,
+                }
+            }
+            let Some(verb) = args.get(i).map(|a| a.raw.as_str()) else {
+                return;
+            };
+            let rest = &args[i + 1..];
+            let flags: Vec<&str> = rest
+                .iter()
+                .map(|a| a.raw.as_str())
+                .filter(|a| a.starts_with('-'))
+                .collect();
+            let short = |c: char| {
+                flags
+                    .iter()
+                    .any(|f| !f.starts_with("--") && f[1..].contains(c))
+            };
+            let deletes = flags.contains(&"--delete") || short('d') || short('D');
+            match verb {
+                "branch" if deletes => {
+                    self.out.seen = true;
+                    if flags.contains(&"--remotes") || short('r') {
+                        self.out.partial = true;
+                        return;
+                    }
+                    for a in rest.iter().filter(|a| !a.raw.starts_with('-')) {
+                        match (dir.clone(), self.expand(&a.raw)) {
+                            (Some(d), Some(name)) => self.out.branches.push((d, name)),
+                            _ => self.out.partial = true,
+                        }
+                    }
+                }
+                "push" if deletes => self.unknown(),
+                "status" | "log" | "diff" | "show" | "branch" | "rev-parse" | "fetch" | "add"
+                | "commit" | "push" => {}
+                _ => self.changed = true,
+            }
+        }
+    }
+
+    fn exists(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok()
+    }
+
+    fn is_real_dir(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+    }
+
+    fn has_glob(text: &str) -> bool {
+        text.contains(['*', '?']) || (text.contains('[') && text.contains(']'))
+    }
+
+    /// `a,'b,c'` as its parts.
+    fn split_list(raw: &str) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut quote = None;
+        for c in raw.chars() {
+            match quote {
+                Some(q) if c == q => quote = None,
+                None if matches!(c, '"' | '\'') => quote = Some(c),
+                None if c == ',' => {
+                    out.push(String::new());
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some(last) = out.last_mut() {
+                last.push(c);
+            }
+        }
+        out.retain(|p| !p.is_empty());
+        out
+    }
+
+    fn patterns(raw: &str) -> Vec<String> {
+        split_list(raw).iter().map(|p| plain(p)).collect()
+    }
+
+    fn matcher(pattern: &str, fold: bool) -> Option<globset::GlobMatcher> {
+        globset::GlobBuilder::new(pattern)
+            .case_insensitive(fold)
+            .backslash_escape(false)
+            .build()
+            .ok()
+            .map(|g| g.compile_matcher())
+    }
+
+    fn filtered(path: &Path, include: &[String], exclude: &[String]) -> bool {
+        let name = path.file_name().unwrap_or_default();
+        let hit = |p: &String| {
+            p == "*.*" || matcher(p, true).is_some_and(|m| m.is_match(Path::new(name)))
+        };
+        (include.is_empty() || include.iter().any(hit)) && !exclude.iter().any(hit)
+    }
+
+    fn find_test(test: &str, value: &str, path: &Path, dir: bool) -> bool {
+        let fold = test.starts_with("-i");
+        match test {
+            "-type" => value.split(',').any(|t| match t {
+                "d" => dir,
+                "f" => fs::symlink_metadata(path).is_ok_and(|m| m.is_file()),
+                "l" => fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()),
+                _ => false,
+            }),
+            "-name" | "-iname" => matcher(value, fold)
+                .is_none_or(|m| m.is_match(Path::new(path.file_name().unwrap_or_default()))),
+            _ => {
+                let value = value
+                    .strip_prefix("./")
+                    .map_or(value.to_string(), |v| format!("*/{v}"));
+                matcher(&value, fold).is_none_or(|m| m.is_match(path))
+            }
+        }
+    }
+
+    /// `x{1,2}` and `{1..3}` as the shell spreads them.
+    fn braces(text: &str) -> Vec<String> {
+        let mut from = 0;
+        while let Some(open) = text[from..].find('{').map(|o| o + from) {
+            let mut depth = 0;
+            let mut close = None;
+            let mut cuts = Vec::new();
+            for (k, c) in text[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + k);
+                            break;
+                        }
+                    }
+                    ',' if depth == 1 => cuts.push(open + k),
+                    _ => {}
+                }
+            }
+            let Some(close) = close else { break };
+            let body = &text[open + 1..close];
+            let mut options: Vec<String> = Vec::new();
+            if !cuts.is_empty() {
+                let mut start = open + 1;
+                for cut in cuts.into_iter().chain([close]) {
+                    options.push(text[start..cut].to_string());
+                    start = cut + 1;
+                }
+            } else if let Some((a, b)) = body.split_once("..") {
+                if let (Ok(a), Ok(b)) = (a.parse::<i64>(), b.parse::<i64>()) {
+                    if a.abs_diff(b) < 1000 {
+                        options = if a <= b {
+                            (a..=b).map(|n| n.to_string()).collect()
+                        } else {
+                            (b..=a).rev().map(|n| n.to_string()).collect()
+                        };
+                    }
+                }
+            }
+            if options.is_empty() {
+                from = open + 1;
+                continue;
+            }
+            let mut out = Vec::new();
+            for o in options {
+                out.extend(braces(&format!(
+                    "{}{o}{}",
+                    &text[..open],
+                    &text[close + 1..]
+                )));
+                if out.len() > 1000 {
+                    return vec![text.to_string()];
+                }
+            }
+            return out;
+        }
+        vec![text.to_string()]
+    }
+
+    enum Glob {
+        Whole,
+        Unknown,
+    }
+
+    fn children(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(dir)
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    fn glob(pattern: &Path, ps: bool) -> Result<Vec<PathBuf>, Glob> {
+        let mut found = vec![PathBuf::new()];
+        let mut started = false;
+        for part in pattern.components() {
+            let text = part.as_os_str().to_string_lossy();
+            if !matches!(part, std::path::Component::Normal(_)) || !has_glob(&text) {
+                for f in &mut found {
+                    f.push(part);
+                }
+                if started {
+                    found.retain(|f| exists(f));
+                }
+                continue;
+            }
+            started = true;
+            let m = matcher(&text, ps).ok_or(Glob::Unknown)?;
+            let mut next = Vec::new();
+            for dir in &found {
+                if whole_tree(dir) {
+                    return Err(Glob::Whole);
+                }
+                for child in children(dir) {
+                    let name = child.file_name().unwrap_or_default();
+                    let hidden = name.to_string_lossy().starts_with('.');
+                    if hidden && !ps && !text.starts_with('.') {
+                        continue;
+                    }
+                    if m.is_match(Path::new(name)) {
+                        next.push(child);
+                    }
+                }
+            }
+            if next.len() > MAX_PATHS {
+                return Err(Glob::Unknown);
+            }
+            found = next;
+        }
+        Ok(found)
+    }
+
+    fn walk(
+        dir: &Path,
+        level: usize,
+        max: usize,
+        visits: &mut usize,
+        each: &mut dyn FnMut(&Path, bool),
+    ) -> bool {
+        walk_levels(dir, level, max, visits, &mut |p, d, _| each(p, d))
+    }
+
+    /// Visits what is under `dir` without following links. False when it
+    /// stopped early.
+    fn walk_levels(
+        dir: &Path,
+        level: usize,
+        max: usize,
+        visits: &mut usize,
+        each: &mut dyn FnMut(&Path, bool, usize),
+    ) -> bool {
+        if level >= max {
+            return true;
+        }
+        for child in children(dir) {
+            *visits += 1;
+            if *visits > MAX_VISITS {
+                return false;
+            }
+            let is_dir = is_real_dir(&child);
+            each(&child, is_dir, level + 1);
+            if is_dir && !walk_levels(&child, level + 1, max, visits, each) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Drops paths inside another listed folder.
+    pub(super) fn outermost(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        paths.sort();
+        paths.dedup();
+        let mut out: Vec<PathBuf> = Vec::new();
+        for p in paths {
+            if out
+                .last()
+                .is_some_and(|o| p.starts_with(o) && is_real_dir(o))
+            {
+                continue;
+            }
+            out.push(p);
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -3172,7 +5088,7 @@ SERVICE_NAME: Spooler
         );
         assert_eq!(targets, vec![file]);
 
-        // Unresolvable delete target must fail closed instead of verifying empty backup.
+        // An unresolvable delete target runs, marked partial.
         let empty = prepare_tool_backup(
             &cfg,
             Some(&ws),
@@ -3180,12 +5096,27 @@ SERVICE_NAME: Spooler
             "run_terminal_command",
             r#"{"command":"rm -rf $UNDEFINED_VAR"}"#,
         );
-        assert!(empty.is_err());
+        let empty = empty.unwrap();
+        assert!(empty.partial && !empty.restorable());
+        let whole = prepare_tool_backup(
+            &cfg,
+            Some(&ws),
+            HardClass::Delete,
+            "run_terminal_command",
+            r#"{"command":"rm -rf /"}"#,
+        );
+        assert!(whole.is_err());
 
-        assert!(is_reg_not_found(
-            b"ERROR: The system was unable to find the specified registry key or value."
-        ));
-        assert!(!is_reg_not_found(b"ERROR: Access is denied."));
+        let query = |k: &str| {
+            (k == r"HKCU\Software").then(|| {
+                "\r\nHKEY_CURRENT_USER\\Software\r\n    Locked    REG_SZ    x\r\n\r\nHKEY_CURRENT_USER\\Software\\Locked\r\n"
+                    .to_string()
+            })
+        };
+        assert!(reg_key_missing(r"HKCU\Software\New", &query));
+        assert!(reg_key_missing(r"HKCU\Software\New\Deep", &query));
+        assert!(!reg_key_missing(r"HKCU\Software\locked", &query));
+        assert!(!reg_key_missing(r"HKLM\SAM\x", &query));
         assert_eq!(
             sc_config_args("Spooler", "auto"),
             ["config", "Spooler", "start=", "auto"]
@@ -3274,6 +5205,28 @@ SERVICE_NAME: Spooler
     }
 
     #[test]
+    fn reg_import_reads_its_keys_from_the_reg_file() {
+        let cfg = test_dir("backup-reg-import");
+        let text = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\Demo\\Sub]\r\n\"A\"=dword:00000001\r\n[HKEY_CURRENT_USER\\Software\\Demo]\r\n[-HKEY_LOCAL_MACHINE\\SOFTWARE\\Old]\r\n";
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        fs::write(cfg.join("my fix.reg"), bytes).unwrap();
+        let args = r#"{"command":"reg import \"my fix.reg\""}"#;
+        assert_eq!(
+            backup_strategy_for(HardClass::SystemAdmin, args),
+            BackupStrategy::RegistryExport
+        );
+        assert_eq!(
+            reg_import_keys(args, Some(&cfg)),
+            [
+                r"HKEY_CURRENT_USER\Software\Demo",
+                r"HKEY_LOCAL_MACHINE\SOFTWARE\Old"
+            ]
+        );
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
     fn a_delete_of_the_root_or_home_takes_no_snapshot_of_it() {
         let dir = std::env::temp_dir();
         for cmd in ["rm -rf /", "rm -rf ~", "rm -rf ~/"] {
@@ -3323,6 +5276,7 @@ SERVICE_NAME: Spooler
             total_bytes: 0,
             verified: true,
             restored_ms: None,
+            partial: false,
         };
         write_manifest(&evil, &fake).unwrap();
 
@@ -3372,6 +5326,7 @@ SERVICE_NAME: Spooler
             total_bytes: 0,
             verified: true,
             restored_ms: None,
+            partial: false,
         };
 
         // snapshot_rel traversal and absolute path
@@ -3401,6 +5356,7 @@ SERVICE_NAME: Spooler
                 existed: true,
                 sha256: None,
                 bytes: 0,
+                also: Vec::new(),
             });
             assert!(
                 restore_manifest_registry(&cfg, &m).is_err(),
@@ -3438,6 +5394,7 @@ SERVICE_NAME: Spooler
                 branch_name: Some("main".into()),
                 backup_ref: "refs/backups/test".into(),
                 patch_rel: Some(bad.into()),
+                deleted_branches: Vec::new(),
             });
             assert!(
                 restore_manifest_git(&cfg, &m).is_err(),
@@ -3491,6 +5448,7 @@ SERVICE_NAME: Spooler
             total_bytes: 11,
             verified: true,
             restored_ms: None,
+            partial: false,
         };
         write_manifest(&dir, &m).unwrap();
         assert!(undo_backup(&cfg, action_id, UndoAsk::from_click()).is_err());
