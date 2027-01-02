@@ -3,6 +3,8 @@ import { call } from "../../transport";
 /** Settings → Your PC → PC helpers → Hub mode. */
 export interface HubModeView {
   enabled: boolean;
+  /** False when no Matter controller can run on this PC. */
+  matterAvailable?: boolean;
   notice: string;
   defaultOffer: "join" | "primary" | string;
   fabrics: string[];

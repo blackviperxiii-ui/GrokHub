@@ -9,6 +9,7 @@ use nyx_core::blender::view::{shots, status, Shots, Status};
 use nyx_core::creality::{
     BoxKind, BoxStatus, Cfs, ExcludeObject, Fleet, Link, Snapshot, Telemetry,
 };
+use nyx_core::print3d::plate::PlateMatrix;
 use nyx_core::print3d::{session, split_on_host, SplitJob, SplitOutcome};
 use serde::Serialize;
 use tauri::ipc::Response;
@@ -947,11 +948,12 @@ pub(crate) async fn print_lab_split(
     state: State<'_, ShellState>,
     name: String,
     build_volume_mm: Option<[f64; 3]>,
+    matrix: Option<PlateMatrix>,
 ) -> Result<SplitOutcome, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        split_retrying_missing_worker(&dir, &name, build_volume_mm, || {
+        split_retrying_missing_worker(&dir, &name, build_volume_mm, matrix, || {
             ensure_mesh_worker(&app, &dir)
         })
     })
@@ -965,16 +967,18 @@ fn split_retrying_missing_worker(
     config_dir: &Path,
     name: &str,
     build: Option<[f64; 3]>,
+    pose: Option<PlateMatrix>,
     ensure: impl FnOnce() -> Result<(), String>,
 ) -> Result<SplitOutcome, String> {
-    match split_named_model(config_dir, name, build) {
+    let split = || split_named_model_with(config_dir, name, build, pose, split_on_host);
+    match split() {
         Ok(outcome) => Ok(outcome),
         Err(why)
             if !nyx_core::print3d::mesh_worker::worker_ready(config_dir)
                 && why.contains(nyx_core::print3d::mesh_worker::MISSING) =>
         {
             ensure()?;
-            split_named_model(config_dir, name, build)
+            split()
         }
         Err(why) => Err(why),
     }
@@ -1071,13 +1075,14 @@ pub fn split_named_model(
     name: &str,
     build: Option<[f64; 3]>,
 ) -> Result<SplitOutcome, String> {
-    split_named_model_with(config_dir, name, build, split_on_host)
+    split_named_model_with(config_dir, name, build, None, split_on_host)
 }
 
 fn split_named_model_with(
     config_dir: &Path,
     name: &str,
     build: Option<[f64; 3]>,
+    pose: Option<PlateMatrix>,
     split: impl FnOnce(&SplitJob) -> Result<SplitOutcome, String>,
 ) -> Result<SplitOutcome, String> {
     let input = safe_model_path(config_dir, name)?;
@@ -1096,7 +1101,8 @@ fn split_named_model_with(
         }
         None => session::build_volume(config_dir)?,
     };
-    let job = SplitJob::new(input, output_dir, config_dir.to_path_buf(), build);
+    let mut job = SplitJob::new(input, output_dir, config_dir.to_path_buf(), build);
+    job.pose = pose;
     let outcome = split(&job)?;
     match outcome.not_split() {
         Some(why) => Err(why),
@@ -1465,7 +1471,7 @@ mod tests {
         let models = models_folder(&dir).unwrap();
         std::fs::write(models.join("bar.stl"), bar_of(300.0)).unwrap();
         let split = |build| {
-            split_named_model_with(&dir, "bar.stl", build, |job| {
+            split_named_model_with(&dir, "bar.stl", build, None, |job| {
                 nyx_core::print3d::split_oversized(job, &mut TwoParts)
             })
         };
@@ -1494,6 +1500,36 @@ mod tests {
         assert_eq!(
             split(Some([220.0, 0.0, 250.0])).unwrap_err(),
             "Printer build volume must have three positive finite dimensions."
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_cuts_the_model_in_the_viewport_pose() {
+        let dir = temp_dir("split-pose");
+        let models = models_folder(&dir).unwrap();
+        std::fs::write(models.join("bar.stl"), bar_of(300.0)).unwrap();
+        let split = |pose| {
+            split_named_model_with(&dir, "bar.stl", None, pose, |job| {
+                nyx_core::print3d::split_oversized(job, &mut TwoParts)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            split(None).route,
+            nyx_core::print3d::SplitRoute::AlreadyFits
+        );
+        // Scaled to twice its size, the bar no longer fits.
+        let doubled = [2., 0., 0., 0., 2., 0., 0., 0., 2., 0., 0., 0.];
+        let got = split(Some(doubled));
+        assert_eq!(got.route, nyx_core::print3d::SplitRoute::ManifoldPlane);
+        assert_eq!(
+            got.parts[0].path,
+            models.join("splits/bar/manifold/part_00.stl")
+        );
+        assert_eq!(
+            std::fs::read(models.join("bar.stl")).unwrap(),
+            bar_of(300.0)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1531,7 +1567,7 @@ mod tests {
     fn split_of_a_missing_model_does_not_download_the_worker() {
         let dir = temp_dir("split-missing");
         let mut downloaded = false;
-        let err = split_retrying_missing_worker(&dir, "nope.stl", None, || {
+        let err = split_retrying_missing_worker(&dir, "nope.stl", None, None, || {
             downloaded = true;
             Ok(())
         })
