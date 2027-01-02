@@ -9,8 +9,8 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use super::super::engines::{detect, EngineId, CREALITY_CLI};
-use super::super::profiles::{ColorChange, ResolvedProfiles};
+use super::super::engines::{build, detect, EngineId, CREALITY_CLI};
+use super::super::profiles::{ColorChange, ResolvedProfiles, PLATES};
 use super::super::slicer::{build_cli_args, SliceRequest};
 use super::gcode::{render, Names, Part};
 use super::job::project_for_engine;
@@ -39,11 +39,94 @@ pub(super) struct CrealityPrint;
 /// `V7.0.0.0` keeps 7.3.x from recentering; Creality Print 8.0 rejects that
 /// string as an "unsupported 3MF version", so 8.x uses `V8.0.0.0` (which still
 /// keeps the layout). Dashed names like `Creality_Print-V8…` recenter.
+/// A copy Print Lab installed keeps its version in the install folder, which
+/// only [`build::creality_version`] reads.
 fn creality_application(program: &Path) -> &'static str {
-    match detect::version_on_disk(program) {
-        Some((major, ..)) if major >= 8 => "Creality_Print V8.0.0.0",
+    let major = build::creality_version(program)
+        .and_then(|version| version.split('.').next()?.parse().ok())
+        .or_else(|| Some(detect::version_on_disk(program)?.0));
+    match major {
+        Some(major) if major >= 8 => "Creality_Print V8.0.0.0",
         _ => "Creality_Print V7.0.0.0",
     }
+}
+
+/// The later layers' bed temperature Creality Print is given for a cold bed.
+const STAND_IN: &str = "1";
+
+/// Whether the person turned the bed off for this filament: no plate has a
+/// temperature left, which no preset does.
+fn cold_bed(filament: &Map<String, Value>) -> bool {
+    let of = |plate: &str| {
+        text(filament, &format!("{plate}_plate_temp"))?
+            .parse::<f64>()
+            .ok()
+    };
+    of("hot").is_some() && PLATES.iter().all(|plate| of(plate).unwrap_or(0.0) == 0.0)
+}
+
+/// Creality Print reads a plate at 0 as one that can't take the filament. It
+/// looks only at the later layers, so those get [`STAND_IN`] and the start
+/// G-code keeps its 0. [`cool_bed`] takes the stand-in out again.
+fn stand_in_for_cold_bed(profiles: &mut ResolvedProfiles) {
+    for filament in profiles.filaments.iter_mut().filter(|f| cold_bed(f)) {
+        for plate in PLATES {
+            let key = format!("{plate}_plate_temp");
+            filament.insert(format!("{key}_initial_layer"), json!(["0"]));
+            filament.insert(key, json!([STAND_IN]));
+        }
+    }
+}
+
+/// Turn the stand-in bed temperature in Creality Print's G-code back to 0.
+pub(super) fn cool_bed(profiles: &ResolvedProfiles, dir: &Path) -> Result<(), SliceError> {
+    let cold: Vec<bool> = profiles.filaments.iter().map(cold_bed).collect();
+    if !cold.contains(&true) {
+        return Ok(());
+    }
+    let fail = |e: std::io::Error| SliceError::InvalidOutput(e.to_string());
+    for entry in fs::read_dir(dir).map_err(fail)? {
+        let path = entry.map_err(fail)?.path();
+        if path.extension().is_some_and(|e| e == "gcode") {
+            let gcode = fs::read(&path).map_err(fail)?;
+            fs::write(&path, cooled(&gcode, &cold)).map_err(fail)?;
+        }
+    }
+    Ok(())
+}
+
+fn cooled(gcode: &[u8], cold: &[bool]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(gcode.len());
+    for line in gcode.split_inclusive(|b| *b == b'\n') {
+        let fixed =
+            (line.starts_with(b"M140 ") || line.starts_with(b"M190 ") || line.starts_with(b"; "))
+                .then(|| std::str::from_utf8(line).ok())
+                .flatten()
+                .and_then(|line| cooled_line(line, cold));
+        out.extend_from_slice(fixed.as_ref().map_or(line, |l| l.as_bytes()));
+    }
+    out
+}
+
+fn cooled_line(line: &str, cold: &[bool]) -> Option<String> {
+    let body = line.trim_end_matches(['\r', '\n']);
+    let end = &line[body.len()..];
+    let Some(comment) = body.strip_prefix("; ") else {
+        let (command, rest) = body.split_once(" S")?;
+        let (temp, rest) = rest.split_at(rest.find([' ', ';']).unwrap_or(rest.len()));
+        return (temp == STAND_IN).then(|| format!("{command} S0{rest}{end}"));
+    };
+    let (key, temps) = comment.split_once(" = ")?;
+    let plate = key.strip_suffix("_plate_temp")?;
+    if !PLATES.contains(&plate) {
+        return None;
+    }
+    let temps: Vec<&str> = temps
+        .split(',')
+        .enumerate()
+        .map(|(n, t)| if cold.get(n) == Some(&true) { "0" } else { t })
+        .collect();
+    Some(format!("; {key} = {}{end}", temps.join(",")))
 }
 
 impl SliceEngine for CrealityPrint {
@@ -57,22 +140,26 @@ impl SliceEngine for CrealityPrint {
             sanitize::inspect_3mf_for_engine(EngineId::CrealityPrint, &bytes, &mut repairs)
                 .map_err(invalid)?;
         }
-        let profiles =
+        let application = creality_application(program);
+        let mut profiles =
             sanitize::sanitize_profiles(EngineId::CrealityPrint, job.profiles, &mut repairs);
-        let job = &SliceJob {
-            models: job.models.clone(),
-            profiles: &profiles,
-            ..*job
+        let mut build = |profiles: &ResolvedProfiles| {
+            let job = &SliceJob {
+                models: job.models.clone(),
+                profiles,
+                ..*job
+            };
+            project_for_engine(EngineId::CrealityPrint, job, application, &mut repairs)
         };
-        let project = project_for_engine(
-            EngineId::CrealityPrint,
-            job,
-            creality_application(program),
-            &mut repairs,
-        )?;
+        let project = build(&profiles)?;
         let (input, out) = (dir.join("job.3mf"), dir.join("out"));
         make(&out)?;
-        save(&input, &project.package)?;
+        if profiles.filaments.iter().any(cold_bed) {
+            stand_in_for_cold_bed(&mut profiles);
+            save(&input, &build(&profiles)?.package)?;
+        } else {
+            save(&input, &project.package)?;
+        }
         // `--cli` comes first: without it the window opens. Without
         // `--need-gcode-file` it slices and then deletes the G-code.
         let mut args = args(&[
