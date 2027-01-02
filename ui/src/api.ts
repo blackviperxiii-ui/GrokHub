@@ -6784,6 +6784,8 @@ export interface PulseAutoPause {
 
 export interface PulseAuto {
   fixes: PulseAutoFix[];
+  /** One switch for the watchers this computer can run; saved through `setPulseAutoFix`. */
+  watchers?: PulseAutoFix | null;
   reminders: boolean;
   pause: PulseAutoPause;
 }

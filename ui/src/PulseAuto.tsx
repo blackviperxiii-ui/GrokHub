@@ -13,15 +13,17 @@ import "./features/workboard/Workboard.css";
 
 export const AUTO_FIXES_HELP =
   "A switched-on kind of fix skips its tap. Each one only reads; anything that changes your computer still asks on its card.";
+export const WATCHERS_TITLE = "Watchers";
 export const REMINDERS_TITLE = "Reminder notifications";
 export const DONE_FOR_YOU_TITLE = "Done for you";
 export const REMINDERS_HELP =
   "One notice when a Pulse card is due within the hour. At most two a day, shared with proactive conversations, never during a game or quiet hours.";
 
 /**
- * Settings → Pulse: fixes that run on their own, reminder notifications and
- * Done for you. Every switch starts off. Same `app.json` keys as the cabin
- * (`autoFixes`, `proactiveReminders`), plus `pauseFailingAutomations`.
+ * Settings → Pulse: fixes that run on their own, watchers, reminder
+ * notifications and Done for you. Every switch starts off. Same `app.json`
+ * keys as the cabin (`autoFixes`, `nudgeWatchers`, `proactiveReminders`),
+ * plus `pauseFailingAutomations`.
  */
 export function PulseAuto() {
   const [view, setView] = useState<View | null>(null);
@@ -68,27 +70,48 @@ export function PulseAuto() {
     );
   }
 
+  const watchers = view.watchers;
+
   return (
     <div className="pulse-auto" role="group" aria-label="Fixes and reminders">
       <div className="settings-cards">
-        <div className="pulse-auto-group">
-          <div className="wb-section-head">
-            <h2>Fixes that run on their own</h2>
-          </div>
-          <p className="note">{AUTO_FIXES_HELP}</p>
-          {view.fixes.map((fix) => (
-            <div key={fix.id} className="pulse-auto-item">
-              <Toggle
-                checked={fix.on}
-                disabled={busy}
-                onChange={(next) => void save(() => setPulseAutoFix(fix.id, next))}
-              >
-                {fix.label}
-              </Toggle>
-              <p className="note">{fix.note}</p>
+        {(view.fixes.length > 0 || !watchers) && (
+          <div className="pulse-auto-group">
+            <div className="wb-section-head">
+              <h2>Fixes that run on their own</h2>
             </div>
-          ))}
-        </div>
+            <p className="note">{AUTO_FIXES_HELP}</p>
+            {view.fixes.map((fix) => (
+              <div key={fix.id} className="pulse-auto-item">
+                <Toggle
+                  checked={fix.on}
+                  disabled={busy}
+                  onChange={(next) => void save(() => setPulseAutoFix(fix.id, next))}
+                >
+                  {fix.label}
+                </Toggle>
+                <p className="note">{fix.note}</p>
+              </div>
+            ))}
+          </div>
+        )}
+        {watchers && (
+          <div className="pulse-auto-group">
+            <div className="wb-section-head">
+              <h2>{WATCHERS_TITLE}</h2>
+            </div>
+            <div className="pulse-auto-item">
+              <Toggle
+                checked={watchers.on}
+                disabled={busy}
+                onChange={(next) => void save(() => setPulseAutoFix(watchers.id, next))}
+              >
+                {watchers.label}
+              </Toggle>
+              <p className="note">{watchers.note}</p>
+            </div>
+          </div>
+        )}
         <div className="pulse-auto-group">
           <div className="wb-section-head">
             <h2>{REMINDERS_TITLE}</h2>

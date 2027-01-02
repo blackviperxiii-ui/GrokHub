@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import time
+import threading
 import zipfile
 from pathlib import Path
 
@@ -83,37 +83,116 @@ def pack_dir(src: Path, dest: Path, fmt: str, entry: str) -> None:
             tar.add(path, arcname=path.relative_to(src).as_posix())
 
 
-def ping_worker(entry: Path) -> None:
-    proc = subprocess.Popen(
-        [str(entry)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+CUBE_MM = 20.0
+
+
+def write_cube_3mf(path: Path, size: float = CUBE_MM) -> None:
+    """Write a closed cube as a minimal 3MF package, without trimesh."""
+    corners = [(x, y, z) for z in (0, 1) for y in (0, 1) for x in (0, 1)]
+    quads = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+    vertices = "".join(
+        f'<vertex x="{x * size}" y="{y * size}" z="{z * size}"/>' for x, y, z in corners
     )
-    assert proc.stdin is not None and proc.stdout is not None
-    try:
-        deadline = time.time() + 30
-        ready = False
-        while time.time() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                break
-            compact = line.replace(" ", "")
-            if '"method":"ready"' in compact:
-                ready = True
-                proc.stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}\n')
-                proc.stdin.flush()
-                continue
-            if ready and ('"ok":true' in compact or '"ok": true' in line):
-                proc.stdin.write('{"jsonrpc":"2.0","id":2,"method":"shutdown","params":{}}\n')
-                proc.stdin.flush()
-                return
-        err = proc.stderr.read() if proc.stderr else ""
-        raise SystemExit(f"mesh-worker ping failed: ready={ready} {err}")
-    finally:
-        proc.kill()
-        proc.wait(timeout=10)
+    triangles = "".join(
+        f'<triangle v1="{a}" v2="{b}" v3="{c}"/><triangle v1="{a}" v2="{c}" v3="{d}"/>'
+        for a, b, c, d in quads
+    )
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as package:
+        package.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
+            "</Types>",
+        )
+        package.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Target="/3D/3dmodel.model" Id="rel0" '
+            'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
+            "</Relationships>",
+        )
+        package.writestr(
+            "3D/3dmodel.model",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<model unit="millimeter" xml:lang="en-US" '
+            'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+            f'<resources><object id="1" type="model"><mesh><vertices>{vertices}</vertices>'
+            f"<triangles>{triangles}</triangles></mesh></object></resources>"
+            '<build><item objectid="1"/></build></model>',
+        )
+
+
+def check_cube(method: str, reply: dict) -> None:
+    if "error" in reply:
+        raise SystemExit(f"mesh-worker {method} of a 3MF cube failed: {reply['error'].get('message')}")
+    result = reply.get("result") or {}
+    extents = (result.get("bounds_mm") or {}).get("extents") or []
+    if len(extents) != 3 or any(abs(float(e) - CUBE_MM) > 0.01 for e in extents):
+        raise SystemExit(f"mesh-worker {method} of a 3MF cube measured {extents}")
+    if not result.get("is_watertight"):
+        raise SystemExit(f"mesh-worker {method} of a 3MF cube is not watertight")
+
+
+def ping_worker(entry: Path | list[str]) -> None:
+    """Start the worker, ping it, and have it inspect and repair a 3MF cube."""
+    command = [str(entry)] if isinstance(entry, Path) else entry
+    with tempfile.TemporaryDirectory(prefix="mesh-worker-smoke-") as tmp, tempfile.TemporaryFile(
+        mode="w+", errors="replace"
+    ) as errors:
+        cube = Path(tmp) / "cube.3mf"
+        repaired = Path(tmp) / "repaired.3mf"
+        write_cube_3mf(cube)
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+            text=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        watchdog = threading.Timer(90, proc.kill)
+        watchdog.start()
+
+        def receive() -> dict:
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    errors.seek(0)
+                    raise SystemExit(f"mesh-worker stopped during its smoke test: {errors.read()}")
+                try:
+                    return json.loads(line)
+                except ValueError:
+                    continue
+
+        def call(number: int, method: str, **params: str) -> dict:
+            request = {"jsonrpc": "2.0", "id": number, "method": method, "params": params}
+            proc.stdin.write(json.dumps(request) + "\n")
+            proc.stdin.flush()
+            while True:
+                reply = receive()
+                if reply.get("id") == number:
+                    return reply
+
+        try:
+            while receive().get("method") != "ready":
+                pass
+            if not (call(1, "ping").get("result") or {}).get("ok"):
+                raise SystemExit("mesh-worker ping failed")
+            check_cube("inspect", call(2, "inspect", path=str(cube)))
+            check_cube("repair", call(3, "repair", input_path=str(cube), output_path=str(repaired)))
+            if not repaired.is_file():
+                raise SystemExit("mesh-worker repair of a 3MF cube wrote no file")
+            call(4, "shutdown")
+            proc.wait(timeout=10)
+        finally:
+            watchdog.cancel()
+            proc.kill()
+            proc.wait(timeout=10)
+            proc.stdin.close()
+            proc.stdout.close()
 
 
 def pyinstaller_build(work: Path) -> Path:
@@ -156,6 +235,8 @@ def pyinstaller_build(work: Path) -> Path:
         "--hidden-import",
         "networkx",
         "--hidden-import",
+        "lxml.etree",
+        "--hidden-import",
         "numpy",
         "--hidden-import",
         "manifold3d",
@@ -182,6 +263,7 @@ def install_deps() -> None:
             "trimesh>=4.4",
             "numpy>=1.26",
             "networkx>=3.0",
+            "lxml>=5.0",
         ],
         check=True,
     )

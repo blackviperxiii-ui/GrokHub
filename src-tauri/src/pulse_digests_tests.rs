@@ -3,7 +3,10 @@
 //! cabin lease silences the shell, and an off source stays off.
 
 use super::*;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use nyx_core::steam::SteamGame;
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -393,5 +396,73 @@ fn digests_surface_contextual_continue_learning_and_exclude_raw_chat_noise() {
     assert!(recap_details.contains("Verify whether cargo check catches"));
     assert!(!recap_details.contains("QA check"));
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store that answers JSON the way the live fetcher treats it: `page`
+/// refuses it and `source` serves it.
+struct JsonStore(BTreeMap<String, String>);
+
+impl pulse_feed::Net for JsonStore {
+    fn source(&self, req: &ps::SourceReq, _: Option<&ps::CacheEntry>) -> ps::Fetched {
+        match self.0.get(&req.url) {
+            Some(body) => ps::Fetched::Body {
+                body: body.clone(),
+                etag: None,
+                last_modified: None,
+            },
+            None => ps::Fetched::Failed("HTTP 404".into()),
+        }
+    }
+
+    fn page(&self, _: &str) -> Result<String, String> {
+        Err("not a web page".into())
+    }
+
+    fn image(&self, _: &str) -> Result<Vec<u8>, pulse_feed::FetchErr> {
+        Err(pulse_feed::FetchErr::Gone("HTTP 404".into()))
+    }
+}
+
+#[test]
+fn release_radar_posts_from_the_stores_json() {
+    let dir = temp_config();
+    let details = |id: u32, kind: &str, name: &str, dlc: &[u32], soon: bool| {
+        let body = serde_json::json!({ id.to_string(): { "success": true, "data": {
+            "type": kind, "name": name, "dlc": dlc,
+            "release_date": { "coming_soon": soon, "date": "14 Dec, 2026" }
+        }}});
+        (rr::details_url(id), body.to_string())
+    };
+    let store = JsonStore(BTreeMap::from([
+        details(100, "game", "Star Forge", &[101, 102], false),
+        details(101, "dlc", "Star Forge: Deep Space", &[], true),
+        details(102, "dlc", "Star Forge: Owned Pack", &[], true),
+    ]));
+    let games = || {
+        [(100, "Star Forge", 600), (102, "Owned Pack", 0)]
+            .map(|(app_id, name, playtime_min)| SteamGame {
+                app_id,
+                name: name.into(),
+                last_played: 0,
+                playtime_min,
+            })
+            .to_vec()
+    };
+    assert_eq!(release_radar_with(&ctx(&dir, WED_8AM), &store, games), 1);
+    let cards = live_cards(&dir);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].title, "Coming: Star Forge: Deep Space");
+    assert_eq!(
+        cards[0].body.as_deref(),
+        Some("New DLC for Star Forge. Out 14 Dec, 2026.")
+    );
+    assert_eq!(rr::load(&dir).posted, BTreeSet::from([101]));
+    let next_day = ctx(&dir, WED_8AM + rr::CHECK_EVERY_MS);
+    assert_eq!(
+        release_radar_with(&next_day, &store, games),
+        0,
+        "posted once"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

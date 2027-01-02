@@ -85,16 +85,34 @@ fn receipts(dir: &Path, id: &str) -> Vec<CardReceipt> {
 #[test]
 fn every_switch_starts_off() {
     let d = scratch("off");
+    let shown = view(&d);
+    let watchers = shown.watchers.clone().expect("watchers");
     assert_eq!(
-        view(&d),
+        (watchers.id.as_str(), watchers.label.as_str(), watchers.on),
+        ("nudgeWatchers", "Watch for things worth a heads-up", false)
+    );
+    assert!(
+        watchers
+            .note
+            .starts_with("Read only. Posts a Pulse card about low disk space"),
+        "{}",
+        watchers.note
+    );
+    let fixes = vec![FixRow {
+        id: "crashCheck".into(),
+        label: "Check a crashing program's crash history".into(),
+        note: "Read only. Runs when the card shows up, and what it finds goes on the card.".into(),
+        on: false,
+    }];
+    assert_eq!(
+        shown,
         View {
-            fixes: vec![FixRow {
-                id: "crashCheck".into(),
-                label: "Check a crashing program's crash history".into(),
-                note: "Read only. Runs when the card shows up, and what it finds goes on the card."
-                    .into(),
-                on: false,
-            }],
+            fixes: if cfg!(any(target_os = "linux", windows)) {
+                fixes
+            } else {
+                Vec::new()
+            },
+            watchers: Some(watchers),
             reminders: false,
             pause: PauseRow {
                 on: false,
@@ -109,6 +127,7 @@ fn every_switch_starts_off() {
     );
 }
 
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn switches_save_under_the_cabins_keys_and_keep_other_keys() {
     let d = scratch("keys");
@@ -326,5 +345,60 @@ fn the_crash_watchers_own_card_gets_its_look_when_switched_on() {
                 result: vec!["The Bluetooth service stopped 4 times.".into()],
             }
         ]
+    );
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn the_crash_check_switch_turns_the_crash_watcher_on() {
+    use nyx_core::nudge_watchers::{CrashCount, WatcherSnapshot};
+    let d = scratch("crash-watch");
+    assert!(!crate::nudges::settings(&d).crash_spike);
+    set_fix(&d, "crashCheck", true).unwrap();
+    let settings = crate::nudges::settings(&d);
+    assert!(settings.crash_spike);
+    assert!(!settings.disk_low, "only the crash watcher");
+    let snap = WatcherSnapshot {
+        crashes: vec![CrashCount {
+            app: "bluetoothd".into(),
+            count: 4,
+        }],
+        ..WatcherSnapshot::default()
+    };
+    let posted = crate::nudges::tick_with(&d, &settings, &snap, "2027-01-15", NOW).unwrap();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].title, "bluetoothd crashed several times recently");
+    set_fix(&d, "crashCheck", false).unwrap();
+    assert!(!crate::nudges::settings(&d).crash_spike);
+}
+
+#[test]
+fn the_watchers_switch_saves_under_the_cabins_key() {
+    let d = scratch("watchers");
+    std::fs::write(
+        d.join("app.json"),
+        r#"{"focusHelp":true,"nudgeWatchers":{"dailyMax":2}}"#,
+    )
+    .unwrap();
+    let on = set_fix(&d, "nudgeWatchers", true).unwrap();
+    assert!(on.watchers.unwrap().on);
+    let s = crate::nudges::settings(&d);
+    assert!(s.disk_low && s.steam_patch);
+    assert_eq!(s.peripheral, cfg!(target_os = "linux"));
+    assert!(!s.gpu_driver && !s.crash_spike);
+    assert_eq!(s.daily_max, 2);
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join("app.json")).unwrap()).unwrap();
+    assert_eq!(saved["focusHelp"], json!(true));
+    assert_eq!(saved["nudgeWatchers"]["diskLow"], json!(true));
+
+    let off = set_fix(&d, "nudgeWatchers", false).unwrap();
+    assert!(!off.watchers.unwrap().on);
+    assert_eq!(
+        crate::nudges::settings(&d),
+        nyx_core::nudge_watchers::NudgeWatcherSettings {
+            daily_max: 2,
+            ..Default::default()
+        }
     );
 }

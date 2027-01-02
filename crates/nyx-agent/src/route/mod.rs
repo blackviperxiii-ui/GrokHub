@@ -520,7 +520,13 @@ fn send_call(
                     || rule == "code:local_only:heavy_stand_in"
             });
             local_live::note_under_bar(&call.conversation_id, under_bar);
-            local::serve_model(&call.class, Some(&sent.model), &text, cancel)
+            local::serve_model(
+                &call.class,
+                Some(&sent.model),
+                &sent.request(),
+                &text,
+                cancel,
+            )
         } else if crate::chatgpt_plan::is_model(&sent.model) {
             crate::chatgpt_plan::stream_model(
                 &dir,

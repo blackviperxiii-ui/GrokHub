@@ -369,13 +369,12 @@ jobs:
             `curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install.sh | bash`,
             which checks the signature first (`--from-source` builds a clone instead).
 
-            **Windows (Microsoft Store — Windows 11 Smart App Control path):** install
-            from Microsoft Store (the Store signs `Nyx-Agent-*.msix` on ingestion so
-            Windows 11 Smart App Control allows it without a paid certificate).
-
-            **Windows (direct download):** run `Nyx-Agent-Setup-*.exe` (Authenticode-signed
+            **Windows:** run `Nyx-Agent-Setup-*.exe` (Authenticode-signed
             with Azure Artifact Signing when the release workflow's Azure OIDC repo
             variables are set; otherwise SmartScreen or Smart App Control may block it).
+
+            `Nyx-Agent-*.msix` is for Microsoft Store submission only and can't be
+            installed directly. Use the installer above.
 
             **macOS (Apple silicon):** `nyx-agent-v*-macos-arm64.dmg` (tagged and
             nightly releases; per-merge beta builds skip it). The .dmg isn't
