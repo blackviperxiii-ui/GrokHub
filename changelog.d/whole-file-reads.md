@@ -1,0 +1,1 @@
+- Coding: large file reads and searches in project chats now reach the model whole, and the full text of summarized tool output is kept in the app's config folder so it no longer shows up in git status.
