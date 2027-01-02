@@ -166,6 +166,9 @@ pub struct ToolOutput {
     pub error_kind: Option<ToolErrorKind>,
     /// One-line recovery hint for the model; `None` when no kind was set.
     pub recovery_hint: Option<String>,
+    /// The `preference` tool stored the user's answer. Its other successes
+    /// store nothing.
+    pub preference_saved: bool,
 }
 
 impl ToolOutput {
@@ -177,6 +180,7 @@ impl ToolOutput {
             mcp_app: None,
             error_kind: None,
             recovery_hint: None,
+            preference_saved: false,
         }
     }
 
@@ -188,6 +192,7 @@ impl ToolOutput {
             mcp_app: None,
             error_kind: None,
             recovery_hint: None,
+            preference_saved: false,
         }
     }
 
@@ -203,6 +208,7 @@ impl ToolOutput {
             mcp_app: None,
             error_kind: Some(kind),
             recovery_hint: Some(hint),
+            preference_saved: false,
         }
     }
 

@@ -480,6 +480,7 @@ pub(super) fn execute_tool_batch(
             }
         }
         crate::post_check::note_ran(&mut kept.ran, call, &output);
+        kept.preference_saved |= output.preference_saved;
         if matches!(
             state.zero_tool_guard,
             super::ZeroToolGuard::Initial

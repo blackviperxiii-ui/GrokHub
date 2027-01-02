@@ -86,12 +86,12 @@ fn the_installed_mesh_worker_is_the_one_that_runs() {
     let _ = fs::remove_dir_all(cfg);
 }
 
-const ALL_NODES: &str = r#"{"SaveMeshSTL":{},"Trellis2ModelLoader":{},"Trellis2GenerateMesh":{},"Hunyuan3D21ModelLoader":{},"Hunyuan3D21GenerateMesh":{}}"#;
+pub(super) const ALL_NODES: &str = r#"{"SaveMeshSTL":{},"Trellis2ModelLoader":{},"Trellis2GenerateMesh":{},"Hunyuan3D21ModelLoader":{},"Hunyuan3D21GenerateMesh":{}}"#;
 const TRIPO_NODES: &str = r#"{"SaveMeshSTL":{},"TripoSGModelLoader":{},"TripoSGGenerateMesh":{}}"#;
 const PLAIN_NODES: &str = r#"{"KSampler":{},"LoadImage":{}}"#;
 
 /// A ComfyUI that lists `nodes` and answers until the test ends.
-fn spawn_fake_comfyui(nodes: &'static str) -> String {
+pub(super) fn spawn_fake_comfyui(nodes: &'static str) -> String {
     let stl_bytes = cube_ascii_stl(20.0).into_bytes();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
