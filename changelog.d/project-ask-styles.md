@@ -1,0 +1,1 @@
+- Coding: review, investigation, planning, docs and commit asks in a project chat get their own guidance without build or research checklists, and everyday fix wording such as "please correct it" reads as a repair.
