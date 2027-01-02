@@ -1,0 +1,37 @@
+{
+  "about": "A Latin-1 file keeps its encoding through an edit.",
+  "area": "edit",
+  "finding": "G6",
+  "fix": "C6",
+  "recorded": "fail",
+  "repo": "text",
+  "latin1": {
+    "c.txt": "café\nline\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "read": "c.txt"
+        },
+        {
+          "edit": [
+            "c.txt",
+            "line",
+            "LINE"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "file": {
+        "path": "c.txt",
+        "latin1": true,
+        "is": "café\nLINE\n"
+      }
+    }
+  ]
+}

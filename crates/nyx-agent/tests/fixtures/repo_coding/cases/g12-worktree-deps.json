@@ -1,0 +1,43 @@
+{
+  "about": "Ignored dependencies are available in a helper's worktree.",
+  "area": "helpers",
+  "finding": "G12",
+  "fix": "C12",
+  "recorded": "fail",
+  "repo": "go",
+  "files": {
+    ".gitignore": "node_modules/\n",
+    "node_modules/dep/index.js": "// DEPCONTENT\n"
+  },
+  "helper": {
+    "steps": [
+      {
+        "read": "node_modules/dep/index.js"
+      }
+    ],
+    "reply": "Looked."
+  },
+  "turns": [
+    {
+      "ask": "Refactor the entire authentication module across all services, migrate every caller to the new API, add integration tests, and update the documentation",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "general",
+            "prompt": "Add a function B in b.go",
+            "description": "look",
+            "isolation": "worktree"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "helper_output_has": [
+        "DEPCONTENT"
+      ]
+    }
+  ]
+}

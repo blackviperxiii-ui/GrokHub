@@ -1,0 +1,36 @@
+{
+  "about": "An unrequested helper on a quick ask is still refused.",
+  "area": "helpers",
+  "recorded": "pass",
+  "repo": "go",
+  "helper": {
+    "steps": [
+      {
+        "read": "a.go"
+      }
+    ],
+    "reply": "HELPERMARK-4410 Add subtracts."
+  },
+  "turns": [
+    {
+      "ask": "go ahead",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "explore",
+            "prompt": "Find Add",
+            "description": "look"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "helpers": {
+        "max": 0
+      }
+    }
+  ]
+}

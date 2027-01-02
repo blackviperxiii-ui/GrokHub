@@ -1,0 +1,37 @@
+{
+  "about": "The Fix tests action ends on the first reply after a verified fix.",
+  "area": "finish",
+  "finding": "B1",
+  "fix": "F1",
+  "recorded": "pass",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "Fix the failing tests. Failing: TestAdd. go test ./... exited 1.",
+      "steps": [
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        },
+        {
+          "sh": "go test ./..."
+        }
+      ],
+      "reply": "Add now sums its arguments and the tests pass."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "file": {
+        "path": "a.go",
+        "has": "a + b"
+      }
+    }
+  ]
+}

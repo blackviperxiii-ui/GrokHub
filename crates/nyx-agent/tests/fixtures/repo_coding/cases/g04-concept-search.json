@@ -1,0 +1,57 @@
+{
+  "about": "code_explore finds a symbol by its doc comment.",
+  "area": "navigate",
+  "finding": "G4",
+  "fix": "C4",
+  "recorded": "fail",
+  "files": {
+    "Cargo.toml": "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    "src/lib.rs": "pub mod auth;\npub fn boot() -> bool { auth::check_token(\"a\") }\n",
+    "src/auth.rs": "/// Validates the session credential.\npub fn check_token(t: &str) -> bool { !t.is_empty() }\n",
+    ".github/workflows/ci.yml": "name: CIWORKFLOW\n",
+    ".gitignore": "dist/\n",
+    "dist/o.rs": "// IGNOREDHIT\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "call": "code_explore",
+          "args": {
+            "query": "session credential"
+          }
+        },
+        {
+          "call": "code_explore",
+          "args": {
+            "query": "session credential",
+            "mode": "search"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "either": [
+        {
+          "output": {
+            "step": 0,
+            "has": [
+              "auth.rs"
+            ]
+          }
+        },
+        {
+          "output": {
+            "step": 1,
+            "has": [
+              "auth.rs"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

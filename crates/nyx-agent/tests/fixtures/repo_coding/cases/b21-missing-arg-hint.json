@@ -1,0 +1,31 @@
+{
+  "about": "A missing argument gets no missing-path hint.",
+  "area": "hints",
+  "finding": "B21",
+  "fix": "F14",
+  "recorded": "fail",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "call": "grep",
+          "args": {
+            "glob": "*.go"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "output": {
+        "step": 0,
+        "lacks": [
+          "That path failed to read"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "about": "A foreground helper's result arrives once.",
+  "area": "helpers",
+  "finding": "B26",
+  "fix": "F16",
+  "recorded": "fail",
+  "repo": "go",
+  "helper": {
+    "steps": [
+      {
+        "read": "a.go"
+      }
+    ],
+    "reply": "HELPERMARK-4410 Add subtracts."
+  },
+  "turns": [
+    {
+      "ask": "Refactor the entire authentication module across all services, migrate every caller to the new API, add integration tests, and update the documentation",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "explore",
+            "prompt": "Find what Add does",
+            "description": "look"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "helpers": {
+        "min": 1
+      }
+    },
+    {
+      "count": {
+        "text": "HELPERMARK-4410",
+        "is": 1
+      }
+    }
+  ]
+}

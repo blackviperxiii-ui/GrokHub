@@ -1,0 +1,48 @@
+{
+  "about": "A code todo tagged kind \"update\" closes after the edit.",
+  "area": "todos",
+  "finding": "B4",
+  "fix": "F3",
+  "recorded": "fail",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        },
+        {
+          "sh": "go test ./..."
+        },
+        {
+          "call": "todo_write",
+          "args": {
+            "todos": [
+              {
+                "id": "1",
+                "content": "Fix Add",
+                "status": "completed",
+                "findings": [
+                  "done"
+                ],
+                "kind": "update"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "todos": {
+        "1": "completed"
+      }
+    }
+  ]
+}

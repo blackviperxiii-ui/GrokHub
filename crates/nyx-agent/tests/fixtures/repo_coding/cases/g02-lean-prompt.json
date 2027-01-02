@@ -1,0 +1,19 @@
+{
+  "about": "The project chat system prompt is 16 KB or less.",
+  "area": "prompt",
+  "finding": "G2",
+  "fix": "C2",
+  "recorded": "fail",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": []
+    }
+  ],
+  "expect": [
+    {
+      "system_max_bytes": 16384
+    }
+  ]
+}

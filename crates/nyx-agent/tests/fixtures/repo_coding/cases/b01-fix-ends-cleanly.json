@@ -1,0 +1,40 @@
+{
+  "about": "Read, fix, test and reply ends on the first reply.",
+  "area": "finish",
+  "finding": "B1",
+  "fix": "F1",
+  "recorded": "pass",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "Fix the bug in a.go so the tests pass.",
+      "steps": [
+        {
+          "read": "a.go"
+        },
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        },
+        {
+          "sh": "go test ./..."
+        }
+      ],
+      "reply": "Add now sums its arguments and the tests pass."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "file": {
+        "path": "a.go",
+        "has": "a + b"
+      }
+    }
+  ]
+}
