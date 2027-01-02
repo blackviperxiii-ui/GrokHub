@@ -3275,6 +3275,9 @@ async fn run_automation_now(
     let settings = current(&state);
     let config_dir = state.config_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if let Some(ran) = automations::run_now_without_model(&config_dir, &id) {
+            return ran;
+        }
         let (route, gate) = run_now_route(&settings, by, &config_dir)?;
         automations::run_now(
             &config_dir,

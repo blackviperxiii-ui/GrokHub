@@ -1,10 +1,10 @@
-//! Pre-run checks for scheduled automations: required binaries, named
-//! connectors, and model-route readiness. Fail fast before a claim or a
-//! model call so a broken job does not burn tokens.
+//! Pre-run checks for scheduled automations: broken connectors and
+//! model-route readiness. Fail fast before a claim or a model call so a
+//! broken job does not burn tokens. A check command's program is judged by
+//! the shell that runs it ([`missing_command`]).
 
 use crate::automation::Automation;
 use crate::automation_check::CheckGate;
-use crate::recipe::{bin_on_path, default_bin_extra_dirs};
 
 /// Why a job must not fire yet. Shown on the row and in the ran event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,12 +34,8 @@ pub struct PreflightCtx<'a> {
     /// Configured connector names that exist but are not ready
     /// (disabled, needs sign-in, or last check failed).
     pub blocked_connectors: &'a [(String, String)],
-    /// All configured connector names (ready or not), for "mentioned but missing".
+    /// All configured connector names (ready or not).
     pub configured_connectors: &'a [String],
-    /// Optional PATH override for tests. `None` reads the process PATH.
-    pub path_env: Option<&'a str>,
-    /// Home for sidecar bin dirs; empty skips them.
-    pub home: &'a str,
 }
 
 impl<'a> PreflightCtx<'a> {
@@ -51,8 +47,6 @@ impl<'a> PreflightCtx<'a> {
             ready_connectors: &[],
             blocked_connectors: &[],
             configured_connectors: &[],
-            path_env: None,
-            home: "",
         }
     }
 }
@@ -65,25 +59,53 @@ pub fn needs_model_route(gate: &CheckGate, script_only: bool) -> bool {
     !script_only && !gate.no_agent
 }
 
-/// First program token of a check command (`git -C …` → `git`).
-pub fn check_binary(cmd: &str) -> Option<&str> {
-    let cmd = cmd.trim();
-    if cmd.is_empty() {
+/// The exit code of a check whose shell could not find a command.
+pub const COMMAND_NOT_FOUND: i32 = 127;
+
+/// The error text of a check receipt.
+fn receipt_stderr(receipt: &str) -> &str {
+    let after = receipt.find("\nexit ").map_or(receipt, |at| &receipt[at..]);
+    after
+        .split_once("[stderr]")
+        .map_or("", |(_, err)| err.trim())
+}
+
+fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
+/// The block for a check whose shell could not find a command it names.
+pub fn missing_command(receipt: &str) -> Option<PreflightBlock> {
+    if crate::night_check_exit_code(receipt) != COMMAND_NOT_FOUND {
         return None;
     }
-    // Skip leading ENV=value tokens.
-    for tok in cmd.split_whitespace() {
-        if tok.contains('=') && !tok.starts_with('-') {
-            continue;
-        }
-        let name = tok.trim_matches(|c| c == '"' || c == '\'');
-        if name.is_empty() || name.contains('/') || name.contains('\\') {
-            return None;
-        }
-        return Some(name);
-    }
-    None
+    let said = first_line(receipt_stderr(receipt)).unwrap_or("the check's program");
+    // bash prefixes "bash: line 1: ".
+    let said = match said.strip_prefix("bash: ") {
+        Some(rest) => match rest.strip_prefix("line ").and_then(|r| r.split_once(": ")) {
+            Some((_, rest)) => rest,
+            None => rest,
+        },
+        None => said,
+    };
+    Some(PreflightBlock {
+        reasons: vec![format!("command not found: {said}")],
+    })
 }
+
+/// Why a failed check failed, for the row. `None` when it passed, or exited
+/// non-zero without an error message: that is how `test -f x` says "not now".
+pub fn check_failure(receipt: &str) -> Option<String> {
+    let code = crate::night_check_exit_code(receipt);
+    if code == 0 {
+        return None;
+    }
+    let said = first_line(receipt_stderr(receipt))?;
+    Some(format!("exit {code}: {said}"))
+}
+
+/// Other words for what a configured connector serves.
+const ALIASES: &[(&str, &[&str])] = &[("atlassian", &["jira", "confluence"])];
 
 /// Connector-shaped words in `text` that match a known configured name.
 pub fn mentioned_connectors<'a>(text: &str, known: &'a [String]) -> Vec<&'a str> {
@@ -112,85 +134,34 @@ pub fn mentioned_connectors<'a>(text: &str, known: &'a [String]) -> Vec<&'a str>
         if needle.is_empty() {
             continue;
         }
-        let pat = format!(" {needle} ");
-        if padded.contains(&pat) && !out.contains(&name.as_str()) {
+        let aliases = ALIASES
+            .iter()
+            .filter(|(served_by, _)| *served_by == needle)
+            .flat_map(|(_, words)| words.iter().copied());
+        let named = std::iter::once(needle.as_str())
+            .chain(aliases)
+            .any(|word| padded.contains(&format!(" {word} ")));
+        if named && !out.contains(&name.as_str()) {
             out.push(name.as_str());
         }
     }
     out
 }
 
-/// Built-in names scanned even when no connector is configured yet, so a
-/// job that names Linear/GitHub fails closed before a token spend.
-pub const WELL_KNOWN_CONNECTORS: &[&str] = &[
-    "linear",
-    "github",
-    "slack",
-    "notion",
-    "gmail",
-    "google-calendar",
-    "discord",
-    "jira",
-    "asana",
-    "todoist",
-];
-
-fn well_known_mentions(text: &str) -> Vec<&'static str> {
-    let padded = format!(
-        " {} ",
-        text.to_ascii_lowercase()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    ' '
-                }
-            })
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    WELL_KNOWN_CONNECTORS
-        .iter()
-        .copied()
-        .filter(|n| padded.contains(&format!(" {n} ")))
-        .collect()
-}
-
-fn binary_ready(name: &str, ctx: &PreflightCtx<'_>) -> bool {
-    let path = ctx
-        .path_env
-        .map(str::to_string)
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
-    let extras = default_bin_extra_dirs(ctx.home);
-    let extra_refs: Vec<&str> = extras.iter().map(String::as_str).collect();
-    if bin_on_path(name, &path, &extra_refs) {
-        return true;
-    }
-    // Windows installs often omit the .exe in the command string.
-    #[cfg(windows)]
-    {
-        let exe = format!("{name}.exe");
-        if bin_on_path(&exe, &path, &extra_refs) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Validate `job` against live facts. `script_only` skips the model-route
-/// check (the run is the check output alone).
+/// Validate `job` against live facts. A script-only job needs neither a
+/// model route nor a connector. Naming a service with no connector set up
+/// never blocks: the web or a command line tool may serve it.
 pub fn preflight(
     job: &Automation,
     script_only: bool,
     ctx: &PreflightCtx<'_>,
 ) -> Option<PreflightBlock> {
+    if !needs_model_route(&job.gate, script_only) {
+        return None;
+    }
     let mut reasons = Vec::new();
 
-    if needs_model_route(&job.gate, script_only) && !ctx.route_ready {
+    if !ctx.route_ready {
         let why = ctx.route_error.trim();
         reasons.push(if why.is_empty() {
             "no model route (sign in or add a key)".into()
@@ -199,14 +170,7 @@ pub fn preflight(
         });
     }
 
-    if let Some(bin) = check_binary(&job.check_command) {
-        if !binary_ready(bin, ctx) {
-            reasons.push(format!("missing binary `{bin}` on PATH"));
-        }
-    }
-
     let hay = format!("{} {}", job.instructions, job.check_command);
-    // Configured connectors the job names.
     for name in mentioned_connectors(&hay, ctx.configured_connectors) {
         if ctx.ready_connectors.iter().any(|n| n == name) {
             continue;
@@ -218,26 +182,7 @@ pub fn preflight(
             } else {
                 format!("connector `{name}` is not ready ({detail})")
             });
-        } else {
-            reasons.push(format!("connector `{name}` is not configured"));
         }
-    }
-    // Well-known names with no matching configured entry.
-    for name in well_known_mentions(&hay) {
-        let known = ctx
-            .configured_connectors
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(name));
-        if known {
-            continue;
-        }
-        if reasons
-            .iter()
-            .any(|r| r.contains(&format!("connector `{name}`")))
-        {
-            continue;
-        }
-        reasons.push(format!("connector `{name}` is not configured"));
     }
 
     if reasons.is_empty() {
@@ -292,14 +237,6 @@ mod tests {
     }
 
     #[test]
-    fn check_binary_skips_env_and_takes_the_program() {
-        assert_eq!(check_binary("git status"), Some("git"));
-        assert_eq!(check_binary("PATH=/bin git -C /tmp status"), Some("git"));
-        assert_eq!(check_binary(""), None);
-        assert_eq!(check_binary("/usr/bin/git status"), None);
-    }
-
-    #[test]
     fn missing_route_blocks_a_model_job() {
         let a = job("", "every day at 9 summarize the board", false);
         let block = preflight(
@@ -315,27 +252,37 @@ mod tests {
     }
 
     #[test]
-    fn missing_binary_blocks_before_a_run() {
-        let a = job("definitely-not-a-real-bin-961 --help", "check disk", true);
-        let ctx = PreflightCtx {
-            route_ready: true,
-            route_error: "",
-            ready_connectors: &[],
-            blocked_connectors: &[],
-            configured_connectors: &[],
-            path_env: Some("/usr/bin:/bin"),
-            home: "",
-        };
-        let block = preflight(&a, true, &ctx).expect("blocked");
+    fn a_command_the_shell_cannot_find_blocks_after_the_check() {
+        let receipt = crate::run_night_check_command("definitely-not-a-real-bin-961 --help");
+        let block = missing_command(&receipt).expect(&receipt);
+        assert!(
+            block.line().starts_with("Preflight: command not found: "),
+            "{}",
+            block.line()
+        );
         assert!(
             block.line().contains("definitely-not-a-real-bin-961"),
             "{}",
             block.line()
         );
+        let quiet = crate::run_night_check_command("exit 1");
+        assert_eq!(missing_command(&quiet), None, "{quiet}");
+        assert_eq!(check_failure(&quiet), None, "{quiet}");
+        assert_eq!(
+            missing_command("$ x\nexit 127 · 2ms\n[stderr]\nbash: line 1: x: command not found")
+                .expect("blocked")
+                .line(),
+            "Preflight: command not found: x: command not found"
+        );
+        assert_eq!(
+            check_failure("$ ls /x\nexit 2 · 2ms\n[stderr]\nls: cannot access '/x'\n").as_deref(),
+            Some("exit 2: ls: cannot access '/x'")
+        );
+        assert_eq!(check_failure("$ ls\nexit 0 · 2ms\n"), None);
     }
 
     #[test]
-    fn missing_or_blocked_connector_fails_closed() {
+    fn a_blocked_connector_fails_closed() {
         let a = job(
             "",
             "every day at 9 sync Linear issues into the board",
@@ -349,25 +296,14 @@ mod tests {
             ready_connectors: &[],
             blocked_connectors: &blocked,
             configured_connectors: &configured,
-            path_env: Some("/usr/bin"),
-            home: "",
         };
         let block = preflight(&a, false, &ctx).expect("blocked");
         assert!(block.line().contains("linear"), "{}", block.line());
         assert!(block.line().contains("sign-in"), "{}", block.line());
 
-        let a2 = job("", "every day at 9 pull Notion pages", false);
-        let empty = PreflightCtx {
-            route_ready: true,
-            route_error: "",
-            ready_connectors: &[],
-            blocked_connectors: &[],
-            configured_connectors: &[],
-            path_env: Some("/usr/bin"),
-            home: "",
-        };
-        let block2 = preflight(&a2, false, &empty).expect("blocked");
-        assert!(block2.line().contains("notion"), "{}", block2.line());
+        // Configured, neither ready nor broken: nothing says it is broken.
+        let a2 = job("", "every day at 9 check GitHub trending", false);
+        assert_eq!(preflight(&a2, false, &ctx), None);
     }
 
     #[test]
@@ -384,5 +320,51 @@ mod tests {
         assert!(failed.health.failing());
         assert!(failed.health.error.contains("no model route"));
         assert!(failed.next_run.unwrap() > 1_000);
+    }
+
+    #[test]
+    fn shell_syntax_and_unconfigured_connectors_do_not_block() {
+        let ctx = PreflightCtx::route_only(true, "");
+        for cmd in [
+            "cd x && git status",
+            "if [ -f /x ]; then echo yes; fi",
+            "Get-PSDrive C",
+        ] {
+            assert_eq!(
+                preflight(&job(cmd, "look", false), false, &ctx),
+                None,
+                "{cmd}"
+            );
+        }
+        let github = job("", "every day at 9 check GitHub trending", false);
+        assert_eq!(preflight(&github, false, &ctx), None);
+
+        let configured = vec!["atlassian".to_string(), "github".to_string()];
+        let ready = vec!["atlassian".to_string()];
+        let blocked = vec![("github".to_string(), "needs sign-in".to_string())];
+        let ctx = PreflightCtx {
+            ready_connectors: &ready,
+            blocked_connectors: &blocked,
+            configured_connectors: &configured,
+            ..ctx
+        };
+        let jira = job("", "every day at 9 list my Jira issues", false);
+        assert_eq!(preflight(&jira, false, &ctx), None);
+        let script = job("gh pr list --repo github.com/o/r", "list prs", true);
+        assert_eq!(preflight(&script, true, &ctx), None);
+        assert_eq!(
+            preflight(&github, false, &ctx).expect("broken").line(),
+            "Preflight: connector `github` is not ready (needs sign-in)"
+        );
+        let broken = vec![("atlassian".to_string(), "needs sign-in".to_string())];
+        let ctx = PreflightCtx {
+            ready_connectors: &[],
+            blocked_connectors: &broken,
+            ..ctx
+        };
+        assert_eq!(
+            preflight(&jira, false, &ctx).expect("broken").line(),
+            "Preflight: connector `atlassian` is not ready (needs sign-in)"
+        );
     }
 }

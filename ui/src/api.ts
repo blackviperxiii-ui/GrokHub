@@ -1567,6 +1567,8 @@ export interface BlueprintSlot {
   key: string;
   label: string;
   placeholder: string;
+  /** Set on a path field: the shell whose quoting the value needs. */
+  pathShell?: "bash" | "powershell";
 }
 
 /** A slot-filled starter on the Automations Blueprints gallery. */

@@ -1,0 +1,5 @@
+- Automations: check commands can use shell syntax and PowerShell cmdlets, and only a command the shell can't find or a set-up connector that is broken stops a job.
+- Automations: schedules understand hours, noon, midnight and "p.m.", and a time that can't be read is refused.
+- Automations: starters use commands for your OS and folders that exist, failed checks show on the row, and Run now on a "without AI" job runs only its check.
+- Routines: a watched folder that drops out and returns no longer reruns old files, crowded folders pick up new files, and timers follow daylight saving.
+- Board watcher: a claimed card is queued once on the Workboard and runs in its project, waiting out Halt.
