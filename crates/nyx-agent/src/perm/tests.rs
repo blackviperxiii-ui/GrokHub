@@ -2371,6 +2371,7 @@ fn a_deny_rule_reaches_a_path_outside_the_workspace() {
         "/home/user/public/notes.txt"
     ));
 }
+
 fn attended(policy: &Policy, workspace: &Path, name: &str, arguments: &str) -> Decision {
     gate::decide_with(
         &gate(PermMode::Auto, true),
@@ -2411,8 +2412,8 @@ fn a_bash_deny_rule_holds_inside_lines_the_splitter_gives_up_on() {
         (publish, shell("out=$(npm publish --tag next)")),
         (publish, shell("timeout 60 npm publish --tag ${TAG}")),
         (
-            "Bash(npm publish *)",
-            shell("cd pkg && npm publish --tag \"$(cat <<'EOF'\nDon't drop the cache\nEOF\n)\""),
+            "Bash(git commit *)",
+            shell("git add . && git commit -m \"$(cat <<'EOF'\nDon't drop the cache\nEOF\n)\""),
         ),
         (
             "Bash(git commit *)",
@@ -2421,6 +2422,8 @@ fn a_bash_deny_rule_holds_inside_lines_the_splitter_gives_up_on() {
         ("Bash(curl *)", shell("cd out && curl -s \"$URL\" -o a")),
         ("Bash(curl *)", shell("cd out && curl -s $URL &")),
     ];
+    // The user asked for this work, so only a deny rule can stop it.
+    let _ask = crate::harness::provenance::ask_for_test("Push and publish it");
     for powershell in [false, true] {
         split::TEST_POWERSHELL.set(Some(powershell));
         for (rule, args) in &rows {
@@ -2437,21 +2440,6 @@ fn a_bash_deny_rule_holds_inside_lines_the_splitter_gives_up_on() {
                 "{args} powershell={powershell}"
             );
         }
-        // The gate may stop this commit on its own, so ask the rule engine.
-        let deny = policy_of(&[("Bash(git commit *)", Action::Deny)], &[]);
-        let commit =
-            shell("git add . && git commit -m \"$(cat <<'EOF'\nDon't drop the cache\nEOF\n)\"");
-        assert_eq!(
-            at(
-                &deny,
-                PermMode::Auto,
-                true,
-                false,
-                "run_terminal_command",
-                &commit
-            ),
-            refused("run_terminal_command")
-        );
         let deny = policy_of(&[("Bash(curl *)", Action::Deny)], &[]);
         for command in [
             "cd out && printf '%s' \"skip; curl $URL\"",
