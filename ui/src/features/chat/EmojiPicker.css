@@ -1,0 +1,26 @@
+/* The hover toolbar floats past its message, so a narrow chat column used to
+   cut off its last buttons. It wraps onto a second row instead. The 64px
+   covers the avatar beside a reply and the thread's scrollbar. */
+@container chat-column (min-width: 0px) {
+  @media (hover: hover) and (pointer: fine) {
+    .msg-block .msg-actions {
+      flex-wrap: wrap;
+      width: max-content;
+      max-width: calc(100cqi - 64px);
+    }
+
+    .msg-block .msg-quick-emojis {
+      flex-wrap: wrap;
+    }
+
+    .msg-block.user .msg-actions {
+      justify-content: flex-end;
+    }
+
+    /* Anchored to the toolbar, so a wrapped Regenerate button can't push its
+       choices out of the thread. */
+    .msg-block .msg-regen {
+      position: static;
+    }
+  }
+}

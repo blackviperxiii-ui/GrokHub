@@ -1,0 +1,6 @@
+- Backups taken before a delete now cover files matched by wildcards, braces, variables and comma lists, follow `cd`, and skip flag values. A delete whose files can't be worked out in advance still runs and is marked as a partial backup.
+- Only the deleting part of a command is backed up, and a failed command is rolled back automatically only when it was a single step.
+- Deleting skills, automations and connections works again. Undo brings back deleted git branches, and piped `Remove-Item` and redirected deletes run.
+- PowerShell registry edits and `reg import` are backed up, including new keys on non-English Windows. Backups with nothing to restore say so and no longer offer Undo.
+- `/rewind` covers edits made by helpers in the same workspace and skips steps that changed nothing. Chats that changed no files no longer push out older rewind history, and editing `.gitignore` no longer lists existing files as new.
+- Restart, shutdown, disk format and partition commands follow one rule on every platform: they run in a chat you are in, and in unattended jobs only when the job asks for them.

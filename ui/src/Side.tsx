@@ -1,5 +1,5 @@
-import { Markdown } from "./Markdown";
-import { displayText } from "./md";
+import { LongReply } from "./features/chat/LongReply";
+import "./features/chat/SideCards.css";
 
 /** A side answer runs under `<chat>~side-<n>`; its events carry that id
  * (src-tauri/src/turns.rs). */
@@ -62,7 +62,7 @@ export function SideCards({
               </p>
             ) : (
               <div className="side-answer">
-                <Markdown text={displayText(side.answer)} />
+                <LongReply text={side.answer} />
               </div>
             )}
             <div className="card-buttons">
