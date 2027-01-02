@@ -206,10 +206,10 @@ pub fn schema() -> Value {
     schema_with("A self-contained brief; the helper sees only this and the project rules. Required: goal, acceptance (one check or more), report.format, target (writes or reads).")
 }
 
-/// [`schema`] outside normal Chat, where a project chat fills in what an
-/// order leaves out and waits on `depends_on`.
+/// [`schema`] in a project chat, which fills in what an order leaves out
+/// and waits on `depends_on`.
 pub(crate) fn code_schema() -> Value {
-    schema_with("A self-contained brief. Required: goal; in a project chat the rest is filled in. depends_on: task ids or titles to wait for.")
+    schema_with("A self-contained brief. Required: goal; the rest is filled in. depends_on: task ids or titles to wait for.")
 }
 
 fn schema_with(description: &str) -> Value {

@@ -144,10 +144,10 @@ pub fn spawn_schema() -> Value {
                 "run_in_background": {"type": "boolean"},
                 "isolation": {"type": "string"},
                 "redo": {"type": "string"},
-                "work_order": if crate::tools::registry::bound_chat_only() {
-                    crate::work_order::schema()
-                } else {
+                "work_order": if crate::tools::registry::bound_project() {
                     crate::work_order::code_schema()
+                } else {
+                    crate::work_order::schema()
                 }
             },
             "additionalProperties": false
@@ -1891,7 +1891,7 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         shared_permits: Some(Arc::clone(&job.permits)),
         shared_desktop: job.desktop.clone(),
         plan: Default::default(),
-};
+    };
     let background = job.background;
     let parent_session = job.parent_session.clone();
     // A review helper's findings are kept for its record, every card of them.
@@ -3257,7 +3257,7 @@ mod tests {
             shared_permits: Some(Arc::clone(permits)),
             shared_desktop: None,
             plan: Default::default(),
-};
+        };
         let mut history = Vec::new();
         let out = crate::run_loop(&input, &mut history, "go", None, on_event);
         (out, history)

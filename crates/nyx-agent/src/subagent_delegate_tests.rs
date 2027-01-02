@@ -59,6 +59,7 @@ struct Script {
     hold: Option<(String, usize)>,
     lead_calls: usize,
     lead_outputs: Vec<String>,
+    lead_tools: String,
     judged: Vec<String>,
     calls: u32,
 }
@@ -139,6 +140,7 @@ impl ModelClient for Fake {
             None => {
                 script.lead_calls += 1;
                 script.lead_outputs = outputs(req);
+                script.lead_tools = serde_json::to_string(&req.tools).unwrap();
                 script.lead.pop_front()
             }
             Some(child) => {
@@ -248,6 +250,10 @@ impl Chat {
         self.fake.script.lock().unwrap().lead_outputs.clone()
     }
 
+    fn offered(&self) -> String {
+        self.fake.script.lock().unwrap().lead_tools.clone()
+    }
+
     fn order(&self) -> Vec<String> {
         self.fake.script.lock().unwrap().order.clone()
     }
@@ -323,6 +329,9 @@ fn a_plain_prompt_starts_a_helper_whose_change_passes_the_projects_tests() {
     go_project(&chat);
     chat.helper("s1", vec![edit("a - b", "a + b")]);
     let out = chat.turn();
+    assert!(chat
+        .offered()
+        .contains("Required: goal; the rest is filled in."));
     let first = chat.first("s1");
     assert!(
         first.contains("Work order: fix add\nGoal: Fix Add in a.go\nFiles:\n- a.go"),
@@ -568,4 +577,5 @@ fn a_chat_without_a_project_keeps_plain_prompts_as_they_were() {
         out[0]
     );
     assert!(!out[0].contains("result block:"), "{}", out[0]);
+    assert!(chat.offered().contains("Required: goal, acceptance"));
 }
