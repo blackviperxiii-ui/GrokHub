@@ -621,9 +621,11 @@ mod tests {
                 block.contains("apply those fixes yourself"),
                 "{os}: missing apply-yourself contract\n{block}"
             );
+            let mut no_echo = block.split("never echo ").skip(1);
             assert!(
-                block.contains("never echo checklist wording")
-                    || block.contains("never echo internal checklist"),
+                no_echo.any(|rest| {
+                    rest.starts_with("checklist wording") || rest.starts_with("internal checklist")
+                }),
                 "{os}: missing no-echo rule\n{block}"
             );
             assert!(

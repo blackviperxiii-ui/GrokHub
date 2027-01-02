@@ -618,6 +618,18 @@ fn daily_drop(ctx: &Ctx, sw: &Switches) -> usize {
 // wishlisted games, plus the "out today" reminders the cabin posts.
 
 fn release_radar(ctx: &Ctx) -> usize {
+    release_radar_with(ctx, pulse_feed::net().as_ref(), || {
+        nyx_core::steam::detect_root()
+            .map(|root| nyx_core::steam::read_library(&root))
+            .unwrap_or_default()
+    })
+}
+
+fn release_radar_with(
+    ctx: &Ctx,
+    net: &dyn pulse_feed::Net,
+    games: impl FnOnce() -> Vec<nyx_core::steam::SteamGame>,
+) -> usize {
     let mut radar = rr::load(&ctx.config_dir);
     let mut posted = 0;
     // Reminders that came due post even between scans, like the cabin's.
@@ -633,14 +645,10 @@ fn release_radar(ctx: &Ctx) -> usize {
     if !radar.due(ctx.now) {
         return posted;
     }
-    let mut library: Vec<(u32, String)> = Vec::new();
-    let mut owned: BTreeSet<u32> = BTreeSet::new();
-    if let Some(root) = nyx_core::steam::detect_root() {
-        let mut games = nyx_core::steam::read_library(&root);
-        games.sort_by_key(|g| std::cmp::Reverse(g.playtime_min));
-        owned = games.iter().map(|g| g.app_id).collect();
-        library = games.into_iter().map(|g| (g.app_id, g.name)).collect();
-    }
+    let mut games = games();
+    games.sort_by_key(|g| std::cmp::Reverse(g.playtime_min));
+    let owned: BTreeSet<u32> = games.iter().map(|g| g.app_id).collect();
+    let library: Vec<(u32, String)> = games.into_iter().map(|g| (g.app_id, g.name)).collect();
     let wishlist = nyx_core::steam_wishlist::load(&ctx.config_dir);
     let wished: Vec<(u32, String)> = wishlist
         .apps
@@ -655,8 +663,20 @@ fn release_radar(ctx: &Ctx) -> usize {
     if batch.is_empty() {
         return posted;
     }
-    let net = pulse_feed::net();
-    let mut get = |url: &str| net.page(url);
+    // The store answers JSON, which `page` refuses.
+    let mut get = |url: &str| {
+        let req = ps::SourceReq {
+            kind: ps::SourceKind::Rss,
+            url: url.to_string(),
+            name: rr::SOURCE_NAME.to_string(),
+            topic: None,
+        };
+        match net.source(&req, None) {
+            ps::Fetched::Body { body, .. } => Ok(body),
+            ps::Fetched::NotModified => Err("no reply".to_string()),
+            ps::Fetched::Failed(why) => Err(why),
+        }
+    };
     let found = match rr::scan(&batch, &owned, &mut get) {
         Ok(found) => found,
         Err(_) => return posted,

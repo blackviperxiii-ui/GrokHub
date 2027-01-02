@@ -6,20 +6,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nyx_agent::route::{local_sidecar, local_task};
-#[cfg(test)]
-use nyx_core::local_picker::BenchCache;
-use nyx_core::local_picker::{Bucket, Profile};
+use nyx_core::local_picker::{BenchCache, Bucket, Profile};
 use nyx_core::local_setup::{self as ls, LocalModel, ModelKind, ModelTab, DISK_HEADROOM_MB};
 use nyx_core::local_skills::{skill, TaskKind};
 use nyx_core::model_download::{self as md, Control, Outcome, Progress, Step};
 use nyx_core::model_library::{self as lib, Fit, Row, RowError};
+use nyx_core::model_lifecycle as ml;
 use nyx_core::model_lineup as lineup;
 use nyx_core::model_offer as offer;
 use nyx_core::runtime_download as rd;
+use nyx_core::tool_engine::{self, Tool};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
@@ -30,6 +31,8 @@ pub const LIBRARY_EVENT: &str = "model-library";
 pub const HF_DOWNLOAD_EVENT: &str = "hf-download";
 static HF_BUSY: AtomicBool = AtomicBool::new(false);
 const MIB: u64 = 1_024 * 1_024;
+/// Starts the id of a row or job from the Hugging Face browse.
+const HF_PREFIX: &str = "hf:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,10 +46,15 @@ pub struct LibraryRow {
     /// What it is for, and why when the fit isn't clean.
     pub about: String,
     /// `fast`, `ok`, `slow`, `tooSlow`, or `wontFit`.
-    pub bucket: &'static str,
+    /// Left out for a file from the Hugging Face browse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<&'static str>,
     /// `download`, `resume`, `queued`, `downloading`, `downloaded`, `inUse`
     /// or `wontRun`.
     pub state: &'static str,
+    /// The model's files are here and only its engine is missing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub needs_engine: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -262,6 +270,20 @@ struct State {
     /// Models that failed safety checks and are skipped from lineup/resume.
     unsafe_skipped: BTreeSet<&'static str>,
     worker: bool,
+    /// The Hugging Face download waiting in the queue or running.
+    hf: Option<HfJob>,
+}
+
+/// What a Hugging Face download came to.
+type HfOutcome = Result<String, String>;
+
+/// A download from the Hugging Face browse, queued as `model`.
+struct HfJob {
+    model: &'static LocalModel,
+    repo: String,
+    path: String,
+    /// Gets the result. Dropped with a stopped queue.
+    reply: Sender<HfOutcome>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -287,6 +309,23 @@ pub fn dir_for(config_dir: &Path, m: &LocalModel) -> PathBuf {
 
 fn on_disk(config_dir: &Path, m: &LocalModel) -> bool {
     md::complete(&dir_for(config_dir, m), m)
+}
+
+/// The shared models folder.
+fn models_dir(config_dir: &Path) -> PathBuf {
+    crate::local_ai::models_dir().unwrap_or_else(|| config_dir.join("models"))
+}
+
+/// Nothing is left to fetch for `m`: its files and its engine are here.
+fn ready_in(config_dir: &Path, dir: &Path, m: &LocalModel) -> bool {
+    !m.id.starts_with(HF_PREFIX)
+        && md::complete(dir, m)
+        && tool_engine::missing_engine(config_dir, m.kind).is_none()
+}
+
+/// This PC's rows, without models that have no engine for its platform.
+fn host_rows(config_dir: &Path, p: &Profile, bench: &BenchCache) -> Vec<Row> {
+    lib::rows_on(rd::platform_key(), p, bench, |m| on_disk(config_dir, m))
 }
 
 /// When each model, and any model for each task kind, was last offered
@@ -322,15 +361,20 @@ const FIT_CHECK_EVERY_MS: u64 = 60 * 60 * 1000;
 /// PC only when the disk leaves one worth offering, so call it off the main
 /// thread.
 pub fn install_offer(config_dir: &Path, kind: TaskKind, now_ms: u64) -> Option<(String, String)> {
-    let here = |m: &LocalModel| on_disk(config_dir, m);
-    offer_with(config_dir, kind, now_ms, here, || {
-        let m = crate::local_ai::read_machine(config_dir);
-        let bench = nyx_agent::route::local_bench::verified_cache(
-            config_dir,
-            &crate::local_ai::bench_machine_key(&m),
-        );
-        lib::rows(&m.profile(), &bench, here)
-    })
+    offer_with(
+        config_dir,
+        kind,
+        now_ms,
+        |m| on_disk(config_dir, m),
+        || {
+            let m = crate::local_ai::read_machine(config_dir);
+            let bench = nyx_agent::route::local_bench::verified_cache(
+                config_dir,
+                &crate::local_ai::bench_machine_key(&m),
+            );
+            host_rows(config_dir, &m.profile(), &bench)
+        },
+    )
 }
 
 /// [`install_offer`] with what's downloaded told by `on_disk` and this PC's
@@ -360,15 +404,19 @@ const REFUSED_KEY: &str = "refused";
 /// once-in-30-days rule as [`install_offer`]. Reads this PC only when an
 /// offer is due, so call it off the main thread.
 pub fn refusal_install_offer(config_dir: &Path, now_ms: u64) -> Option<(String, String)> {
-    let here = |m: &LocalModel| on_disk(config_dir, m);
-    refusal_offer_with(config_dir, now_ms, here, || {
-        let m = crate::local_ai::read_machine(config_dir);
-        let bench = nyx_agent::route::local_bench::verified_cache(
-            config_dir,
-            &crate::local_ai::bench_machine_key(&m),
-        );
-        lib::rows(&m.profile(), &bench, here)
-    })
+    refusal_offer_with(
+        config_dir,
+        now_ms,
+        |m| on_disk(config_dir, m),
+        || {
+            let m = crate::local_ai::read_machine(config_dir);
+            let bench = nyx_agent::route::local_bench::verified_cache(
+                config_dir,
+                &crate::local_ai::bench_machine_key(&m),
+            );
+            host_rows(config_dir, &m.profile(), &bench)
+        },
+    )
 }
 
 /// [`refusal_install_offer`] with what's downloaded told by `on_disk` and
@@ -599,7 +647,7 @@ fn build_with(
         let not_safe = skipped.contains(&m.id);
         let state = if busy.as_deref() == Some(m.id) {
             "downloading"
-        } else if in_use == Some(m.file) {
+        } else if in_use.is_some_and(|f| m.matches_entry_file(f)) {
             "inUse"
         } else if r.on_disk {
             "downloaded"
@@ -620,8 +668,9 @@ fn build_with(
             line: lib::row_line(r),
             use_case: ls::use_case(m.id).label().into(),
             about,
-            bucket: bucket_name(r.bucket),
+            bucket: Some(bucket_name(r.bucket)),
             state,
+            needs_engine: false,
         }
     };
     let tabs = ModelTab::ALL
@@ -683,7 +732,7 @@ pub fn view(config_dir: &Path) -> LibraryView {
         &crate::local_ai::bench_machine_key(&machine),
     );
     let p = machine.profile();
-    let rows = lib::rows(&p, &bench, |m| on_disk(config_dir, m));
+    let rows = host_rows(config_dir, &p, &bench);
     let loaded = in_use_file(config_dir);
     let (status, queued, skipped) = match state().lock() {
         Ok(s) => (
@@ -704,9 +753,38 @@ pub fn view(config_dir: &Path) -> LibraryView {
         &skipped,
         local_task::coding(config_dir),
     );
+    mark_missing_engines(&mut page, &queued, |m| {
+        tool_engine::missing_engine(config_dir, m.kind).is_some()
+    });
+    add_hf_rows(
+        &mut page,
+        &models_dir(config_dir),
+        config_dir,
+        loaded.as_deref(),
+    );
     page.retired = retired_rows(|m| dir_for(config_dir, m), loaded.as_deref());
     page.notices = crate::model_lifecycle::notices(config_dir, nyx_core::now_ms());
     page
+}
+
+/// A downloaded model whose engine is missing can be resumed.
+fn mark_missing_engines(
+    page: &mut LibraryView,
+    queued: &[&str],
+    missing: impl Fn(&LocalModel) -> bool,
+) {
+    for row in page.tabs.iter_mut().flat_map(|t| &mut t.rows) {
+        if row.state != "downloaded" || !ls::model_by_id(&row.id).is_some_and(&missing) {
+            continue;
+        }
+        row.needs_engine = true;
+        row.about = format!("{} Only the engine it runs on is missing.", row.about);
+        row.state = if queued.contains(&row.id.as_str()) {
+            "queued"
+        } else {
+            "resume"
+        };
+    }
 }
 
 /// The next queued model not on disk yet, taken off the queue.
@@ -818,17 +896,40 @@ fn mark_declined(dir: &Path, d: &LocalModel, on: bool) {
     }
 }
 
+/// One downloaded model for each engine that is missing here.
+fn missing_engines(
+    config_dir: &Path,
+    dir_of: impl Fn(&LocalModel) -> PathBuf,
+) -> Vec<&'static LocalModel> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    for m in ls::local_models() {
+        let Some(tool) = tool_engine::engine_for(m.kind) else {
+            continue;
+        };
+        if !seen.contains(&tool.name)
+            && md::complete(&dir_of(m), m)
+            && tool_engine::missing_engine(config_dir, m.kind).is_some()
+        {
+            seen.push(tool.name);
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// On start: queue the missing draft model of every chat model already on
-/// disk, unless the app is offline.
+/// disk and any engine a downloaded model lacks, unless the app is offline.
 pub fn fetch_missing_drafters(app: AppHandle, config_dir: PathBuf) {
     if nyx_core::offline::enabled() {
         return;
     }
-    let models: Vec<&'static LocalModel> = ls::local_models()
+    let mut models: Vec<&'static LocalModel> = ls::local_models()
         .iter()
         .filter(|m| m.is_chat() && on_disk(&config_dir, m))
         .filter_map(|m| missing_drafter(&config_dir, m))
         .collect();
+    models.extend(missing_engines(&config_dir, |m| dir_for(&config_dir, m)));
     if !models.is_empty() {
         let _ = queue_with_drafters(app, config_dir, models);
     }
@@ -871,6 +972,7 @@ fn settle(s: &mut State, m: &'static LocalModel, end: Result<String, Halt>) {
         }
         Err(Halt::Stop(said)) => {
             s.queue.clear();
+            s.hf = None;
             s.message = Some(said);
         }
         Err(Halt::Failed(e)) => {
@@ -902,10 +1004,34 @@ fn next_or_stop(
 fn work(app: &AppHandle, config_dir: &Path) {
     loop {
         let next = match state().lock() {
-            Ok(mut s) => next_or_stop(&mut s, |m| on_disk(config_dir, m)),
+            Ok(mut s) => next_or_stop(&mut s, |m| ready_in(config_dir, &dir_for(config_dir, m), m)),
             Err(_) => None,
         };
         let Some(m) = next else { break };
+        if m.id.starts_with(HF_PREFIX) {
+            let mut line = HfLine::new(m.name.to_string());
+            let mut sent: Option<Instant> = None;
+            let started = start_hf(state());
+            emit(app);
+            run_hf(
+                state(),
+                started,
+                config_dir,
+                &models_dir(config_dir),
+                &HfFetch,
+                &mut |p| {
+                    let urgent = !matches!(p, Progress::Bytes { .. });
+                    let text = line.update(p);
+                    if urgent || sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+                        sent = (!urgent).then(Instant::now);
+                        let _ = app.emit(HF_DOWNLOAD_EVENT, text);
+                        emit(app);
+                    }
+                },
+            );
+            emit(app);
+            continue;
+        }
         let end = fetch_one(app, config_dir, m);
         if m.kind == ModelKind::Drafter && matches!(end, Err(Halt::Stop(_))) {
             set_declined(config_dir, m, true);
@@ -928,7 +1054,7 @@ fn suggested_alternative_for_pc(
         config_dir,
         &crate::local_ai::bench_machine_key(&machine),
     );
-    let rows = lib::rows(&machine.profile(), &bench, |x| on_disk(config_dir, x));
+    let rows = host_rows(config_dir, &machine.profile(), &bench);
     lib::suggested_alternative_for(m, &rows, extra_skipped)
 }
 
@@ -955,7 +1081,9 @@ fn fetch_one_inner(
     let dir = dir_for(config_dir, m);
     // A resumed download only needs room for what is left.
     let need = md::space_needed_mb(&dir, m);
-    if let Some(free) = crate::local_ai::free_disk_mb(&crate::local_ai::existing(&dir)) {
+    if !md::complete(&dir, m)
+        && let Some(free) = crate::local_ai::free_disk_mb(&crate::local_ai::existing(&dir))
+    {
         if free < need {
             return Err(Halt::Failed(Box::new(lib::space_error(m, free, need))));
         }
@@ -972,55 +1100,18 @@ fn fetch_one_inner(
         });
     }
     emit(app);
-    let out = md::download(&dir, m, &HfFetch, &ctl, &mut |p| {
-        if let Ok(mut s) = state().lock() {
-            if let Some(r) = s.run.as_mut() {
-                match p {
-                    Progress::Bytes { done, total } => {
-                        r.done = done;
-                        if total.is_some() {
-                            r.total = total;
-                        }
-                        r.verifying = false;
-                    }
-                    Progress::Verifying => r.verifying = true,
-                    Progress::Part { index, count } => r.part = Some((index, count)),
-                }
-            }
-        }
-        emit(app);
-    });
-    // A speech or picture model needs its engine (about 30 MB) beside
-    // llama.cpp; its files stay if this stops, and the next try fetches only
-    // the engine.
-    let out = match (out, nyx_core::tool_engine::engine_for(m.kind)) {
-        (Outcome::Done(r), Some(tool)) => match rd::platform_key() {
-            Some(key) => match tool.download(
-                config_dir,
-                key,
-                &local_engine::HttpEngineFetch,
-                &ctl,
-                &mut |_| {},
-            ) {
-                Ok(_) | Err(rd::Outcome::Done { .. }) => Outcome::Done(r),
-                Err(rd::Outcome::Paused { done }) => Outcome::Paused { done },
-                Err(rd::Outcome::Cancelled) => Outcome::Cancelled,
-                Err(rd::Outcome::BadChecksum) => Outcome::Failed {
-                    step: Step::Engine,
-                    why: format!(
-                        "The engine {} runs on didn't match its published checksum, so it was deleted. Download it again to retry.",
-                        m.name
-                    ),
-                },
-                Err(rd::Outcome::Failed(why)) => Outcome::Failed {
-                    step: Step::Engine,
-                    why,
-                },
-            },
-            None => Outcome::Done(r),
+    let out = fetch_files(
+        config_dir,
+        &dir,
+        m,
+        &HfFetch,
+        &local_engine::HttpEngineFetch,
+        &ctl,
+        &mut |p| {
+            note_progress(state(), p);
+            emit(app);
         },
-        (out, _) => out,
-    };
+    );
     if let Some(mut e) = lib::row_error(m, &out) {
         if e.not_safe {
             let skipped: Vec<&'static str> = state()
@@ -1090,6 +1181,85 @@ fn fetch_one_inner(
     }
 }
 
+fn note_progress(state: &Mutex<State>, p: Progress) {
+    if let Ok(mut s) = state.lock()
+        && let Some(r) = s.run.as_mut()
+    {
+        match p {
+            Progress::Bytes { done, total } => {
+                r.done = done;
+                if total.is_some() {
+                    r.total = total;
+                }
+                r.verifying = false;
+            }
+            Progress::Verifying => r.verifying = true,
+            Progress::Part { index, count } => r.part = Some((index, count)),
+        }
+    }
+}
+
+/// Fetch what `m` lacks: its files, then its engine.
+fn fetch_files(
+    config_dir: &Path,
+    dir: &Path,
+    m: &LocalModel,
+    fetch: &dyn md::Fetch,
+    engine: &dyn rd::Fetch,
+    ctl: &Control,
+    on: &mut dyn FnMut(Progress),
+) -> Outcome {
+    let out = if md::complete(dir, m) {
+        Outcome::Done(md::Installed {
+            id: m.id.into(),
+            file: m.file.into(),
+            sha256: m.sha256.into(),
+            bytes: 0,
+        })
+    } else {
+        md::download(dir, m, fetch, ctl, on)
+    };
+    // A speech or picture model needs its engine (about 30 MB) beside
+    // llama.cpp; its files stay if this stops, and the next try fetches only
+    // the engine.
+    match (out, tool_engine::missing_engine(config_dir, m.kind)) {
+        (Outcome::Done(r), Some(tool)) => {
+            match fetch_engine(tool, config_dir, m, engine, ctl, on) {
+                Ok(()) => Outcome::Done(r),
+                Err(out) => out,
+            }
+        }
+        (out, _) => out,
+    }
+}
+
+fn fetch_engine(
+    tool: &Tool,
+    config_dir: &Path,
+    m: &LocalModel,
+    engine: &dyn rd::Fetch,
+    ctl: &Control,
+    on: &mut dyn FnMut(Progress),
+) -> Result<(), Outcome> {
+    let key = rd::platform_key().unwrap_or_default();
+    match tool.download(config_dir, key, engine, ctl, on) {
+        Ok(_) | Err(rd::Outcome::Done { .. }) => Ok(()),
+        Err(rd::Outcome::Paused { done }) => Err(Outcome::Paused { done }),
+        Err(rd::Outcome::Cancelled) => Err(Outcome::Cancelled),
+        Err(rd::Outcome::BadChecksum) => Err(Outcome::Failed {
+            step: Step::Engine,
+            why: format!(
+                "The engine {} runs on didn't match its published checksum, so it was deleted. Download it again to retry.",
+                m.name
+            ),
+        }),
+        Err(rd::Outcome::Failed(why)) => Err(Outcome::Failed {
+            step: Step::Engine,
+            why,
+        }),
+    }
+}
+
 /// Pause the running download; the queue stops and the `.part` stays.
 pub fn pause() -> Result<(), String> {
     let s = state().lock().map_err(|e| e.to_string())?;
@@ -1108,21 +1278,108 @@ pub fn cancel() -> Result<(), String> {
     Ok(())
 }
 
-/// Remove a downloaded model that isn't in use.
+/// Remove a downloaded model. One in use is stopped first, and a pin on it
+/// goes back to Auto.
 pub fn remove(config_dir: &Path, id: &str) -> Result<LibraryView, String> {
-    let m = ls::model_by_id(id).ok_or_else(|| format!("{id} isn't in the catalog."))?;
-    if in_use_file(config_dir).as_deref() == Some(m.file) {
-        return Err(format!("{} is the model in use, so it stays.", m.name));
+    let dir = match ls::model_by_id(id) {
+        Some(m) => dir_for(config_dir, m),
+        None => models_dir(config_dir),
+    };
+    let resident = local_sidecar::resident();
+    let held = Held {
+        loaded: resident.chat.map(|c| c.model),
+        starting: resident.starting,
+    };
+    remove_from(config_dir, &dir, id, &held, local_sidecar::stop_global)?;
+    Ok(view(config_dir))
+}
+
+/// What the local server holds.
+#[derive(Default)]
+struct Held {
+    loaded: Option<PathBuf>,
+    starting: bool,
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
+/// Whether the pin names `file`, or the catalog model `id`.
+fn pins(config_dir: &Path, file: &Path, id: Option<&str>) -> bool {
+    let Some(raw) = local_sidecar::preferred_model(config_dir) else {
+        return false;
+    };
+    let bare = raw
+        .strip_prefix(nyx_agent::route::local::LOCAL_PREFIX)
+        .unwrap_or(&raw);
+    if id == Some(bare) {
+        return true;
     }
+    if let Some(pinned) = local_sidecar::resolve_preferred_file(config_dir) {
+        return same_file(&pinned, file);
+    }
+    let named = Path::new(bare);
+    named == file || (named.components().count() == 1 && named.file_name() == file.file_name())
+}
+
+/// Let go of `file` before it is deleted.
+fn let_go(
+    config_dir: &Path,
+    file: &Path,
+    id: Option<&str>,
+    held: &Held,
+    stop: impl FnOnce(),
+) -> Result<(), String> {
+    let pinned = pins(config_dir, file, id);
+    if pinned {
+        crate::local_ai::clear_pin(config_dir)?;
+    }
+    if pinned || held.starting || held.loaded.as_deref().is_some_and(|l| same_file(l, file)) {
+        stop();
+    }
+    Ok(())
+}
+
+/// [`remove`] for a model kept in `dir`.
+fn remove_from(
+    config_dir: &Path,
+    dir: &Path,
+    id: &str,
+    held: &Held,
+    stop: impl FnOnce(),
+) -> Result<(), String> {
+    if let Some(name) = id.strip_prefix(HF_PREFIX) {
+        let file = hf_downloads(config_dir, dir)
+            .into_iter()
+            .find(|f| f.file_name().is_some_and(|n| n == name))
+            .ok_or_else(|| format!("{name} isn't a downloaded model."))?;
+        let_go(config_dir, &file, None, held, stop)?;
+        md::remove_hf(&file)?;
+        crate::local_ai::forget_file(config_dir, &file)?;
+        local_sidecar::clear_paths_cache();
+        return Ok(());
+    }
+    let m = ls::model_by_id(id).ok_or_else(|| format!("{id} isn't in the catalog."))?;
+    let file = md::final_path(dir, m);
     if m.kind == ModelKind::Drafter {
         // A running model may hold its draft model open.
-        local_sidecar::stop_global();
+        stop();
+    } else if m.is_chat() {
+        let_go(config_dir, &file, Some(m.id), held, stop)?;
     }
-    md::remove(&dir_for(config_dir, m), m)?;
+    md::remove_and_forget(dir, m)?;
     if m.kind == ModelKind::Drafter {
-        set_declined(config_dir, m, true);
+        mark_declined(dir, m, true);
+    } else if m.is_chat() {
+        crate::local_ai::forget_file(config_dir, &file)?;
     }
-    Ok(view(config_dir))
+    local_sidecar::clear_paths_cache();
+    Ok(())
 }
 
 // --- Live Hugging Face GGUF browse (Auto pool only; no runtime picker) ---
@@ -1239,6 +1496,7 @@ pub fn hf_files(config_dir: &Path, repo: &str) -> Result<Vec<HfFileRow>, String>
 
 /// Download a GGUF, with every part of its split series, into the models
 /// folder and add it to the Auto pool (`ownFiles`). No runtime model picker.
+/// It waits its turn in the library queue and returns once it ended.
 pub fn download_hf(
     app: &AppHandle,
     config_dir: &Path,
@@ -1248,18 +1506,191 @@ pub fn download_hf(
     let Some(_busy) = Busy::claim(&HF_BUSY) else {
         return Err("Another Hugging Face download is still running.".into());
     };
-    let dest_dir = crate::local_ai::models_dir().unwrap_or_else(|| config_dir.join("models"));
-    let name = md::hf_file_name(path.trim())?.to_string();
-    let mut line = HfLine::new(name);
-    let mut sent: Option<Instant> = None;
-    download_hf_with(config_dir, &dest_dir, repo, path, &HfFetch, &mut |p| {
-        let urgent = !matches!(p, Progress::Bytes { .. });
-        let text = line.update(p);
-        if urgent || sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
-            sent = (!urgent).then(Instant::now);
-            let _ = app.emit(HF_DOWNLOAD_EVENT, text);
+    let (name, start, result) = {
+        let mut s = state().lock().map_err(|e| e.to_string())?;
+        enqueue_hf(&mut s, repo, path)?
+    };
+    if start {
+        let app2 = app.clone();
+        let dir = config_dir.to_path_buf();
+        std::thread::spawn(move || work(&app2, &dir));
+    } else {
+        let _ = app.emit(HF_DOWNLOAD_EVENT, format!("{name} is queued."));
+    }
+    emit(app);
+    hf_result(name, &result)
+}
+
+fn hf_cancelled(name: &str) -> String {
+    format!("Cancelled the {name} download.")
+}
+
+fn hf_result(name: &str, result: &Receiver<HfOutcome>) -> HfOutcome {
+    result.recv().unwrap_or_else(|_| Ok(hf_cancelled(name)))
+}
+
+/// The stand-in row a Hugging Face download is queued as, one per file name.
+fn hf_model(name: &str) -> &'static LocalModel {
+    static MADE: Mutex<Vec<&'static LocalModel>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = made.iter().find(|m| m.name == name) {
+        return m;
+    }
+    let name: &'static str = Box::leak(name.to_string().into_boxed_str());
+    let m: &'static LocalModel = Box::leak(Box::new(LocalModel {
+        id: Box::leak(format!("{HF_PREFIX}{name}").into_boxed_str()),
+        name,
+        file: name,
+        kind: ModelKind::Chat,
+        is_drafter: false,
+        drafter: None,
+        parts: &[],
+        shards: &[],
+        ..ls::local_models()[0]
+    }));
+    made.push(m);
+    m
+}
+
+/// Queue a Hugging Face download: its file name, whether the worker has to
+/// start, and where its result arrives.
+fn enqueue_hf(
+    s: &mut State,
+    repo: &str,
+    path: &str,
+) -> Result<(&'static str, bool, Receiver<HfOutcome>), String> {
+    md::hf_file_name(path.trim())?;
+    let series = nyx_core::hf_gguf::split_series(path.trim().trim_start_matches('/'))?;
+    let model = hf_model(md::hf_file_name(&series[0])?);
+    let (reply, result) = std::sync::mpsc::channel();
+    s.hf = Some(HfJob {
+        model,
+        repo: repo.into(),
+        path: path.into(),
+        reply,
+    });
+    Ok((model.name, enqueue(s, vec![model]), result))
+}
+
+/// Mark the Hugging Face download as running, so Cancel reaches it.
+fn start_hf(state: &Mutex<State>) -> Option<(HfJob, Arc<Control>)> {
+    let mut s = state.lock().ok()?;
+    let job = s.hf.take()?;
+    let ctl = Arc::new(Control::default());
+    s.run = Some(Run {
+        ctl: ctl.clone(),
+        model: job.model,
+        done: 0,
+        total: None,
+        verifying: false,
+        part: None,
+    });
+    Some((job, ctl))
+}
+
+fn run_hf(
+    state: &Mutex<State>,
+    started: Option<(HfJob, Arc<Control>)>,
+    config_dir: &Path,
+    dest_dir: &Path,
+    fetch: &dyn md::Fetch,
+    on: &mut dyn FnMut(Progress),
+) {
+    let Some((job, ctl)) = started else { return };
+    let got = download_hf_with(
+        config_dir,
+        dest_dir,
+        &job.repo,
+        &job.path,
+        fetch,
+        &ctl,
+        &mut |p| {
+            note_progress(state, p.clone());
+            on(p);
+        },
+    );
+    let name = job.model.name;
+    let (said, end) = match got {
+        Err(_) if ctl.cancelled() => {
+            let said = hf_cancelled(name);
+            (Ok(said.clone()), Err(Halt::Stop(said)))
         }
-    })
+        Err(_) if ctl.paused() => {
+            let said = format!("Paused {name}. Download it again to pick up where it stopped.");
+            (Ok(said.clone()), Err(Halt::Stop(said)))
+        }
+        // Its file has no row yet, so the message carries the reason.
+        got => {
+            let line = match &got {
+                Ok(line) | Err(line) => line.clone(),
+            };
+            (got, Ok(line))
+        }
+    };
+    if let Ok(mut s) = state.lock() {
+        settle(&mut s, job.model, end);
+    }
+    let _ = job.reply.send(said);
+}
+
+/// Chat models in the models folder that no catalog row owns: downloads from
+/// the Hugging Face browse, and files left by catalogs from before changes
+/// were tracked.
+fn hf_downloads(config_dir: &Path, dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let pending = ml::pending(config_dir);
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                && p.is_file()
+                && !later_split_part(p)
+                && !local_sidecar::helper_gguf(p)
+                && !RETIRED.iter().any(|(f, _)| *f == name)
+                && !ls::local_models().iter().any(|m| m.owns_file(name))
+                && !ml::catalog_keeps(config_dir, ml::Folder::Models, name)
+                && !pending.iter().any(|e| e.files.iter().any(|f| f == name))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// List [`hf_downloads`] after the catalog's chat models.
+fn add_hf_rows(page: &mut LibraryView, dir: &Path, config_dir: &Path, in_use: Option<&str>) {
+    let Some(tab) = page
+        .tabs
+        .iter_mut()
+        .find(|t| t.label == ModelTab::Chat.label())
+    else {
+        return;
+    };
+    for file in hf_downloads(config_dir, dir) {
+        let name = local_sidecar::file_label(&file);
+        let size = ls::size_label(nyx_core::gguf::model_bytes(&file).div_ceil(MIB));
+        tab.rows.push(LibraryRow {
+            id: format!("{HF_PREFIX}{name}"),
+            line: format!("{name} · {size}"),
+            use_case: "Other download".into(),
+            about: "A model outside the catalog, in the models folder.".into(),
+            bucket: None,
+            state: if in_use == Some(name.as_str()) {
+                "inUse"
+            } else {
+                "downloaded"
+            },
+            needs_engine: false,
+            name,
+        });
+        tab.empty = None;
+    }
 }
 
 /// The progress line of a Hugging Face download.
@@ -1298,7 +1729,15 @@ fn download_hf_into(
     path: &str,
     fetch: &dyn md::Fetch,
 ) -> Result<String, String> {
-    download_hf_with(config_dir, dest_dir, repo, path, fetch, &mut |_| {})
+    download_hf_with(
+        config_dir,
+        dest_dir,
+        repo,
+        path,
+        fetch,
+        &Control::default(),
+        &mut |_| {},
+    )
 }
 
 fn download_hf_with(
@@ -1307,9 +1746,10 @@ fn download_hf_with(
     repo: &str,
     path: &str,
     fetch: &dyn md::Fetch,
+    ctl: &Control,
     on: &mut dyn FnMut(Progress),
 ) -> Result<String, String> {
-    let got = md::download_hf(dest_dir, repo, path, fetch, on)?;
+    let got = md::download_hf_controlled(dest_dir, repo, path, fetch, ctl, on)?;
     let series = nyx_core::hf_gguf::split_series(path.trim().trim_start_matches('/'))?;
     let name = md::hf_file_name(&series[0])?;
     register_own_file(config_dir, &got.entry)?;
@@ -2071,5 +2511,313 @@ mod tests {
         assert!(download_hf_into(&dir, &models, "acme/M", "..\\evil.gguf", &repo).is_err());
         assert!(download_hf_into(&dir, &models, "acme/M", "a/../evil.gguf", &repo).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const SMALL: &str = "gemma-4-e2b-it-abliterated-q4_k";
+
+    fn put(path: &Path, body: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn install(dir: &Path, id: &str) -> PathBuf {
+        let m = ls::model_by_id(id).unwrap();
+        for f in ml::files_of(m) {
+            put(&dir.join(f), &tiny_gguf("llama"));
+        }
+        md::final_path(dir, m)
+    }
+
+    fn pin(config_dir: &Path, id: &str) {
+        let mut c = crate::local_ai::load(config_dir);
+        c.preferred_model = id.into();
+        crate::local_ai::save(config_dir, &c).unwrap();
+        local_task::set_dynamic(config_dir, false).unwrap();
+        local_sidecar::clear_paths_cache();
+    }
+
+    /// Removes `id` and says whether the server was stopped.
+    fn remove_here(config_dir: &Path, dir: &Path, id: &str, loaded: Option<&Path>) -> bool {
+        let held = Held {
+            loaded: loaded.map(Path::to_path_buf),
+            starting: false,
+        };
+        let mut stopped = false;
+        remove_from(config_dir, dir, id, &held, || stopped = true).unwrap();
+        stopped
+    }
+
+    #[test]
+    fn the_last_downloaded_model_and_drafter_can_be_removed() {
+        let cfg = config("remove-last");
+        let models = cfg.join("models");
+        let big = install(&models, MID);
+        let small = install(&models, SMALL);
+        md::activate(&models, ls::model_by_id(SMALL).unwrap()).unwrap();
+        assert!(!remove_here(&cfg, &models, SMALL, Some(&big)));
+        assert!(!small.exists());
+        assert!(!models.join(md::INSTALLED_FILE).exists());
+        assert!(big.is_file());
+
+        let drafts = cfg.join("drafters");
+        let draft = install(&drafts, MID_DRAFT);
+        let d = ls::model_by_id(MID_DRAFT).unwrap();
+        md::activate(&drafts, d).unwrap();
+        assert!(remove_here(&cfg, &drafts, MID_DRAFT, Some(&big)));
+        assert!(!draft.exists());
+        assert!(declined_marker(&drafts, d).is_file());
+        let _ = std::fs::remove_dir_all(cfg);
+    }
+
+    #[test]
+    fn removing_the_only_model_stops_it_and_returns_to_auto() {
+        let cfg = config("remove-only");
+        let models = cfg.join("models");
+        let file = install(&models, MID);
+        pin(&cfg, MID);
+        assert_eq!(
+            in_use_file(&cfg).as_deref(),
+            file.file_name().unwrap().to_str()
+        );
+        assert!(remove_here(&cfg, &models, MID, None));
+        assert!(!file.exists());
+        assert_eq!(crate::local_ai::load(&cfg).preferred_model, "");
+        assert!(local_task::dynamic(&cfg));
+        assert_eq!(in_use_file(&cfg), None);
+
+        // Auto's own pick, loaded: stopped, and nothing else changes.
+        let file = install(&models, MID);
+        assert!(remove_here(&cfg, &models, MID, Some(&file)));
+        assert!(!file.exists());
+
+        // A pin on another model stays.
+        install(&models, MID);
+        install(&models, SMALL);
+        pin(&cfg, SMALL);
+        assert!(!remove_here(&cfg, &models, MID, None));
+        assert_eq!(crate::local_ai::load(&cfg).preferred_model, SMALL);
+        local_sidecar::set_keep_loaded(false);
+        let _ = std::fs::remove_dir_all(cfg);
+    }
+
+    #[test]
+    fn resume_fetches_only_the_missing_engine() {
+        const IMAGE: &str = "z-image-turbo-q4_k";
+        let cfg = config("engine-only");
+        let models = cfg.join("models");
+        let m = ls::model_by_id(IMAGE).unwrap();
+        let dir = md::kind_dir(&models, m.kind);
+        install(&dir, IMAGE);
+        if tool_engine::missing_engine(&cfg, m.kind).is_none() {
+            // No picture engine is built for this platform.
+            assert!(ready_in(&cfg, &dir, m));
+            return;
+        }
+        let dir_of = |m: &LocalModel| md::kind_dir(&models, m.kind);
+        assert_eq!(
+            missing_engines(&cfg, dir_of)
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            [IMAGE]
+        );
+        let page = |queued: &[&str]| {
+            let mut v = build(
+                &rows(&[IMAGE]),
+                &pc(),
+                None,
+                None,
+                |_| false,
+                idle(),
+                queued,
+            );
+            mark_missing_engines(&mut v, queued, |m| {
+                tool_engine::missing_engine(&cfg, m.kind).is_some()
+            });
+            row(&v, IMAGE).clone()
+        };
+        let before = page(&[]);
+        assert_eq!((before.state, before.needs_engine), ("resume", true));
+        assert!(before
+            .about
+            .ends_with("Only the engine it runs on is missing."));
+        assert_eq!(page(&[IMAGE]).state, "queued");
+
+        let mut queue = vec![m];
+        assert_eq!(
+            take_next(&mut queue, |m| ready_in(&cfg, &dir, m)).map(|m| m.id),
+            Some(IMAGE)
+        );
+        let url = "https://github.com/acme/engine/releases/download/v1/engine";
+        let served = tool_engine::fake::Serve::program(url, b"engine");
+        let no_files = OneRepo {
+            repo: "none/none",
+            body: Vec::new(),
+            opens: std::cell::Cell::new(0),
+        };
+        let out = fetch_files(
+            &cfg,
+            &dir,
+            m,
+            &no_files,
+            &local_engine::HttpEngineFetch,
+            &Control::default(),
+            &mut |_| {},
+        );
+        assert!(matches!(out, Outcome::Done(_)), "{out:?}");
+        assert_eq!(served.urls(), [url]);
+        assert_eq!(no_files.opens.get(), 0);
+        assert!(ready_in(&cfg, &dir, m));
+        assert!(missing_engines(&cfg, dir_of).is_empty());
+        let after = page(&[]);
+        assert_eq!((after.state, after.needs_engine), ("downloaded", false));
+        let _ = std::fs::remove_dir_all(cfg);
+    }
+
+    #[test]
+    fn a_queued_hf_download_cancels_and_a_finished_one_can_be_deleted() {
+        let cfg = config("hf-queue");
+        let models = cfg.join("models");
+        let repo = OneRepo {
+            repo: "acme/Model-GGUF",
+            body: tiny_gguf("llama"),
+            opens: std::cell::Cell::new(0),
+        };
+        let queue = Mutex::new(State::default());
+        let ask = || {
+            let mut s = queue.lock().unwrap();
+            let (name, _, result) = enqueue_hf(&mut s, repo.repo, "q4/Model-Q4.gguf").unwrap();
+            assert_eq!(name, "Model-Q4.gguf");
+            let next = next_or_stop(&mut s, |m| ready_in(&cfg, &models, m)).unwrap();
+            assert_eq!(next.id, "hf:Model-Q4.gguf");
+            result
+        };
+
+        let result = ask();
+        run_hf(&queue, start_hf(&queue), &cfg, &models, &repo, &mut |_| {
+            let s = queue.lock().unwrap();
+            assert_eq!(status_of(&s).job.unwrap().id, "hf:Model-Q4.gguf");
+            s.run.as_ref().unwrap().ctl.cancel();
+        });
+        assert_eq!(
+            hf_result("Model-Q4.gguf", &result),
+            Ok("Cancelled the Model-Q4.gguf download.".into())
+        );
+        assert_eq!(std::fs::read_dir(&models).unwrap().count(), 0);
+        assert!(crate::local_ai::load(&cfg).own_files.is_empty());
+
+        // Cancelling the download ahead of it drops it from the queue too.
+        let mid = ls::model_by_id(MID).unwrap();
+        let (_, _, waiting) = enqueue_hf(&mut queue.lock().unwrap(), repo.repo, "a.gguf").unwrap();
+        settle(
+            &mut queue.lock().unwrap(),
+            mid,
+            Err(Halt::Stop("Cancelled.".into())),
+        );
+        assert_eq!(
+            hf_result("a.gguf", &waiting),
+            Ok("Cancelled the a.gguf download.".into())
+        );
+
+        let result = ask();
+        run_hf(&queue, start_hf(&queue), &cfg, &models, &repo, &mut |_| {});
+        assert_eq!(
+            hf_result("Model-Q4.gguf", &result),
+            Ok("Downloaded Model-Q4.gguf into Auto.".into())
+        );
+        let file = models.join("Model-Q4.gguf");
+        let catalog = install(&models, MID);
+        put(&models.join(RETIRED[0].0), b"old");
+        put(&models.join("pending.gguf"), b"old");
+        ml::record(
+            &cfg,
+            vec![ml::Retired {
+                id: "gone".into(),
+                name: "Gone".into(),
+                folder: ml::Folder::Models,
+                files: vec!["pending.gguf".into()],
+                replaced_by: None,
+                told: false,
+            }],
+        );
+        let mut v = build(&rows(&[]), &pc(), None, None, |_| false, idle(), &[]);
+        add_hf_rows(&mut v, &models, &cfg, Some("Model-Q4.gguf"));
+        let listed: Vec<_> = v.tabs[0]
+            .rows
+            .iter()
+            .filter(|r| r.id.starts_with(HF_PREFIX))
+            .map(|r| (r.id.as_str(), r.line.as_str(), r.state))
+            .collect();
+        assert_eq!(
+            listed,
+            [("hf:Model-Q4.gguf", "Model-Q4.gguf · 1 MB", "inUse")]
+        );
+        let json = serde_json::to_value(row(&v, "hf:Model-Q4.gguf")).unwrap();
+        assert!(json.get("bucket").is_none() && json.get("needsEngine").is_none());
+
+        // Only a listed file can be deleted this way.
+        put(&cfg.join("outside.gguf"), b"mine");
+        let catalog_id = format!("hf:{}", catalog.file_name().unwrap().to_str().unwrap());
+        for id in ["hf:../outside.gguf", catalog_id.as_str()] {
+            assert!(remove_from(&cfg, &models, id, &Held::default(), || {}).is_err());
+        }
+
+        let stale = crate::local_ai::view_isolated(&cfg).config;
+        assert_eq!(stale.own_files, [file.display().to_string()]);
+        assert!(remove_here(&cfg, &models, "hf:Model-Q4.gguf", Some(&file)));
+        assert!(!file.exists());
+        assert!(crate::local_ai::load(&cfg).own_files.is_empty());
+        // A page read before the removal doesn't bring the entry back.
+        crate::local_ai::save_view_isolated(&cfg, stale).unwrap();
+        assert!(crate::local_ai::load(&cfg).own_files.is_empty());
+        let _ = std::fs::remove_dir_all(cfg);
+    }
+
+    #[test]
+    fn an_ollama_model_is_listed_and_added_by_name() {
+        let cfg = config("ollama-name");
+        let hex = "b".repeat(64);
+        let blob = cfg.join("blobs").join(format!("sha256-{hex}"));
+        put(&blob, &tiny_gguf("llama"));
+        put(
+            &cfg.join("manifests/registry.ollama.ai/library/llama3/8b"),
+            format!(
+                r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{hex}"}}]}}"#
+            )
+            .as_bytes(),
+        );
+        let found = nyx_core::local_discover::scan_ollama(&cfg);
+        let row = crate::local_ai::file_row_from(&found[0], &[]);
+        assert_eq!((row.name.as_str(), row.source), ("llama3:8b", "Ollama"));
+        let added = crate::local_ai::model_file(&blob.display().to_string(), &[]).unwrap();
+        assert_eq!(added.name, "llama3:8b");
+        assert_eq!(added.path, blob.display().to_string());
+
+        for n in 1..=2 {
+            put(
+                &cfg.join(format!("big-0000{n}-of-00002.gguf")),
+                &tiny_gguf("llama"),
+            );
+        }
+        let second = cfg.join("big-00002-of-00002.gguf");
+        let added = crate::local_ai::model_file(&second.display().to_string(), &[]).unwrap();
+        assert_eq!(added.name, "big-00001-of-00002.gguf");
+        let _ = std::fs::remove_dir_all(cfg);
+    }
+
+    #[test]
+    fn turning_on_the_too_slow_switch_checks_earlier_speeds_once() {
+        let cfg = config("slow-on");
+        let mut c = crate::local_ai::load(&cfg);
+        let mut asked = Vec::new();
+        for on in [false, true, true, false] {
+            c.auto_switch_too_slow = on;
+            crate::local_ai::save_view_isolated_with(&cfg, c.clone(), |dir| {
+                asked.push((dir.to_path_buf(), local_sidecar::auto_switch_too_slow()));
+            })
+            .unwrap();
+        }
+        assert_eq!(asked, [(cfg.clone(), true)]);
+        let _ = std::fs::remove_dir_all(cfg);
     }
 }

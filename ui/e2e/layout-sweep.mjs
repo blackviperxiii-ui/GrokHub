@@ -189,8 +189,9 @@ function measureInPage() {
         detail: `page ${pr.left.toFixed(1)}..${pr.right.toFixed(1)}, pane starts ${viewsRect.left.toFixed(1)}, window ${window.innerWidth}`,
       });
     }
-    // Chat and Library scroll columns inside the page, beside a side panel.
-    const host = pageContainer.matches(".chat-frame, .library")
+    // Chat, Library and the two-pane Slicer scroll columns inside the page,
+    // beside a side panel.
+    const host = pageContainer.matches('.chat-frame, .library, .print-lab:is([data-studio="wide"], [data-studio="rail"])')
       ? null
       : pageContainer.querySelector(".settings-pane, .mods-main") ||
         (pageContainer.matches(".mods") ? null : pageContainer);

@@ -34,6 +34,8 @@ struct Sets {
     /// Calls refused for want of consent on the turn before this one, as
     /// [`call_key`] gives them. A "yes" now agrees to those calls.
     refused: Vec<(String, String)>,
+    /// The saved text of the job this run does, when its prompt is not that.
+    job: Option<String>,
 }
 
 /// One run's value sets, shared with its batch workers and subagents.
@@ -261,6 +263,72 @@ pub(crate) fn set_ask(text: &str, depth: u32) {
             trace.lock().ask = own_ask(text);
         }
     }
+}
+
+static JOBS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Ends [`bind_job_text`].
+pub struct JobTextGuard(String);
+
+impl Drop for JobTextGuard {
+    fn drop(&mut self) {
+        let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = jobs.iter().rposition(|(s, _)| *s == self.0) {
+            jobs.remove(at);
+        }
+    }
+}
+
+/// The text the person saved for the unattended run `session`, which says
+/// what that run may do to the computer. Empty text asks for nothing.
+pub fn bind_job_text(session: &str, text: &str) -> JobTextGuard {
+    JOBS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((session.to_string(), text.to_string()));
+    JobTextGuard(session.to_string())
+}
+
+/// Puts the job text bound for `session` on this run's trace.
+pub(crate) fn take_job_text(session: &str) {
+    let bound = JOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|(s, _)| s == session)
+        .map(|(_, text)| text.clone());
+    if let (Some(text), Some(trace)) = (bound, current()) {
+        trace.lock().job = Some(text);
+    }
+}
+
+thread_local! {
+    static JOB_OVERRIDE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct JobScope(Option<String>);
+
+impl Drop for JobScope {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        JOB_OVERRIDE.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+/// The saved steps of a routine count as its job text while it runs.
+pub(crate) fn with_job_text(text: &str) -> JobScope {
+    let text = format!("{}\n{text}", current_job());
+    JobScope(JOB_OVERRIDE.with(|slot| slot.borrow_mut().replace(text)))
+}
+
+/// What an unattended run was asked to do.
+pub(crate) fn current_job() -> String {
+    if let Some(job) = JOB_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return job;
+    }
+    current()
+        .and_then(|trace| trace.lock().job.clone())
+        .unwrap_or_else(current_ask)
 }
 
 /// A trace whose current user message is `text`.

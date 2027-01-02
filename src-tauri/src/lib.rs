@@ -139,9 +139,9 @@ mod mcp_app_frame;
 mod md_fixtures;
 pub mod memory;
 mod mission;
+pub mod mod_keys;
 pub mod model_library;
 pub mod model_wait;
-pub mod mod_keys;
 pub mod mods;
 pub mod mods_agent;
 pub mod mods_art;
@@ -857,7 +857,7 @@ async fn slash_hits(
     code_session: Option<bool>,
 ) -> Result<Vec<slash::Hit>, String> {
     let config_dir = state.config_dir.clone();
-    let work = workspace(&state);
+    let work = workspace_of(&state, conversation_id.as_deref());
     let coding =
         code_session.unwrap_or_else(|| is_code_session(&state, conversation_id.as_deref()));
     off_main(move || {
@@ -898,7 +898,7 @@ async fn run_slash(
     .await?
 }
 
-/// `app` reaches this computer's hub for `/sync` and `/inhabit`; a paired
+/// `app` reaches this computer's hub for `/sync`; a paired
 /// browser has none.
 fn run_slash_line(
     state: &ShellState,
@@ -967,7 +967,8 @@ fn run_slash_line(
         return Ok(done);
     }
     let bound = current(state).workspace;
-    let done = slash_ops::run(
+    let done = commands::chat_project::run_slash_op(
+        state,
         op,
         &slash_ops::Ctx {
             config_dir: &state.config_dir,
@@ -3318,7 +3319,7 @@ fn workspace(state: &ShellState) -> PathBuf {
 
 /// The folder a line typed in `conversation_id` works in: a project chat
 /// session's own, else the app's.
-/// `/sync` and `/inhabit` ask this computer's hub, which a browser can't reach.
+/// `/sync` asks this computer's hub, which a browser can't reach.
 #[cfg(desktop)]
 fn hub_slash(
     config_dir: &Path,
@@ -3342,7 +3343,6 @@ fn hub_slash(
             };
             Ok(slash::Effect::Notice { text })
         }
-        slash::HubSend::Inhabit { .. } => hub_send::check(config_dir, &share, send),
     }
 }
 

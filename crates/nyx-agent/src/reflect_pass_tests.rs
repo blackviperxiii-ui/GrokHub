@@ -472,6 +472,7 @@ fn fallback_never_dumps_raw_chat_or_noise_and_reports_uninspected_when_model_nee
     for model in [
         Scripted::down(),
         Scripted::new("I could not find any facts."),
+        Scripted::new(r#"{"label":"routine","score":0.9}"#),
     ] {
         let dir = crate::harness::test_dir("reflect-model-down");
         let _config = crate::perm::ConfigGuard::set(&dir);

@@ -295,6 +295,89 @@ fn look(
     }
 }
 
+/// The reminders already sent, as `(topic, due time)`.
+const SENT_FILE: &str = "proactive-reminders.json";
+
+/// One look ([`tick`]), then the reminders due now.
+#[cfg(any(desktop, test))]
+fn tick_and_remind(
+    config_dir: &Path,
+    pid: u32,
+    now_ms: u64,
+    quiet: bool,
+    hour: u32,
+) -> Vec<String> {
+    let _ = tick(config_dir, pid, now_ms, quiet, hour);
+    due_reminders(config_dir, pid, now_ms, quiet)
+}
+
+/// The reminders for live proactive cards now inside their last hour. A card
+/// goes up as much as a day early, so every look reads the page, and each
+/// topic and due time reminds once. A board card's reminder follows the time
+/// on the board and ends when that card is finished.
+#[cfg(any(desktop, test))]
+fn due_reminders(config_dir: &Path, pid: u32, now_ms: u64, quiet: bool) -> Vec<String> {
+    if quiet
+        || !crate::auto_fixes::reminders_on(config_dir)
+        || !shell_may_fire(read_lease(config_dir).as_ref(), pid, now_ms)
+    {
+        return Vec::new();
+    }
+    let Ok(cards) = crate::pulse::cards(config_dir) else {
+        return Vec::new();
+    };
+    let path = config_dir.join(SENT_FILE);
+    let mut sent: Vec<(String, u64)> = std::fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default();
+    sent.retain(|(_, due)| *due >= now_ms);
+    let budget = load_budget(config_dir);
+    let work = work_items(config_dir);
+    let mut out = Vec::new();
+    for mut card in cards {
+        let Some(meta) = card.pulse.proactive.clone() else {
+            continue;
+        };
+        if !nyx_core::pulse::pulse_visible(&card, now_ms)
+            || card.built
+            || card.reaction == Some(nyx_core::CardReaction::Down)
+            || card.expires_at.is_some_and(|at| at <= now_ms)
+            || budget.muted(&meta.topic, now_ms)
+        {
+            continue;
+        }
+        if meta.source == Some(pro::CandidateSource::Workboard) && card.pulse.due_at.is_some() {
+            card.pulse.due_at = work
+                .iter()
+                .filter(|w| w.title == meta.topic)
+                .filter_map(|w| w.due_at)
+                .filter(|due| *due >= now_ms)
+                .min();
+        }
+        let Some(title) = crate::auto_fixes::reminder(&card, now_ms, true) else {
+            continue;
+        };
+        let key = (meta.topic, card.pulse.due_at.unwrap_or_default());
+        if !sent.contains(&key) {
+            sent.push(key);
+            out.push(title);
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    // Saved first: a reminder that can't be remembered would repeat.
+    let saved = serde_json::to_string(&sent)
+        .map_err(|e| e.to_string())
+        .and_then(|raw| nyx_core::pulse_writer::write_atomic(&path, &raw));
+    if let Err(e) = saved {
+        eprintln!("proactive reminders: {e}");
+        return Vec::new();
+    }
+    out
+}
+
 /// Only a card that reached the page costs a slot. `surface` charged one for
 /// each candidate at `now_ms`; this gives back the `unposted` ones (a topic
 /// you said never to suggest, a card you removed that day, the cabin opening).
@@ -366,7 +449,7 @@ pub fn is_quiet(behavior: &crate::settings::Behavior, hour: u32, minute: u32) ->
 
 /// The background thread: one look shortly after launch, then every 15
 /// minutes. It waits for the window's clock like the scheduler does.
-/// A posted card due within the hour goes to `remind` when reminder
+/// A live card due within the hour goes to `remind` once when reminder
 /// notifications are on; a crash card whose look is switched on gets it now.
 /// Before the cards, Done for you may pause one failing automation (the
 /// cabin's order); `busy` and `route_ok` are its "a chat is running or a
@@ -401,13 +484,9 @@ pub fn start(
                             route_ok(),
                         );
                     }
-                    let posted = tick(&config_dir, std::process::id(), now, quiet, clock.hour)
-                        .unwrap_or_default();
-                    let on = crate::auto_fixes::reminders_on(&config_dir);
-                    for card in &posted {
-                        if let Some(title) = crate::auto_fixes::reminder(card, now, on) {
-                            remind(&title);
-                        }
+                    let pid = std::process::id();
+                    for title in tick_and_remind(&config_dir, pid, now, quiet, clock.hour) {
+                        remind(&title);
                     }
                 }
                 let crashes = crate::nudges::tick(&config_dir, std::process::id(), now, offset)
@@ -511,6 +590,61 @@ mod tests {
         let on_page = crate::pulse::cards(&dir).expect("cards");
         assert_eq!(on_page.len(), 1);
         assert_eq!(load_budget(&dir).shown, vec![NOW]);
+    }
+
+    fn due_board(dir: &Path, due: u64, status: BoardStatus) {
+        let mut card = BoardCard::new("Ship notes", "", "");
+        card.id = "due-1".into();
+        card.status = status;
+        card.due_at = Some(due);
+        nyx_core::work_file::write_board(&crate::workboard::path(dir), &[card])
+            .expect("write board");
+    }
+
+    #[test]
+    fn a_card_posted_early_reminds_once_in_its_last_hour() {
+        let dir = temp_dir("remind-later");
+        crate::auto_fixes::set_reminders(&dir, true).expect("on");
+        let due = NOW + 20 * 60 * MIN;
+        due_board(&dir, due, BoardStatus::Todo);
+        assert!(tick_and_remind(&dir, PID, NOW, false, 8).is_empty());
+        assert_eq!(crate::pulse::cards(&dir).expect("cards").len(), 1);
+
+        let soon = due - 30 * MIN;
+        assert!(
+            tick_and_remind(&dir, PID, soon, true, 3).is_empty(),
+            "quiet hours"
+        );
+        lease(&dir, LeaseOwner::Cabin, 9, soon);
+        assert!(
+            tick_and_remind(&dir, PID, soon, false, 3).is_empty(),
+            "cabin"
+        );
+        lease(&dir, LeaseOwner::Shell, PID, soon);
+        assert_eq!(
+            tick_and_remind(&dir, PID, soon, false, 3),
+            vec!["I can get \"Ship notes\" ready".to_string()]
+        );
+        assert!(tick_and_remind(&dir, PID, soon + 15 * MIN, false, 3).is_empty());
+    }
+
+    #[test]
+    fn a_finished_board_card_or_a_dismissed_card_sends_no_reminder() {
+        let due = NOW + 20 * 60 * MIN;
+        let dir = temp_dir("remind-done");
+        crate::auto_fixes::set_reminders(&dir, true).expect("on");
+        due_board(&dir, due, BoardStatus::Todo);
+        assert_eq!(tick(&dir, PID, NOW, false, 8).expect("tick").len(), 1);
+        due_board(&dir, due, BoardStatus::Done);
+        assert!(tick_and_remind(&dir, PID, due - 30 * MIN, false, 3).is_empty());
+
+        let dir = temp_dir("remind-dismissed");
+        crate::auto_fixes::set_reminders(&dir, true).expect("on");
+        due_board(&dir, due, BoardStatus::Todo);
+        let card = tick(&dir, PID, NOW, false, 8).expect("tick").remove(0);
+        crate::pulse::act(&dir, &card.id, crate::pulse::Act::Delete, &day(), NOW + MIN)
+            .expect("act");
+        assert!(tick_and_remind(&dir, PID, due - 30 * MIN, false, 3).is_empty());
     }
 
     #[test]

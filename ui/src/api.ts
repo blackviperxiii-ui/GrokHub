@@ -3910,6 +3910,8 @@ export interface LibraryRow {
   about: string;
   bucket?: LocalBucket;
   state: LibraryRowState;
+  /** The model's files are here and only its engine is missing. */
+  needsEngine?: boolean;
 }
 
 export interface LibraryQueueOffer {
@@ -6414,6 +6416,8 @@ export interface BattlenetGame {
   prefix?: string | null;
   /** Painted cover colour seed. */
   seed: number;
+  /** Any World of Warcraft product (Retail, Classic, Forever, ...). */
+  isWow?: boolean;
 }
 
 export interface BattlenetPage {
@@ -6784,6 +6788,8 @@ export interface PulseAutoPause {
 
 export interface PulseAuto {
   fixes: PulseAutoFix[];
+  /** One switch for the watchers this computer can run; saved through `setPulseAutoFix`. */
+  watchers?: PulseAutoFix | null;
   reminders: boolean;
   pause: PulseAutoPause;
 }

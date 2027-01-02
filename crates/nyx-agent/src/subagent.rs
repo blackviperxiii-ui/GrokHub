@@ -1359,6 +1359,9 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
     // A worktree helper's files leave its workspace when it is sealed, so its
     // checks cannot be rechecked there later.
     let in_worktree = job.work.is_some();
+    // Edits in the shared workspace can be rewound from the chat.
+    let _steps = (!in_worktree && job.workspace == job.parent_workspace)
+        .then(|| crate::file_checkpoint::share_steps(&job.conversation_id, &job.parent_session));
     let done = run_child_retrying(&job, &tx);
     // Acceptance / climb: the plan row shows checking until the verdict lands.
     if job.order.is_some() {
@@ -3229,6 +3232,65 @@ mod tests {
             "general child should inherit the parent's write tool: {tools:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_helpers_edit_in_the_shared_workspace_rewinds_from_the_chat() {
+        let dir = scratch("rewind");
+        let cfg = scratch("rewind-cfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        std::fs::write(dir.join("notes.txt"), "before").unwrap();
+        let sid = session("rewind");
+        let parent_id = sid.clone();
+        let client = fake(&sid, move |req, _cancel, n| {
+            let depth = depth_of(&parent_id, &req.conversation_id);
+            if depth == 0 && n == 0 {
+                return Ok(calls_turn(
+                    vec![call(
+                        "s",
+                        "spawn_subagent",
+                        &spawn_args("write it", "general", false, "none"),
+                    )],
+                    Usage::default(),
+                ));
+            }
+            if depth >= 1 && n == 0 {
+                return Ok(calls_turn(
+                    vec![call(
+                        "w",
+                        "write",
+                        r#"{"path":"notes.txt","content":"after"}"#,
+                    )],
+                    Usage::default(),
+                ));
+            }
+            Ok(text_turn("done", Usage::default()))
+        });
+        let (_out, history) = run_parent(
+            &client,
+            &dir,
+            &sid,
+            chat(PermMode::Auto, false, true),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        let text = joined_outputs(&history);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+            "after",
+            "{text}"
+        );
+        let changed = crate::file_checkpoint::checkpoint_changes(&sid, &dir);
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert_eq!(changed[0].path, "notes.txt");
+        crate::file_checkpoint::restore_step(&sid, changed[0].step).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+            "before"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 
     #[test]

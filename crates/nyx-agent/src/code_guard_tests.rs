@@ -419,3 +419,84 @@ fn a_push_the_project_guard_approves_runs_unasked() {
     set(&session, None);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// An unattended run powers off or partitions only when its job text asks.
+/// Neither looser consent matching, a "yes" nor an approved push lifts that.
+#[test]
+fn an_unattended_os_command_still_needs_its_job_to_ask() {
+    use crate::client::{ContentPart, InputItem};
+    use crate::harness::provenance;
+    let (root, ws) = repo("cg-unattended");
+    let _cfg = crate::perm::ConfigGuard::set(root.join("cfg"));
+    let session = format!("cg-unattended-{}", std::process::id());
+    set(&session, Some(pushes()));
+    let verdict = |attended: bool, command: &str| {
+        let gate = gate::Gate {
+            mode: gate::PermMode::Always,
+            readonly_session: false,
+            attended,
+            desktop: false,
+        };
+        let args = shell(command);
+        let base = gate::decide_with(&gate, "run_terminal_command", &args, true, None, &ws, None);
+        apply(&session, "run_terminal_command", &args, &ws, None, base)
+    };
+    let refused = |command: &str| {
+        matches!(verdict(false, command), Decision::Refuse(why)
+            if why.contains("the job this unattended run follows doesn't ask for it"))
+    };
+    let user = |text: &str| InputItem::Message {
+        role: "user".into(),
+        content: vec![ContentPart::InputText(text.into())],
+    };
+
+    for (command, job) in [
+        ("sudo reboot", "Check whether the machine rebooted"),
+        (
+            "sudo reboot",
+            "Rebooting the server is something I don't want",
+        ),
+        ("sudo reboot", "Restart the service, not the computer"),
+        ("sudo fdisk /dev/sdb", "Report which disks were formatted"),
+        ("git push origin code/fix && sudo reboot", "Push the fix"),
+    ] {
+        let _ask = provenance::ask_for_test(job);
+        assert!(refused(command), "{command} after {job}");
+    }
+
+    // A "yes" after the same call was refused for want of consent.
+    let command = "sudo fdisk /dev/sdb";
+    let args = shell(command);
+    let crate::harness::GateOutcome::Refuse { reason } =
+        crate::harness::decide(crate::harness::Step::Tool {
+            name: "run_terminal_command",
+            arguments: &args,
+        })
+    else {
+        panic!("a raw disk write needs consent outside a run");
+    };
+    let history = [
+        user("Check the logs"),
+        InputItem::FunctionCall {
+            call_id: "c1".into(),
+            name: "run_terminal_command".into(),
+            arguments: args.clone(),
+        },
+        InputItem::FunctionCallOutput {
+            call_id: "c1".into(),
+            output: reason,
+        },
+        user("yes"),
+    ];
+    {
+        let _ask = provenance::begin(&history, &[], &ws, 0);
+        assert!(provenance::agreed_to("run_terminal_command", &args));
+        assert!(refused(command));
+        assert_eq!(verdict(true, command), Decision::Run);
+    }
+
+    let _ask = provenance::ask_for_test("Reboot the machine at 3am");
+    assert_eq!(verdict(false, "sudo reboot"), Decision::Run);
+    set(&session, None);
+    let _ = std::fs::remove_dir_all(&root);
+}

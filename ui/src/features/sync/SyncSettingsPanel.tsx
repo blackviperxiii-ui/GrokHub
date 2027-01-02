@@ -60,7 +60,7 @@ export const SYNC_CATEGORIES: CategoryMeta[] = [
   {
     key: "printLab",
     label: "Print Lab",
-    description: "Projects and saved settings (printer connections stay on this computer)",
+    description: "Your filament spools (printer connections stay on this computer)",
   },
   {
     key: "learning",
@@ -71,7 +71,7 @@ export const SYNC_CATEGORIES: CategoryMeta[] = [
   {
     key: "routines",
     label: "Routines",
-    description: "Routines (a copy made to settle a clash starts switched off)",
+    description: "See routines and automations from your other devices (each runs only on its own device)",
     defaultOff: true,
   },
   {

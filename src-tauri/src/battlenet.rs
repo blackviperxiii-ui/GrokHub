@@ -26,6 +26,8 @@ pub struct Game {
     pub prefix: Option<String>,
     /// Painted cover colour seed (same hash as the cabin).
     pub seed: u32,
+    /// Any World of Warcraft product (Retail, Classic, Forever, ...).
+    pub is_wow: bool,
 }
 
 /// The Battle.net half of the Library page.
@@ -69,6 +71,7 @@ fn to_game(g: &BnetGame) -> Game {
         install: g.install.to_string_lossy().into_owned(),
         prefix: g.prefix.as_ref().map(|p| p.to_string_lossy().into_owned()),
         seed: cover_seed(g),
+        is_wow: g.is_wow(),
     }
 }
 
@@ -178,6 +181,14 @@ pub fn cover(
     if !product_ok(product) {
         return None;
     }
+    // These share another code's art. Keeping it under that code also skips
+    // the misses recorded before they had any.
+    let product = match product {
+        "hsb" => "hs_beta",
+        "hero" => "heroes",
+        "wowf" => "wow",
+        other => other,
+    };
     if let Some(app_id) = core::steam_app_id(product) {
         if let Some(url) = library::cover(config_dir, steam_root, app_id, shape, net, now) {
             return Some(url);
@@ -345,6 +356,55 @@ mod tests {
         assert_eq!(page.games[1].name, "Diablo IV");
         assert_eq!(page.games[1].product, "fenris");
         assert_eq!(page.games[0].seed, cover_seed(&wow_at(&root)));
+    }
+
+    #[test]
+    fn every_wow_tile_is_marked_as_wow() {
+        let root = PathBuf::from("/home/user/Games/World of Warcraft");
+        let forever = BnetGame {
+            product: "wowf".into(),
+            install: root.join("forever"),
+            prefix: None,
+        };
+        let page = page_from(vec![classic_at(&root), forever, d4_at(&root)]);
+        let json = serde_json::to_value(&page).unwrap();
+        let marks: Vec<_> = (0..3)
+            .map(|i| {
+                (
+                    json["games"][i]["product"].clone(),
+                    json["games"][i]["isWow"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            marks,
+            vec![
+                ("wow_classic".into(), true.into()),
+                ("wowf".into(), true.into()),
+                ("fenris".into(), false.into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn hearthstone_and_heroes_product_codes_get_art_despite_an_old_miss() {
+        let config = temp("aliases");
+        for (code, name) in [("hsb", "Hearthstone"), ("hero", "Heroes of the Storm")] {
+            let game = BnetGame {
+                product: code.into(),
+                install: config.join(code),
+                prefix: None,
+            };
+            assert_eq!(page_from(vec![game]).games[0].name, name);
+            write_bytes(&bnet_miss_path(&config, code, Shape::Tall), b"5");
+            let url = core::blizzard_cover_urls(code, true)[0];
+            let net = FakeNet::new(vec![(url.into(), Fetched::Bytes(JPEG.to_vec()))]);
+            assert_eq!(
+                cover(&config, None, code, Shape::Tall, &net, 10).as_deref(),
+                Some("data:image/jpeg;base64,/9j/4AECAw==")
+            );
+        }
+        let _ = std::fs::remove_dir_all(config);
     }
 
     #[test]

@@ -22,6 +22,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export const CHAT_LANE_SIZES = [
   { width: 1100, height: 720, tag: "1100x720" },
+  { width: 1280, height: 720, tag: "1280x720" },
   { width: 1920, height: 1080, tag: "1920x1080" },
   { width: 2560, height: 1440, tag: "2560x1440" },
   { width: 3440, height: 1440, tag: "3440x1440" },
@@ -75,15 +76,28 @@ export const LONG_TRANSCRIPT = {
   ],
 };
 
+// Short enough to stay on screen. The ids give each message its toolbar, and
+// the thought gives the reply the widest one ("Copy with thoughts").
+const TOOLBAR_TRANSCRIPT = {
+  id: "shot-chat",
+  title: "Hangout",
+  earlier: 0,
+  lines: [
+    { id: "lane-0", role: "user", text: "Why does my GPU run hot?" },
+    { id: "lane-1", role: "thought", text: "Keep it short and name the trade-off." },
+    { id: "lane-2", role: "assistant", text: "The fan curve ramps late. Raise its first two points." },
+  ],
+};
+
 /**
  * Init script, run after the mock desktop is installed: serves LONG_TRANSCRIPT
  * for the saved chat (Chat/Hangout), and answers every send_chat with a thought
  * and a long reply over the chat event bus (the embedded Code chat starts empty).
  */
-export function longTranscriptHook() {
+export function longTranscriptHook(served = LONG_TRANSCRIPT) {
   return `(() => {
     const orig = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
-    const transcript = ${JSON.stringify(LONG_TRANSCRIPT)};
+    const transcript = ${JSON.stringify(served)};
     const replies = ${JSON.stringify([
       LONG_PROSE.repeat(3).trim(),
       TABLE_REPLY,
@@ -149,14 +163,14 @@ export function startVite(port) {
   };
 }
 
-export async function openLanePage(browser, origin, viewport, settings = null) {
+export async function openLanePage(browser, origin, viewport, settings = null, transcript = LONG_TRANSCRIPT) {
   const ctx = await browser.newContext({ viewport, deviceScaleFactor: 1 });
   const page = await ctx.newPage();
   const pageErrors = [];
   page.on("pageerror", (err) => pageErrors.push(err.message));
   await page.addInitScript(initScript("ops-dark"));
   if (settings) await page.addInitScript((extra) => { window.__LANE_SETTINGS__ = extra; }, settings);
-  await page.addInitScript(longTranscriptHook());
+  await page.addInitScript(longTranscriptHook(transcript));
   await page.goto(origin, { waitUntil: "networkidle", timeout: 60_000 });
   await sleep(400);
   await page.keyboard.press("Escape").catch(() => {});
@@ -244,6 +258,57 @@ export function measureChatLane({ logSelector, columnSelector }) {
   return out;
 }
 
+/**
+ * Hovers each message in turn and lists the toolbar buttons that sit outside
+ * the thread or that a pointer can't reach.
+ */
+export async function checkToolbars(page, logSelector) {
+  const log = page.locator(logSelector).filter({ visible: true }).first();
+  const blocks = log.locator(".msg-block:has(.msg-actions)");
+  await blocks.nth(1).waitFor({ timeout: 10_000 }).catch(() => {});
+  const count = await blocks.count();
+  const problems = count === 2 ? [] : [`${count} of 2 message toolbars rendered`];
+  let widest = 0;
+  for (let i = 0; i < count; i += 1) {
+    const block = blocks.nth(i);
+    await page.mouse.move(0, 0);
+    const box = await block.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height - 4);
+    const shown = await block
+      .locator(".msg-actions")
+      .waitFor({ state: "visible", timeout: 3_000 })
+      .then(() => true, () => false);
+    if (!shown) {
+      problems.push(`the toolbar of message ${i + 1} did not show on hover`);
+      continue;
+    }
+    await sleep(200);
+    const seen = await block.evaluate((el) => {
+      const thread = el.closest(".log");
+      const left = thread.getBoundingClientRect().left;
+      const right = left + thread.clientWidth;
+      const bar = el.querySelector(".msg-actions");
+      const buttons = Array.from(bar.querySelectorAll("button")).filter((b) => b.getClientRects().length > 0);
+      const nameOf = (b) => b.getAttribute("aria-label") || b.textContent.trim();
+      const out = [];
+      for (const b of buttons) {
+        const r = b.getBoundingClientRect();
+        if (r.left < left - 0.5 || r.right > right + 0.5) {
+          out.push(`"${nameOf(b)}" is outside the thread (${Math.round(r.left - left)}..${Math.round(r.right - left)} of ${thread.clientWidth}px)`);
+        } else if (!b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))) {
+          out.push(`"${nameOf(b)}" can't be clicked`);
+        }
+      }
+      if (!buttons.some((b) => nameOf(b) === "More emojis")) out.push('"More emojis" is missing');
+      return { out, width: bar.getBoundingClientRect().width };
+    });
+    widest = Math.max(widest, seen.width);
+    problems.push(...seen.out);
+  }
+  await page.mouse.move(0, 0);
+  return { widest, problems };
+}
+
 /** Violations for one measurement; empty means every AC for that view and size passed. */
 export function judgeChatLane(view, size, m) {
   const issues = [];
@@ -306,6 +371,22 @@ export async function runChatLaneChecks({ origin, browser, sizes = CHAT_LANE_SIZ
     } finally {
       await ctx.close();
     }
+    const bars = await openLanePage(browser, origin, { width: sizes[0].width, height: sizes[0].height }, view.settings, TOOLBAR_TRANSCRIPT);
+    try {
+      await openNavView(bars.page, view.label);
+      for (const size of sizes) {
+        await bars.page.setViewportSize({ width: size.width, height: size.height });
+        await sleep(150);
+        const toolbar = await checkToolbars(bars.page, view.logSelector);
+        rows.find((r) => r.view === view.id && r.size === size.tag).toolbar = toolbar;
+        for (const detail of toolbar.problems) {
+          violations.push({ rule: "chat-toolbar-clipped", view: view.id, size: size.tag, detail });
+        }
+      }
+      for (const msg of bars.pageErrors) violations.push({ rule: "pageerror", view: view.id, size: "all", detail: msg });
+    } finally {
+      await bars.ctx.close();
+    }
   }
   return { rows, violations };
 }
@@ -319,6 +400,7 @@ export function formatRow(r) {
     `log content ${r.logContentWidth.toFixed(0).padStart(4)}px (${pct(r.logFill)})  pad ${r.logPaddingInline.join("/")}  ` +
     `message ${ch(r.assistantBlock)}  bubble ${ch(r.assistantBubble)}  code/table ${ch(r.assistantCodeTable)}  thought ${ch(r.thought)}  ` +
     `side rail/left/snapshot ${r.sidePanels.chatSideWidth}/${r.sidePanels.chatLeftWidth}/${r.sidePanels.chatSnapshotWidth}px  ` +
+    `toolbar ${Math.round(r.toolbar?.widest ?? 0)}px  ` +
     `overflow ${r.scrollWidth <= r.innerWidth + 1 ? "no" : "YES"}`
   );
 }
