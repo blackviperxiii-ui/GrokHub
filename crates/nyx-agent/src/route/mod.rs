@@ -1314,6 +1314,15 @@ fn model_lane<'a>(
     )
 }
 
+/// The rung to clamp on Grok 5's menu: the ladder's `xhigh` ceiling is its `max`.
+fn grok5_rung(rung: usize, menu: &[String]) -> usize {
+    ladder::rung(nyx_core::model_registry::grok5::ladder_rung(
+        EFFORT_LADDER[rung],
+        menu,
+    ))
+    .unwrap_or(rung)
+}
+
 /// A multi-agent model reads `reasoning.effort` as how many agents run, not
 /// how deep one thinks: low and medium run 4 agents, high and xhigh run 16.
 /// Auto sends High on a Flagship lane whose ladder reached High; every other
@@ -1978,6 +1987,12 @@ impl Router {
         {
             // A key has no evals (they spend only the plan pool), so with no table
             // row the call keeps its own included model instead of the cheapest.
+            if !input.light_chat {
+                if let Some(m) = score::key_upgrade(reg, current, pool, &score_ctx) {
+                    rules.push("key:grok5".into());
+                    return keep(m);
+                }
+            }
             rules.push("key:keep".into());
             return keep(current);
         }
@@ -3364,8 +3379,17 @@ impl Router {
                     floor = floor.max(rung);
                 }
                 let rung_name = EFFORT_LADDER[rung];
+                let grok5 = nyx_core::model_registry::grok5::is_in(reg, sent_model);
+                let menu = if grok5 {
+                    Some(nyx_core::model_registry::grok5::menu(&menu.unwrap_or_else(
+                        nyx_core::model_registry::grok5::published_menu,
+                    )))
+                } else {
+                    menu
+                };
                 let picked = match menu {
                     Some(menu) => {
+                        let rung = if grok5 { grok5_rung(rung, &menu) } else { rung };
                         let c = ladder::clamp(rung, &menu, pick.moved, floor);
                         if c.as_deref() != Some(rung_name) {
                             rules.push("clamp".into());
@@ -3380,7 +3404,11 @@ impl Router {
                     None => None,
                 };
                 // `minimal` and `max` are not sent: they go out as low and xhigh.
+                // Grok 5's own menu tops out at `max`.
                 picked.map(|e| {
+                    if grok5 {
+                        return e;
+                    }
                     nyx_core::parse_reasoning_effort(&e)
                         .map(str::to_string)
                         .unwrap_or(e)
@@ -3395,7 +3423,12 @@ impl Router {
                     .map(str::to_string)
             }
         };
-        if row.is_none() {
+        if row.is_none() && nyx_core::model_registry::grok5::is_in(reg, sent_model) {
+            effort = effort
+                .as_deref()
+                .and_then(nyx_core::model_registry::grok5::wire_effort)
+                .map(str::to_string);
+        } else if row.is_none() {
             effort = effort.map(|e| {
                 nyx_core::parse_reasoning_effort(&e)
                     .map(str::to_string)
@@ -3410,6 +3443,10 @@ impl Router {
             why_clause(what, &rules[effort_rules_at..])
         } else {
             format!("{what} keeps its set effort")
+        };
+        let effort_word = |e: Option<&str>| match e {
+            Some("max") if nyx_core::model_registry::grok5::is_in(reg, sent_model) => "Max",
+            _ => effort_word(e),
         };
         // One-line pick reason: tier, effort, why (+ attention when off baseline).
         let tier_word = tier.word();
@@ -3537,6 +3574,9 @@ mod route_golden_tests;
 
 #[cfg(test)]
 mod sizing_tests;
+
+#[cfg(test)]
+mod grok5_tests;
 
 #[cfg(test)]
 mod score_tests;

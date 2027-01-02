@@ -14,6 +14,9 @@ use std::path::Path;
 
 use nyx_agent::harness::{self as hx, ConsentLedger, UserClick};
 use nyx_agent::route::providers::{self, Provider, ProviderState};
+use nyx_core::model_registry::cost_class::usd_per_m;
+use nyx_core::model_registry::grok5::{self, Access};
+use nyx_core::model_registry::{builtin, ModelRecord, ModelState, Prices, Registry, SourceKind};
 use serde::Serialize;
 
 use crate::openrouter_account::{self, OpenRouterView};
@@ -73,6 +76,8 @@ pub struct AiModelsView {
     pub table: Vec<ClassView>,
     /// When the routing table was built (Unix ms), 0 when there is none yet.
     pub table_built_at: u64,
+    /// The direct xAI models the router knows.
+    pub cloud_models: Vec<CloudModelRow>,
     /// Why grants can't be read or changed right now (a locked ledger), else empty.
     pub locked: String,
     /// Web search for OpenRouter and Local AI chats.
@@ -208,6 +213,188 @@ fn table_view(config_dir: &Path) -> (Vec<ClassView>, u64) {
     (classes, table.built_at)
 }
 
+/// USD per 1M tokens.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRates {
+    pub input: f64,
+    /// None when no cached rate is published.
+    pub cached: Option<f64>,
+    pub output: f64,
+}
+
+/// A model's prices, with the rates every token pays once a prompt reaches
+/// `long_threshold` tokens.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudPrices {
+    pub rates: CloudRates,
+    pub long_rates: Option<CloudRates>,
+    pub long_threshold: Option<u64>,
+}
+
+/// One direct xAI model in the Cloud models list. Display only.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudModelRow {
+    pub id: String,
+    pub name: String,
+    /// `available`, `unavailable`, `signed_out` or `checking`.
+    pub state: &'static str,
+    /// Why it can't be used, else empty.
+    pub reason: String,
+    pub context: Option<u64>,
+    pub efforts: Vec<String>,
+    pub prices: Option<CloudPrices>,
+    /// `account` when the user's xAI listing gave the prices, else `list`.
+    pub price_source: &'static str,
+    /// A promotional beta price beside the list price.
+    pub beta_prices: Option<CloudPrices>,
+}
+
+fn cloud_prices(p: &Prices) -> Option<CloudPrices> {
+    let rates = |tokens: u64| {
+        p.rates_at(tokens)
+            .map(|(input, cached, output)| CloudRates {
+                input: usd_per_m(input),
+                cached: p.cached.map(|_| usd_per_m(cached)),
+                output: usd_per_m(output),
+            })
+    };
+    let long_threshold = p
+        .long_context_threshold
+        .filter(|t| *t > 0 && (p.prompt_long.is_some() || p.completion_long.is_some()));
+    Some(CloudPrices {
+        rates: rates(0)?,
+        long_rates: long_threshold.and_then(rates),
+        long_threshold,
+    })
+}
+
+fn cloud_row(
+    id: &str,
+    profile: Option<&builtin::Profile>,
+    rec: Option<&ModelRecord>,
+    access: Access,
+) -> CloudModelRow {
+    let is_grok5 = id == grok5::ID || rec.is_some_and(|r| grok5::is_row(&r.meta));
+    // A row the account no longer lists shows the published figures.
+    let listed = rec.filter(|r| {
+        matches!(access, Access::Available) || (r.absent_since_ms == 0 && profile.is_none())
+    });
+    let meta = listed.map(|r| &r.meta);
+    let live = listed
+        .filter(|r| r.sources.contains(&SourceKind::XaiApi) && !r.meta.prices.is_empty())
+        .and_then(|r| cloud_prices(&r.meta.prices));
+    let price_source = if live.is_some() { "account" } else { "list" };
+    let prices = live
+        .or_else(|| meta.and_then(|m| cloud_prices(&m.prices)))
+        .or_else(|| profile.and_then(|p| cloud_prices(&p.prices())));
+    let efforts = meta
+        .and_then(|m| m.efforts.clone())
+        .or_else(|| profile.and_then(|p| p.efforts.clone()))
+        .unwrap_or_default();
+    let name = profile
+        .and_then(|p| p.name.clone())
+        .unwrap_or_else(|| if is_grok5 { grok5::NAME } else { id }.to_string());
+    let (state, reason) = match access {
+        Access::Available => ("available", ""),
+        Access::Checking => ("checking", ""),
+        Access::Unavailable if is_grok5 => ("unavailable", access.reason()),
+        Access::Unavailable => ("unavailable", "It isn't available on this account."),
+        Access::SignedOut if is_grok5 => ("signed_out", access.reason()),
+        Access::SignedOut => ("signed_out", "Sign in with Grok to use it."),
+    };
+    CloudModelRow {
+        id: id.to_string(),
+        name,
+        state,
+        reason: reason.to_string(),
+        context: meta
+            .and_then(|m| m.context_length)
+            .or_else(|| profile.and_then(|p| p.context)),
+        efforts: if is_grok5 {
+            grok5::menu(&efforts)
+        } else {
+            efforts
+        },
+        prices,
+        price_source,
+        beta_prices: if is_grok5 {
+            grok5::beta_prices().as_ref().and_then(cloud_prices)
+        } else {
+            None
+        },
+    }
+}
+
+/// The direct xAI models the router knows, Grok 5 first. Reads the saved
+/// registry only, so it never waits on the network.
+fn cloud_models(reg: &Registry, signed_in: bool) -> Vec<CloudModelRow> {
+    let usable = |r: &ModelRecord| {
+        r.absent_since_ms == 0 && (r.state.routable() || r.state == ModelState::Quarantined)
+    };
+    let unknown = if !signed_in {
+        Some(Access::SignedOut)
+    } else if grok5::xai_listed(reg) {
+        None
+    } else {
+        Some(Access::Checking)
+    };
+    let known: Vec<builtin::Profile> = builtin::all()
+        .into_iter()
+        .filter(|p| p.provider.as_deref() == Some("xai"))
+        .collect();
+    let grok5_profile = known.iter().find(|p| p.key == grok5::ID);
+    let mut rows = vec![cloud_row(
+        grok5::ID,
+        grok5_profile,
+        grok5::record(reg),
+        grok5::access(reg, signed_in),
+    )];
+    let direct: Vec<(&String, &ModelRecord)> = reg
+        .models
+        .iter()
+        .filter(|(id, r)| {
+            !id.contains('/')
+                && !grok5::is_row(&r.meta)
+                && r.sources
+                    .iter()
+                    .any(|s| matches!(s, SourceKind::XaiApi | SourceKind::GrokBuild))
+        })
+        .collect();
+    let mut shown: Vec<&str> = Vec::new();
+    for p in known.iter().filter(|p| p.key != grok5::ID) {
+        let hit = direct
+            .iter()
+            .filter(|(id, _)| builtin::get(id).is_some_and(|b| b.key == p.key))
+            .max_by_key(|(id, r)| (usable(r), **id == p.key));
+        shown.extend(
+            direct
+                .iter()
+                .filter(|(id, _)| builtin::get(id).is_some_and(|b| b.key == p.key))
+                .map(|(id, _)| id.as_str()),
+        );
+        let access = unknown.unwrap_or(match hit {
+            Some((_, r)) if usable(r) => Access::Available,
+            _ => Access::Unavailable,
+        });
+        if p.gone_since.is_some() && access != Access::Available {
+            continue;
+        }
+        let id = hit.map_or(p.key.as_str(), |(id, _)| id.as_str());
+        rows.push(cloud_row(id, Some(p), hit.map(|(_, r)| *r), access));
+    }
+    if unknown.is_none() {
+        for (id, r) in &direct {
+            if !shown.contains(&id.as_str()) && usable(r) {
+                rows.push(cloud_row(id, None, Some(r), Access::Available));
+            }
+        }
+    }
+    rows
+}
+
 /// Everything the page shows, read fresh from the cabin's files.
 pub fn view(config_dir: &Path, status: &str) -> AiModelsView {
     let ledger = ConsentLedger::load(config_dir);
@@ -231,6 +418,11 @@ pub fn view(config_dir: &Path, status: &str) -> AiModelsView {
         benched,
         table,
         table_built_at,
+        cloud_models: cloud_models(
+            &nyx_agent::route::live::snapshot(config_dir).0,
+            crate::credential::has_key()
+                || crate::oauth::signed_in(&crate::oauth::Keychain).is_some(),
+        ),
         locked,
         web_search: web_search_view(config_dir),
         openrouter: openrouter_account::view(config_dir, nyx_core::now_ms()),
@@ -320,6 +512,7 @@ mod tests {
     use super::*;
     use nyx_agent::harness::{use_key_store_for, MemoryKeyStore};
     use nyx_agent::route::providers::{use_vault_for, MemoryVault};
+    use nyx_core::model_registry::{Listing, ModelMeta};
     use serde_json::{json, Value};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -501,6 +694,108 @@ mod tests {
         assert_eq!(v.benched[0].label, "Grok (xAI)");
         let v = unbench_model(&config, "grok").expect("unbench");
         assert!(v.benched.is_empty());
+    }
+
+    fn listed(config: &Path, ids: &[&str], now: u64) {
+        let mut reg = nyx_core::model_registry::store::load_registry(config);
+        let rows = ids
+            .iter()
+            .map(|id| ModelMeta {
+                context_length: Some(600_000),
+                prices: Prices {
+                    prompt: Some(10_000),
+                    cached: Some(1_000),
+                    completion: Some(30_000),
+                    prompt_long: Some(20_000),
+                    completion_long: Some(60_000),
+                    long_context_threshold: Some(256_000),
+                    ..Prices::default()
+                },
+                efforts: Some(vec!["low".into(), "high".into()]),
+                ..ModelMeta::bare(id)
+            })
+            .collect();
+        reg.apply_refresh(&[Listing::new(SourceKind::XaiApi, rows)], &[], now);
+        nyx_core::model_registry::store::save_registry(config, &reg).unwrap();
+    }
+
+    fn cloud(config: &Path, signed_in: bool) -> Vec<CloudModelRow> {
+        cloud_models(&nyx_agent::route::live::snapshot(config).0, signed_in)
+    }
+
+    fn rates(input: f64, cached: f64, output: f64) -> CloudRates {
+        CloudRates {
+            input,
+            cached: Some(cached),
+            output,
+        }
+    }
+
+    #[test]
+    fn cloud_models_show_grok5_list_and_beta_prices_before_any_listing() {
+        let config = dir("cloud-fresh");
+        let rows = cloud(&config, false);
+        let g5 = &rows[0];
+        assert_eq!(
+            (g5.id.as_str(), g5.name.as_str()),
+            ("grok-5-beta", "Grok 5 (beta)")
+        );
+        assert_eq!(
+            (g5.state, g5.reason.as_str()),
+            ("signed_out", "Sign in with Grok to check Grok 5 access.")
+        );
+        assert_eq!(g5.context, Some(576_000));
+        assert_eq!(g5.efforts, ["low", "medium", "high", "max"]);
+        assert_eq!(g5.price_source, "list");
+        assert_eq!(
+            g5.prices,
+            Some(CloudPrices {
+                rates: rates(2.0, 0.2, 6.0),
+                long_rates: Some(rates(4.0, 0.4, 12.0)),
+                long_threshold: Some(256_000),
+            })
+        );
+        assert_eq!(
+            g5.beta_prices,
+            Some(CloudPrices {
+                rates: rates(1.0, 0.1, 3.0),
+                long_rates: Some(rates(2.0, 0.2, 6.0)),
+                long_threshold: Some(256_000),
+            })
+        );
+        let g4 = rows.iter().find(|r| r.id == "grok-4.7").unwrap();
+        assert_eq!(g4.prices.as_ref().unwrap().long_threshold, Some(200_000));
+        assert_eq!(g4.beta_prices, None);
+        assert_eq!(cloud(&config, true)[0].state, "checking");
+        let v = serde_json::to_value(view(&config, "")).unwrap();
+        assert_eq!(v["cloudModels"][0]["prices"]["longThreshold"], 256_000);
+    }
+
+    #[test]
+    fn cloud_models_follow_the_accounts_listing() {
+        let config = dir("cloud-listed");
+        listed(&config, &["grok-4.7", "grok-fixture-9"], 1);
+        let rows = cloud(&config, true);
+        assert_eq!(
+            (rows[0].state, rows[0].reason.as_str()),
+            (
+                "unavailable",
+                "Grok 5 beta isn't available on this account."
+            )
+        );
+        let g4 = rows.iter().find(|r| r.id == "grok-4.7").unwrap();
+        assert_eq!((g4.state, g4.price_source), ("available", "account"));
+        let g43 = rows.iter().find(|r| r.id == "grok-4.3").unwrap();
+        assert_eq!((g43.state, g43.price_source), ("unavailable", "list"));
+        assert_eq!(rows.last().unwrap().name, "grok-fixture-9");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        listed(&config, &["grok-4.7", "grok-5-beta"], 2);
+        let g5 = &cloud(&config, true)[0];
+        assert_eq!((g5.state, g5.reason.as_str()), ("available", ""));
+        assert_eq!((g5.context, g5.price_source), (Some(600_000), "account"));
+        assert_eq!(g5.efforts, ["low", "high"]);
+        assert_eq!(g5.prices.as_ref().unwrap().rates, rates(1.0, 0.1, 3.0));
     }
 
     #[test]

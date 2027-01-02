@@ -345,7 +345,17 @@ pub fn build_catalog(reg: &Registry, now_ms: u64) -> CapabilityCatalog {
     let mut entries = BTreeMap::new();
     for (id, rec) in &reg.models {
         let mut caps = derive_caps(&rec.meta);
-        let seeded = apply_seed(id, &mut caps);
+        let seeded = if nyx_core::model_registry::grok5::is_row(&rec.meta) {
+            let listed_tools = caps.tools;
+            let seeded = apply_seed(nyx_core::model_registry::grok5::ID, &mut caps);
+            // The listing's word on tools beats the seed.
+            if rec.meta.tool_calling == Some(false) {
+                caps.tools = listed_tools;
+            }
+            seeded
+        } else {
+            apply_seed(id, &mut caps)
+        };
         let source = if seeded { "seed+listing" } else { "listing" };
         entries.insert(
             id.clone(),
@@ -608,6 +618,32 @@ mod tests {
             c47.reasoning,
             c43.reasoning
         );
+    }
+
+    #[test]
+    fn grok5_takes_its_lane_seeds_and_the_listing_wins_on_tools_and_vision() {
+        let build = |meta: ModelMeta| {
+            let mut reg = Registry::default();
+            reg.apply_refresh(&[Listing::new(SourceKind::XaiApi, vec![meta])], &[], 1);
+            build_catalog(&reg, 1).entries["grok-5-beta"].clone()
+        };
+        let entry = build(ModelMeta {
+            context_length: Some(576_000),
+            ..ModelMeta::bare("grok-5-beta")
+        });
+        assert_eq!(entry.source, "seed+listing");
+        let c = entry.caps;
+        assert_eq!(
+            (c.reasoning, c.code, c.long_context, c.tools, c.vision),
+            (97, 84, 87, 92, 80)
+        );
+        let c = build(ModelMeta {
+            tool_calling: Some(false),
+            input_modalities: Some(vec!["text".into()]),
+            ..meta_priced("grok-5-beta", 20_000, true)
+        })
+        .caps;
+        assert_eq!((c.reasoning, c.tools, c.vision), (97, 15, 0));
     }
 
     #[test]

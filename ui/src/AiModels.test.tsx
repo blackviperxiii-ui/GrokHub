@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiModelsView, ClaudePlan, OpenRouterSignInStatus } from "./api";
@@ -34,6 +34,8 @@ import {
   AUTO_NOTE,
   BRAVE_SET,
   BRAVE_UNSET,
+  CLOUD_RECHECK_MS,
+  type CloudModelRow,
   LOCAL_NOTE,
   OPENROUTER_WEB_OPT_IN_NOTE,
   SEARXNG_HIDDEN,
@@ -563,5 +565,100 @@ describe("AiModels", () => {
     await userEvent.type(screen.getByLabelText("Provider API key"), "sk-or-test{Enter}");
     expect(api.addAiProvider).toHaveBeenCalledWith("https://api.mistral.ai/v1", "sk-or-test");
     expect(await screen.findByText("Added openrouter.")).toBeVisible();
+  });
+});
+
+describe("Cloud models", () => {
+  const rates = (input: number, cached: number, output: number) => ({ input, cached, output });
+  const GROK5: CloudModelRow = {
+    id: "grok-5-beta",
+    name: "Grok 5 (beta)",
+    state: "available",
+    reason: "",
+    context: 576_000,
+    efforts: ["low", "medium", "high", "max"],
+    prices: { rates: rates(2, 0.2, 6), longRates: rates(4, 0.4, 12), longThreshold: 256_000 },
+    priceSource: "list",
+    betaPrices: { rates: rates(1, 0.1, 3), longRates: rates(2, 0.2, 6), longThreshold: 256_000 },
+  };
+  const GROK47: CloudModelRow = {
+    id: "grok-4.7",
+    name: "Grok 4.7",
+    state: "available",
+    reason: "",
+    context: 500_000,
+    efforts: ["low", "medium", "high", "xhigh"],
+    prices: { rates: rates(2, 0.5, 6), longRates: rates(4, 1, 12), longThreshold: 200_000 },
+    priceSource: "account",
+    betaPrices: null,
+  };
+  const withCloud = (...cloudModels: CloudModelRow[]) => ({ ...EMPTY, cloudModels });
+
+  async function show(...rows: CloudModelRow[]): Promise<HTMLElement> {
+    api.getAiModels.mockResolvedValue(withCloud(...rows));
+    render(<AiModels />);
+    const details = await openAdvanced();
+    return within(details).getByRole("list", { name: "Cloud models" });
+  }
+
+  it("shows an available Grok 5 with its window, levels, list and beta prices", async () => {
+    const list = await show(GROK5, GROK47);
+    const row = within(list).getByRole("listitem", { name: "Grok 5 (beta)" });
+    expect(row).not.toHaveAttribute("aria-disabled");
+    for (const text of [
+      "Available",
+      "576k context",
+      "Reasoning: low, medium, high, max",
+      "List price",
+      "$2.00 input · $0.20 cached · $6.00 output",
+      "256k+ prompt: $4.00 input · $0.40 cached · $12.00 output",
+      "Beta price, 50% off list",
+      "$1.00 input · $0.10 cached · $3.00 output",
+      "256k+ prompt: $2.00 input · $0.20 cached · $6.00 output",
+    ]) {
+      expect(within(row).getByText(text)).toBeVisible();
+    }
+    const other = within(list).getByRole("listitem", { name: "Grok 4.7" });
+    expect(within(other).getByText("From your xAI account")).toBeVisible();
+    expect(within(other).getByText("200k+ prompt: $4.00 input · $1.00 cached · $12.00 output")).toBeVisible();
+    expect(within(other).queryByText("Beta price, 50% off list")).toBeNull();
+    expect(list.querySelectorAll("button, input, select")).toHaveLength(0);
+  });
+
+  it("disables Grok 5 with a plain reason and raises no alert when the account lacks it", async () => {
+    const list = await show({ ...GROK5, state: "unavailable", reason: "Grok 5 beta isn't available on this account." });
+    const row = within(list).getByRole("listitem", { name: "Grok 5 (beta)" });
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(within(row).getByText("Not available")).toBeVisible();
+    expect(within(row).getByText("Grok 5 beta isn't available on this account.")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("asks a signed-out user to sign in", async () => {
+    const list = await show({ ...GROK5, state: "signed_out", reason: "Sign in with Grok to check Grok 5 access." });
+    expect(within(list).getByText("Not signed in")).toBeVisible();
+    expect(within(list).getByText("Sign in with Grok to check Grok 5 access.")).toBeVisible();
+  });
+
+  it("says Checking… without blocking and fills in once the listing loads", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const list = await show({ ...GROK5, state: "checking" });
+      expect(within(list).getByText("Checking…")).toBeVisible();
+      expect(screen.getByLabelText("Provider address")).toBeEnabled();
+      api.getAiModels.mockResolvedValue(withCloud(GROK5));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CLOUD_RECHECK_MS);
+      });
+      expect(within(list).getByText("Available")).toBeVisible();
+      expect(api.getAiModels).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CLOUD_RECHECK_MS * 3);
+      });
+      expect(api.getAiModels).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

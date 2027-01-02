@@ -184,6 +184,141 @@ function providerLine(p: AiModelsView["providers"][number]): string {
   return "Off. Its key is missing.";
 }
 
+/** USD per 1M tokens. */
+export interface CloudRates {
+  input: number;
+  cached: number | null;
+  output: number;
+}
+
+export interface CloudPrices {
+  rates: CloudRates;
+  /** What every token costs once a prompt reaches `longThreshold` tokens. */
+  longRates: CloudRates | null;
+  longThreshold: number | null;
+}
+
+export type CloudModelState = "available" | "unavailable" | "signed_out" | "checking";
+
+/** One direct xAI model (`CloudModelRow` in src-tauri/src/ai_models.rs). */
+export interface CloudModelRow {
+  id: string;
+  name: string;
+  state: CloudModelState;
+  reason: string;
+  context: number | null;
+  efforts: string[];
+  prices: CloudPrices | null;
+  priceSource: "account" | "list";
+  betaPrices: CloudPrices | null;
+}
+
+export const CLOUD_NOTE = "xAI models Auto can pick from. Prices are per 1M tokens.";
+export const CLOUD_BETA_LABEL = "Beta price, 50% off list";
+/** While the first catalog loads, read the saved list again this often, this many times. */
+export const CLOUD_RECHECK_MS = 10_000;
+const CLOUD_RECHECKS = 12;
+
+/** The rows ride on the same view the page already reads. */
+function cloudRows(view: AiModelsView | null): CloudModelRow[] {
+  return (view as (AiModelsView & { cloudModels?: CloudModelRow[] }) | null)?.cloudModels ?? [];
+}
+
+function cloudState(state: CloudModelState): string {
+  switch (state) {
+    case "available":
+      return "Available";
+    case "unavailable":
+      return "Not available";
+    case "signed_out":
+      return "Not signed in";
+    case "checking":
+      return "Checking…";
+    default: {
+      const never: never = state;
+      return never;
+    }
+  }
+}
+
+function tokens(n: number): string {
+  if (n >= 1_000_000) return `${Number((n / 1_000_000).toFixed(2))}M`;
+  if (n >= 1_000) return `${Number((n / 1_000).toFixed(1))}k`;
+  return String(n);
+}
+
+function usd(n: number): string {
+  return `$${n.toFixed(Number.isInteger(Math.round(n * 10_000) / 100) ? 2 : 4)}`;
+}
+
+function ratesLine(r: CloudRates): string {
+  const cached = r.cached === null ? "" : ` · ${usd(r.cached)} cached`;
+  return `${usd(r.input)} input${cached} · ${usd(r.output)} output`;
+}
+
+function CloudPriceLine({ label, prices }: { label: string; prices: CloudPrices }) {
+  return (
+    <div className="cloud-model-price">
+      <span className="cloud-model-label">{label}</span>
+      <span>{ratesLine(prices.rates)}</span>
+      {prices.longRates && prices.longThreshold !== null && (
+        <span className="cloud-model-long">
+          {tokens(prices.longThreshold)}+ prompt: {ratesLine(prices.longRates)}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** Settings → AI models → Advanced: the xAI models Auto knows. Display only. */
+function CloudModels({ rows }: { rows: CloudModelRow[] }) {
+  if (rows.length === 0) return null;
+  return (
+    <>
+      <h3>Cloud models</h3>
+      <p className="note">{CLOUD_NOTE}</p>
+      <ul className="rows cloud-models" aria-label="Cloud models">
+        {rows.map((m) => {
+          const off = m.state === "unavailable" || m.state === "signed_out";
+          return (
+            <li
+              key={m.id}
+              className={`card cloud-model${off ? " cloud-model--off" : ""}`}
+              aria-label={m.name}
+              aria-disabled={off || undefined}
+            >
+              <div className="cloud-model-line">
+                <span className="cloud-model-name">
+                  <span className="card-title">{m.name}</span>
+                  <span className={`badge${m.state === "available" ? " cloud-model-on" : ""}`}>
+                    {cloudState(m.state)}
+                  </span>
+                </span>
+                <span className="cloud-model-facts">
+                  {m.context !== null && <span>{tokens(m.context)} context</span>}
+                  <span>{m.efforts.length > 0 ? `Reasoning: ${m.efforts.join(", ")}` : "No reasoning levels"}</span>
+                </span>
+                <div className="cloud-model-prices">
+                  {m.prices ? (
+                    <CloudPriceLine
+                      label={m.priceSource === "account" ? "From your xAI account" : "List price"}
+                      prices={m.prices}
+                    />
+                  ) : (
+                    <span className="cloud-model-long">Price unknown</span>
+                  )}
+                  {m.betaPrices && <CloudPriceLine label={CLOUD_BETA_LABEL} prices={m.betaPrices} />}
+                </div>
+                {m.reason && <div className="card-status cloud-model-reason">{m.reason}</div>}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+}
+
 /** Settings → AI models: providers up front; web search, benched models and routing under Advanced. */
 export function AiModels() {
   const [view, setView] = useState<AiModelsView | null>(null);
@@ -224,6 +359,24 @@ export function AiModels() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const cloud = cloudRows(view);
+  const checking = cloud.some((m) => m.state === "checking");
+  useEffect(() => {
+    if (!checking) return;
+    let left = CLOUD_RECHECKS;
+    const timer = setInterval(() => {
+      left -= 1;
+      if (left <= 0) clearInterval(timer);
+      getAiModels().then(
+        (next) => {
+          if (!gone.current && !cloudRows(next).some((m) => m.state === "checking")) setView(next);
+        },
+        () => {},
+      );
+    }, CLOUD_RECHECK_MS);
+    return () => clearInterval(timer);
+  }, [checking]);
 
   /** True when the step went through. */
   async function run(step: () => Promise<AiModelsView>): Promise<boolean> {
@@ -395,6 +548,8 @@ export function AiModels() {
             </div>
           ))
         )}
+
+        <CloudModels rows={cloud} />
       </details>
     </section>
   );
