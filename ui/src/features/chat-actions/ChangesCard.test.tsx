@@ -439,6 +439,75 @@ describe("reading a diff", () => {
     expect(api.chatTurnHunk).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["after", "before"])(
+    "shows the reviewed diff when a read begun during the review lands %s the reread",
+    async (order) => {
+      const review = later<void>();
+      const apply = vi.mocked(api.chatTurnHunk).getMockImplementation()!;
+      vi.mocked(api.chatTurnHunk).mockImplementationOnce(async (...args) => {
+        await review.promise;
+        return apply(...args);
+      });
+      render(<ChangesCard conversationId={CHAT} busy={false} />);
+      const diff = await open("a.txt");
+      await userEvent.click(within(diff).getByRole("button", { name: "Accept change 2 of 3" }));
+
+      const stale = later<CodeDiff>();
+      const fresh = later<void>();
+      const read = vi.mocked(api.chatRangeDiff).getMockImplementation()!;
+      vi.mocked(api.chatRangeDiff)
+        .mockReturnValueOnce(stale.promise)
+        .mockImplementationOnce(async (...args) => {
+          await fresh.promise;
+          return read(...args);
+        });
+      await userEvent.click(button("Hide changes to a.txt"));
+      await userEvent.click(button("Show changes to a.txt"));
+      await act(async () => review.resolve());
+
+      const landStale = () =>
+        act(async () => stale.resolve({ path: "a.txt", text: `${HUNKS.join("\n")}\n`, cut: false }));
+      const landFresh = () => act(async () => fresh.resolve());
+      if (order === "before") {
+        await landStale();
+        expect(screen.queryByText("second new")).toBeNull();
+        await landFresh();
+      } else {
+        await landFresh();
+        await landStale();
+      }
+
+      const shown = within(screen.getByRole("region", { name: "Diff of a.txt" }));
+      expect(shown.queryByText("second new")).toBeNull();
+      expect(shown.getByText("first new")).toBeInTheDocument();
+      expect(shown.getByText("third new")).toBeInTheDocument();
+      expect(shown.queryAllByRole("button", { name: /of 3$/ })).toHaveLength(0);
+      expect(shown.getByRole("button", { name: "Accept change 2 of 2" })).toBeEnabled();
+    },
+  );
+
+  it("reads a reopened file once, also after a hunk review", async () => {
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    const diff = await open("a.txt");
+    await userEvent.click(within(diff).getByRole("button", { name: "Accept change 2 of 3" }));
+    await within(diff).findByRole("button", { name: "Accept change 2 of 2" });
+    await userEvent.click(button("Hide changes to a.txt"));
+    vi.mocked(api.chatRangeDiff).mockClear();
+
+    const read = later<CodeDiff>();
+    vi.mocked(api.chatRangeDiff).mockReturnValueOnce(read.promise);
+    const show = button("Show changes to a.txt");
+    // Both clicks land before React renders again.
+    act(() => {
+      show.click();
+      show.click();
+    });
+    await userEvent.click(button("Hide changes to a.txt"));
+    expect(api.chatRangeDiff).toHaveBeenCalledExactlyOnceWith(CHAT, "a.txt", "turn");
+    await act(async () => read.resolve(late));
+    expect(screen.getByText("late new")).toBeInTheDocument();
+  });
+
   it("closes the diff when a reread finds nothing left", async () => {
     render(<ChangesCard conversationId={CHAT} busy={false} />);
     const diff = await open("a.txt");

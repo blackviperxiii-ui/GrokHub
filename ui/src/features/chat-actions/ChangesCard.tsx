@@ -325,6 +325,8 @@ function RangeFiles({
     } catch (err) {
       setError(errorText(err));
     }
+    // A read begun while the hunk was in flight may hold the old diff.
+    pending.current.delete(path);
     await readDiff(path, true, true);
     setReads((n) => n + 1);
     setWorking(false);
