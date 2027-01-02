@@ -860,34 +860,62 @@ fn rows_where(store: &AmrStore, keep: &dyn Fn(&Node) -> bool) -> (Vec<MemoryRow>
                     beside.push(line);
                 }
             }
-            MemoryRow {
-                text: first_line(&n.body),
-                source: SourceLink::parse(&n.source),
-                id: n.id.clone(),
-                node_type: n.node_type,
-                confidence: n.confidence,
-                sensitivity: n.sensitivity,
-                updated: n.updated.clone(),
-                proposed: n.tags.iter().any(|t| t == PROPOSED_TAG),
-                paused: store.is_paused(&n.id),
-                beside,
-                category: n.category(),
-                category_label: n.category_name().to_string(),
-                evidence: n.profile.evidence(),
-                last_seen: n.last_seen().to_string(),
-                aliases: n.profile.aliases.clone(),
-                why_saved: n.why_saved.clone(),
-                learned: n.learned.clone(),
-                continue_learning: n.continue_learning.clone(),
-                pinned: node_is_pinned(n),
-                user_edited: node_is_user_edited(n),
-                slot_key: node_slot_key(n),
-                private_sensitive: node_is_private_sensitive(n),
-            }
+            row_of(n, store.is_paused(&n.id), beside)
         })
         .collect();
     rows.sort_by(|a, b| b.updated.cmp(&a.updated).then(a.id.cmp(&b.id)));
     (rows, loaded.locked)
+}
+
+fn row_of(n: &Node, paused: bool, beside: Vec<String>) -> MemoryRow {
+    MemoryRow {
+        text: first_line(&n.body),
+        source: SourceLink::parse(&n.source),
+        id: n.id.clone(),
+        node_type: n.node_type,
+        confidence: n.confidence,
+        sensitivity: n.sensitivity,
+        updated: n.updated.clone(),
+        proposed: n.tags.iter().any(|t| t == PROPOSED_TAG),
+        paused,
+        beside,
+        category: n.category(),
+        category_label: n.category_name().to_string(),
+        evidence: n.profile.evidence(),
+        last_seen: n.last_seen().to_string(),
+        aliases: n.profile.aliases.clone(),
+        why_saved: n.why_saved.clone(),
+        learned: n.learned.clone(),
+        continue_learning: n.continue_learning.clone(),
+        pinned: node_is_pinned(n),
+        user_edited: node_is_user_edited(n),
+        slot_key: node_slot_key(n),
+        private_sensitive: node_is_private_sensitive(n),
+    }
+}
+
+impl AmrStore {
+    /// The row [`memory_rows`] would show once `draft` is remembered, without
+    /// writing it. `None` when remembering it would be refused.
+    pub fn preview_row(&self, draft: &NodeDraft) -> Option<MemoryRow> {
+        super::admit::admit(&draft.source, &draft.tags, &draft.body).ok()?;
+        let mut profile = super::schema::Profile::default();
+        super::lexicon::fill(&mut profile, &draft.body, &[]);
+        let node = Node {
+            id: draft.id.clone(),
+            node_type: draft.node_type,
+            created: draft.created.clone(),
+            updated: draft.updated.clone(),
+            source: draft.source.clone(),
+            confidence: draft.confidence,
+            tags: draft.tags.clone(),
+            body: crate::redact::redact_secrets(&draft.body),
+            sensitivity: draft.sensitivity,
+            profile,
+            ..Node::default()
+        };
+        Some(row_of(&node, false, Vec::new()))
+    }
 }
 
 /// `/memory` in chat: one line per row, or a plain empty line.
@@ -1379,6 +1407,108 @@ pub fn undo_forget_node(store: &AmrStore, id: &str) -> Result<(), AmrError> {
         }
     }
     Ok(())
+}
+
+/// The marker files beside nodes in `nodes/`, as `(id, extension)`.
+fn node_markers(store: &AmrStore) -> Vec<(String, String)> {
+    let Ok(entries) = fs::read_dir(store.root().join("nodes")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let ext = path.extension()?.to_str()?;
+            matches!(ext, "tombstone" | "paused")
+                .then(|| Some((path.file_stem()?.to_str()?.to_string(), ext.to_string())))?
+        })
+        .collect()
+}
+
+/// User-model nodes the user forgot. Nodes that retention, a dream or a
+/// cleanup retired say so in a `by:` line and are left out.
+fn user_forgotten(store: &AmrStore) -> Vec<Node> {
+    let asked: std::collections::BTreeSet<String> = node_markers(store)
+        .into_iter()
+        .filter(|(_, ext)| ext == "tombstone")
+        .map(|(id, _)| id)
+        .filter(|id| {
+            let marker = store.root().join("nodes").join(format!("{id}.tombstone"));
+            fs::read_to_string(marker)
+                .is_ok_and(|text| !text.lines().any(|l| l.starts_with("by: ")))
+        })
+        .collect();
+    if asked.is_empty() {
+        return Vec::new();
+    }
+    store
+        .load_forgotten()
+        .nodes
+        .into_iter()
+        .filter(|n| asked.contains(&n.id) && n.node_type.is_user_model())
+        .collect()
+}
+
+impl AmrStore {
+    /// The `chat:<thread>#<turn>` sources of cards the user forgot and has
+    /// not restored. Reflect learns nothing more from those turns.
+    pub fn forgotten_turns(&self) -> std::collections::BTreeSet<String> {
+        user_forgotten(self)
+            .iter()
+            .map(|n| SourceLink::parse(&n.source))
+            .filter(|s| matches!(s, SourceLink::Chat { turn: Some(_), .. }))
+            .map(|s| s.target())
+            .collect()
+    }
+
+    /// Cards the user took out of use, and the cards still in use. The first
+    /// list holds forgotten and paused cards, then cards the user's own edit
+    /// replaced. Both are empty when the user took nothing out of use.
+    pub fn cards_set_aside(&self) -> (Vec<Node>, Vec<Node>) {
+        let mut aside = user_forgotten(self);
+        let live = self.load_live().nodes;
+        let superseded = self.superseded_ids();
+        let edited: std::collections::BTreeSet<String> = if superseded.is_empty() {
+            Default::default()
+        } else {
+            let by_user: std::collections::BTreeSet<&str> = live
+                .iter()
+                .filter(|n| n.tags.iter().any(|t| t == "edited"))
+                .map(|n| n.id.as_str())
+                .collect();
+            self.edges()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| {
+                    e.rel == EdgeRel::Supersedes
+                        && by_user.contains(e.from.as_str())
+                        && superseded.contains(&e.to)
+                })
+                .map(|e| e.to)
+                .collect()
+        };
+        let mut in_use = Vec::new();
+        for mut node in live {
+            if !node.node_type.is_user_model() {
+                continue;
+            }
+            if edited.contains(&node.id) {
+                // The edit keeps the slot; only the old words are set aside.
+                node.tags.retain(|t| !t.starts_with(SLOT_TAG_PREFIX));
+                aside.push(node);
+            } else if superseded.contains(&node.id) {
+                continue;
+            } else if self.is_paused(&node.id) {
+                aside.push(node);
+            } else if !node.tags.iter().any(|t| t == PROPOSED_TAG) {
+                in_use.push(node);
+            }
+        }
+        if aside.is_empty() {
+            in_use.clear();
+        }
+        (aside, in_use)
+    }
 }
 
 /// Drop every line that repeats a forgotten node from a memory document body.

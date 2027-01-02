@@ -763,6 +763,19 @@ impl<'a> Store<'a> {
         self.read(|conn| Self::blocked(conn, content, sources))
     }
 
+    /// Those of `sources` that a forget or a wipe marked, read at once.
+    pub fn forgotten_sources(&self, sources: &[String]) -> Result<BTreeSet<String>> {
+        self.read(|conn| {
+            let mut out = BTreeSet::new();
+            for source in sources {
+                if marked(conn, "forgotten", &hash("source", source))? {
+                    out.insert(source.clone());
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Record tombstones for memories removed from the older memory stores.
     pub fn record_forgotten(&self, contents: &[String]) -> Result<()> {
         self.write(|conn| {
