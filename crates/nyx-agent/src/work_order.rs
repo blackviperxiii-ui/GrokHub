@@ -482,7 +482,7 @@ fn unfence(text: &str) -> &str {
 
 #[path = "work_order_fill.rs"]
 mod fill;
-pub(crate) use fill::{check_filled, fill, Did, Filled};
+pub(crate) use fill::{check_filled, checks_code, fill, Did, Filled};
 
 #[cfg(test)]
 #[path = "work_order_tests.rs"]

@@ -47,6 +47,7 @@ struct Helper {
     first: String,
     tools: Vec<String>,
     outputs: Vec<String>,
+    calls: usize,
 }
 
 #[derive(Default)]
@@ -155,6 +156,7 @@ impl ModelClient for Fake {
                         .collect();
                 }
                 helper.outputs = outputs(req);
+                helper.calls += 1;
                 helper.steps.pop_front()
             }
         };
@@ -348,6 +350,34 @@ fn a_plain_prompt_starts_a_helper_whose_change_passes_the_projects_tests() {
     assert_eq!(chat.rows(), [row("order-s1", "completed", "s1")]);
     let rows = crate::session_tools::todos_for(&chat.id);
     assert_eq!(rows[0].verification.as_ref().unwrap().checks, [check]);
+}
+
+#[test]
+fn a_filled_orders_passing_check_counts_for_the_lead() {
+    let go = FakeGo::install("delegate-go3");
+    let task = json!({"prompt": "Look at Add in a.go"});
+    let close = json!({"merge": true, "todos": [{"id": "t", "content": "tests pass", "status": "completed", "findings": ["tests passed"]}]});
+    let mut chat = Chat::new("credit", vec![spawn(task), ("todo_write", close)]);
+    go_project(&chat);
+    chat.helper("s1", vec![edit("a - b", "a + b")]);
+    chat.engine
+        .prompt(
+            "Use a subagent to fix the bug in a.go so the tests pass.",
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+    let script = chat.fake.script.lock().unwrap();
+    let out = &script.lead_outputs;
+    assert_eq!(block(&out[0])["verification"]["verified"], true, "{out:?}");
+    assert!(!out[0].contains("unchecked:"), "{out:?}");
+    assert!(out[1].contains("[completed] t"), "{out:?}");
+    assert_eq!(go.runs(), ["test ./..."], "{out:?}");
+    assert_eq!(
+        (script.helpers["s1"].calls, script.lead_calls),
+        (2, 3),
+        "{out:?}"
+    );
 }
 
 #[test]

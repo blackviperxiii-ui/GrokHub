@@ -1713,7 +1713,11 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
         );
         // A filled order named no files of its own, so later edits to the
         // ones it changed are the next task's.
-        if in_worktree || job.extra.filled.is_some_and(|filled| filled.target) {
+        let mut covered = row.writes.clone();
+        if in_worktree {
+            row.writes.clear();
+            covered.clear();
+        } else if job.extra.filled.is_some_and(|filled| filled.target) {
             row.writes.clear();
         }
         let block = crate::work_order::result_block(
@@ -1730,7 +1734,7 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
             done.text.push_str(&line);
         }
         if !cancelled {
-            crate::order_check::record(&job.parent_session, row);
+            crate::order_check::record_crediting(&job.parent_session, row, covered);
         }
     }
     if job.extra.tracked {
@@ -1907,6 +1911,13 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         emit_child(ev, background, &parent_session, tx)
     };
     crate::order_check::expect(&job.conversation_id, job.order.as_ref());
+    if let (Some(order), Some(filled)) = (&job.order, job.extra.filled)
+        && crate::work_order::checks_code(order, filled, &job.workspace, &|command| {
+            may_check(job, command)
+        })
+    {
+        crate::checkpoint::credit::expect_acceptance(&job.conversation_id, true);
+    }
     let mut out = crate::run_loop(&input, &mut history, &job.prompt, None, &mut on_event);
     let blocked =
         crate::hooks::on_subagent_stop(&job.parent_session, &job.workspace, &job.kind_name, false);

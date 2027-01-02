@@ -392,6 +392,12 @@ pub(crate) fn take_credits(session: &str) -> Vec<Credit> {
 
 /// Keep `row` for the lead whose session is `session`, until its turn ends.
 pub fn record(session: &str, row: Row) {
+    let writes = row.writes.clone();
+    record_crediting(session, row, writes);
+}
+
+/// [`record`], crediting a passed check for `writes`.
+pub(crate) fn record_crediting(session: &str, row: Row, writes: Vec<String>) {
     if row.not_verified.is_none()
         && crate::checkpoint::credit::applies(session)
         && let Some(command) = passed_command(&row.steps)
@@ -399,7 +405,7 @@ pub fn record(session: &str, row: Row) {
     {
         map.entry(session.to_string())
             .or_default()
-            .push((command, row.writes.clone()));
+            .push((command, writes));
     }
     if let Ok(mut map) = rows().lock() {
         map.entry(session.to_string()).or_default().push(row);

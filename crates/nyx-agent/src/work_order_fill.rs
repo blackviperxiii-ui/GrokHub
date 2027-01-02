@@ -292,6 +292,19 @@ pub(crate) fn fill(
     Ok((order, filled))
 }
 
+/// Whether [`check_filled`] will run the project's check on code a helper
+/// changes in `workspace`.
+pub(crate) fn checks_code(
+    order: &WorkOrder,
+    filled: Filled,
+    workspace: &Path,
+    may_run: &dyn Fn(&str) -> bool,
+) -> bool {
+    filled.check
+        && order.verify.trim().is_empty()
+        && detected(workspace, &[]).is_some_and(|found| may_run(&found.command))
+}
+
 impl WorkOrder {
     /// The task text of an order the harness filled in. The check it names
     /// follows what the helper changes.
