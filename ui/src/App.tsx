@@ -103,7 +103,6 @@ import { onNoticeNavigate, type NavigateTarget } from "./features/notices/naviga
 import { onAutoResumeStopped } from "./autoResume";
 import {
   chatFrom,
-  clearNotices,
   loadNotices,
   markAllRead,
   markNoticeRead,
@@ -113,9 +112,12 @@ import {
   pushUpdateNotice,
   removeNotice,
   pushToastOnly,
+  restoreNotices,
   saveNotices,
   spendAction,
+  takeNotices,
   unreadCount,
+  type ClearedNotice,
   type Notice,
   type NoticeAction,
   type NoticeKind,
@@ -203,6 +205,9 @@ const UpdatesDrivers = retryableLazy(VIEW_LOADERS.updates);
 
 /** How often the window tells the scheduler its clock. */
 const CLOCK_SHARE_MS = 5 * 60 * 1000;
+
+/** How long the Clear Undo toast stays, matching Workboard Unlink. */
+const CLEAR_UNDO_MS = 6_000;
 
 type NoticeMore = Omit<NoticeOptions, "action" | "decline" | "from" | "durationMs">;
 /** Background work that ended. Finished work earns a toast as well as the
@@ -427,6 +432,8 @@ export function App() {
   useOverscroll();
   const homeUndoRef = useRef<Map<string, () => void>>(new Map());
   const homeUndoSeqRef = useRef(0);
+  /** A bell clear waiting to offer its Undo toast once the panel closes. */
+  const clearUndoPending = useRef<{ taken: ClearedNotice[]; watermark: number; message: string } | null>(null);
   /** An Undo toast that left the screen can no longer be pressed. */
   const forgetHomeUndo = useCallback((gone: Notice) => {
     if (gone.action?.kind === "undoHomeTriage") homeUndoRef.current.delete(gone.action.id);
@@ -1216,11 +1223,34 @@ export function App() {
     if (picked.decline?.kind === "planMute") answerPlan(picked, false);
     else setNotices((now) => removeNotice(now, picked.id));
   }
-  function clearBell() {
-    const asked = notices.items.find((n) => n.decline?.kind === "planMute");
+  /** Clear all, or Clear these under a filter: the named entries go, and an
+   * Undo toast (the Workboard Unlink pattern) can put them back. Waving away
+   * the plan question is still its Not now, and that answer is not undone. */
+  function clearBell(ids: number[]) {
+    const asked = notices.items.find((n) => n.decline?.kind === "planMute" && ids.includes(n.id));
     if (asked) answerPlan(asked, false);
-    setNotices(clearNotices);
+    const { next, taken, watermark } = takeNotices(notices, ids);
+    setNotices(next);
+    const back = taken.filter((t) => t.notice.id !== asked?.id);
+    if (back.length === 0) return;
+    const all = notices.items.every((n) => n.toastOnly || ids.includes(n.id));
+    clearUndoPending.current = {
+      taken: back,
+      watermark,
+      message: all ? "Cleared all notifications." : `Cleared ${taken.length} notifications.`,
+    };
   }
+  // The Undo toast waits for the panel to close: while the bell is open the
+  // toast stack stays quiet, so a toast raised then would never be seen.
+  useEffect(() => {
+    if (noticeOpen) return;
+    const pending = clearUndoPending.current;
+    if (!pending) return;
+    clearUndoPending.current = null;
+    const id = `clear:${++homeUndoSeqRef.current}`;
+    homeUndoRef.current.set(id, () => setNotices((now) => restoreNotices(now, pending.taken, pending.watermark)));
+    toast("info", pending.message, { kind: "undoHomeTriage", label: "Undo", id }, "Notifications", CLEAR_UNDO_MS);
+  }, [noticeOpen, toast]);
   /** Opens what a bell button or a clicked desktop notification points at. A
    * page this build doesn't have leaves the view where it is. */
   function openAndFocusChannels() {

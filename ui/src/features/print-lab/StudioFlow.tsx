@@ -10,14 +10,12 @@ export function SlicerErrorDetails({ details }: { details: string }) {
   useEffect(() => () => clearTimeout(timer.current), []);
 
   function handleCopy() {
-    void navigator.clipboard?.writeText(details).then(
-      () => {
-        setCopied(true);
-        clearTimeout(timer.current);
-        timer.current = setTimeout(() => setCopied(false), 1800);
-      },
-      () => undefined,
-    );
+    void copyText(details).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      clearTimeout(timer.current);
+      timer.current = setTimeout(() => setCopied(false), 1800);
+    });
   }
 
   return (

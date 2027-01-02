@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useRef, useState, type RefObject } from "react";
 import type { Channels as Shape } from "../../channelsApi";
+import { errorText } from "../../errorText";
+import { usePoll } from "../poll/usePoll";
 import {
   channelDisplayName,
   expiresInLabel,
@@ -18,6 +20,9 @@ export type PendingPairsProps = {
   sectionRef?: RefObject<HTMLElement | null>;
 };
 
+/** How often the "Expires in" label is read again while rows are shown (ms). */
+const TICK_MS = 30_000;
+
 /** Waiting to pair section with inline Pair / Ignore. */
 export function PendingPairs({ onResolved, onError, sectionRef }: PendingPairsProps) {
   const rows = usePendingPairs();
@@ -26,16 +31,9 @@ export function PendingPairs({ onResolved, onError, sectionRef }: PendingPairsPr
   const rowRefs = useRef<Map<string, HTMLLIElement>>(new Map());
   const [now, setNow] = useState(() => Date.now());
 
-  useEffect(() => {
-    if (rows.length === 0) return;
-    const nearest = Math.min(...rows.map((r) => r.expiresMs));
-    const wait = Math.max(250, nearest - Date.now() + 50);
-    const t = window.setTimeout(() => {
-      setNow(Date.now());
-      void refreshPendingPairs();
-    }, wait);
-    return () => window.clearTimeout(t);
-  }, [rows]);
+  // The countdown ticks while rows are shown; the store's own expiry timer
+  // refreshes the list when a request actually lapses.
+  usePoll(() => setNow(Date.now()), { intervalMs: TICK_MS, enabled: rows.length > 0 });
 
   const live = rows.filter((r) => r.expiresMs > now);
   if (live.length === 0) {
@@ -54,7 +52,6 @@ export function PendingPairs({ onResolved, onError, sectionRef }: PendingPairsPr
       const next = kind === "pair" ? await pairPending(row.id) : await ignorePending(row.id);
       if (!next) return;
       onResolved(next);
-      await refreshPendingPairs();
       const remaining = (await refreshPendingPairs()).filter((r) => r.id !== row.id && r.expiresMs > Date.now());
       const nextRow = remaining[0];
       if (nextRow) {
@@ -63,8 +60,7 @@ export function PendingPairs({ onResolved, onError, sectionRef }: PendingPairsPr
         sectionRef?.current?.focus({ preventScroll: true });
       }
     } catch (err) {
-      const text = err instanceof Error ? err.message : String(err);
-      if (text.toLowerCase().includes("expired")) {
+      if (errorText(err).toLowerCase().includes("expired")) {
         setExpiredMsg("This pairing request expired. Ask the sender to message again.");
         void refreshPendingPairs();
       } else {

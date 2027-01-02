@@ -4,9 +4,9 @@ import userEvent from "@testing-library/user-event";
 import axe from "axe-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NoticeBell } from "./NoticeBell";
-import { useEffect, useState } from "react";
+import { ToastStack } from "./features/toasts/ToastStack";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  clearNotices,
   markAllRead,
   markNoticeRead,
   markNoticeUnread,
@@ -15,7 +15,12 @@ import {
   pushNotice,
   pushToastOnly,
   removeNotice,
+  restoreNotices,
+  spendAction,
+  takeNotices,
   unreadCount,
+  type Notice,
+  type NoticeAction,
   type Notices,
 } from "./notices";
 
@@ -47,20 +52,61 @@ function LiveBell({
   useEffect(() => {
     update = setHeld;
   }, []);
+  const [bellOpen, setBellOpen] = useState(false);
+  // Stable, like the app's setState: a fresh wrapper each render would make
+  // the bell report a close and an open that never happened.
+  const reportOpen = useCallback(
+    (open: boolean) => {
+      setBellOpen(open);
+      onOpenChange?.(open);
+    },
+    [onOpenChange],
+  );
+  const undoRef = useRef(new Map<string, () => void>());
+  const undoSeq = useRef(0);
+  /** A clear whose Undo toast waits for the panel to close, as in the app. */
+  const clearPending = useRef<{ taken: ReturnType<typeof takeNotices>["taken"]; watermark: number } | null>(null);
+  /** A pressed toast button, as the app runs it: an Undo puts its entries back. */
+  function actOn(notice: Notice, action: NoticeAction) {
+    if (action.kind !== "undoHomeTriage") return;
+    setHeld((h) => spendAction(h, notice.id));
+    const undo = undoRef.current.get(action.id);
+    undoRef.current.delete(action.id);
+    undo?.();
+  }
+  useEffect(() => {
+    if (bellOpen) return;
+    const pending = clearPending.current;
+    if (!pending) return;
+    clearPending.current = null;
+    const id = `clear:${++undoSeq.current}`;
+    undoRef.current.set(id, () => setHeld((h) => restoreNotices(h, pending.taken, pending.watermark)));
+    setHeld((h) =>
+      pushToastOnly(h, "info", "Cleared notifications.", now, {
+        action: { kind: "undoHomeTriage", label: "Undo", id },
+        durationMs: 6_000,
+      }),
+    );
+  }, [bellOpen, now]);
   return (
     <>
       <NoticeBell
         notices={held}
         onSeen={(ids) => setHeld((h) => markSeen(h, ids))}
-        onOpenChange={onOpenChange}
+        onOpenChange={reportOpen}
         onRead={(id) => setHeld((h) => markNoticeRead(h, id))}
         onUnread={(id) => setHeld((h) => markNoticeUnread(h, id))}
         onMarkAllRead={() => setHeld(markAllRead)}
         onDismiss={(n) => setHeld((h) => removeNotice(h, n.id))}
-        onClear={() => setHeld(clearNotices)}
-        onAction={() => {}}
+        onClear={(ids) => {
+          const { next, taken, watermark } = takeNotices(held, ids);
+          setHeld(next);
+          if (taken.length > 0) clearPending.current = { taken, watermark };
+        }}
+        onAction={actOn}
         now={now}
       />
+      <ToastStack notices={held} onAction={actOn} bellOpen={bellOpen} />
       <output aria-label="tray">{unreadCount(held)}</output>
       <textarea aria-label="Message" />
     </>
@@ -142,6 +188,42 @@ describe("NoticeBell", () => {
     await userEvent.click(screen.getByRole("button", { name: /Notifications/ }));
     await userEvent.click(screen.getByRole("button", { name: "Clear all" }));
     expect(onClear).toHaveBeenCalledTimes(1);
+    expect(onClear).toHaveBeenCalledWith([2, 1]);
+  });
+
+  it("Clear all offers an Undo toast once the panel closes, and Undo restores every entry", async () => {
+    render(<LiveBell start={notices} />);
+    await openBell();
+    await userEvent.click(within(panel()).getByRole("button", { name: "Clear all" }));
+    expect(panel()).toHaveTextContent("Nothing new.");
+    expect(rowsNow()).toHaveLength(0);
+    // The toast stack stays quiet while the bell is open; the Undo shows after.
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    expect(screen.getByText("Cleared notifications.")).toBeVisible();
+    await userEvent.click(undo);
+    await openBell();
+    expect(rowsNow()).toHaveLength(2);
+    expect(row("board failed: API key rejected")).toBeDefined();
+    expect(row("Digest finished: 3 new posts")).toBeDefined();
+  });
+
+  it("under the Unread filter the button reads Clear these and clears only the unread entries", async () => {
+    const mixed = markNoticeRead(numbered(3), 2);
+    render(<LiveBell start={mixed} />);
+    await openBell();
+    await userEvent.click(screen.getByRole("tab", { name: "Unread" }));
+    expect(rowsNow()).toHaveLength(2);
+    await userEvent.click(within(panel()).getByRole("button", { name: "Clear these" }));
+    expect(panel()).toHaveTextContent("You're all caught up.");
+    await userEvent.click(screen.getByRole("tab", { name: "All" }));
+    expect(rowsNow()).toEqual([row("note 2")]);
+    // Undo brings back only what was cleared: the two unread entries.
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    await openBell();
+    expect(rowsNow()).toHaveLength(3);
   });
 
   it("a Yes / No notice hands over the button you pressed", async () => {
@@ -561,7 +643,7 @@ describe("the open panel's clock", () => {
     expect(vi.getTimerCount()).toBe(idle);
   });
 
-  it("shows a DND control in the header and a muted mark on the bell", async () => {
+  it("shows a Do Not Disturb control in the header and a muted mark on the bell", async () => {
     const onDndChange = vi.fn();
     const { rerender } = render(
       <NoticeBell
@@ -579,6 +661,9 @@ describe("the open panel's clock", () => {
     await userEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
     const dnd = screen.getByRole("button", { name: "Do Not Disturb" });
     expect(dnd).toHaveAttribute("aria-pressed", "false");
+    // The words are spelled out on the button, not the "DND" jargon.
+    expect(dnd).toHaveTextContent("Do Not Disturb");
+    expect(dnd.textContent).not.toContain("DND");
     await userEvent.click(dnd);
     expect(onDndChange).toHaveBeenCalledWith(true);
     expect(screen.getByRole("dialog", { name: "Notifications" })).toBeVisible();
@@ -659,7 +744,7 @@ describe("axe", () => {
     expect(await check()).toEqual([]);
     await userEvent.click(screen.getByRole("tab", { name: "Unread" }));
     expect(await check()).toEqual([]);
-    await userEvent.click(within(panel()).getByRole("button", { name: "Clear all" }));
+    await userEvent.click(within(panel()).getByRole("button", { name: "Clear these" }));
     expect(panel()).toHaveTextContent("You're all caught up.");
     expect(await check()).toEqual([]);
   });

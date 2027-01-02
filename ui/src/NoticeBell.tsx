@@ -9,7 +9,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
-import { Check, Circle, X } from "lucide-react";
+import { Check, Circle, Moon, X } from "lucide-react";
 import { Tooltip } from "./features/floating/Tooltip";
 import { isEditableTarget } from "./features/home-center/useRovingGrid";
 import { usePoll } from "./features/poll/usePoll";
@@ -70,7 +70,8 @@ interface PanelProps {
   onMarkAllRead: () => void;
   /** × on one entry. */
   onDismiss: (notice: Notice) => void;
-  onClear: () => void;
+  /** Clear all, or Clear these under a filter: the ids of the entries going. */
+  onClear: (ids: number[]) => void;
   /** `action` is the button pressed: the notice's `action`, `secondary` or
    * `decline`. The app marks the entry read, as it does for a toast's button. */
   onAction: (notice: Notice, action: NoticeAction) => void;
@@ -340,7 +341,8 @@ function NoticePanel({
               aria-label="Do Not Disturb"
               onClick={() => onDndChange(!dnd)}
             >
-              DND
+              <Moon size={14} strokeWidth={1.8} aria-hidden focusable={false} />
+              Do Not Disturb
             </button>
           )}
           {items.some((n) => !n.read) && (
@@ -348,9 +350,13 @@ function NoticePanel({
               Mark all read
             </button>
           )}
-          {items.length > 0 && (
-            <button type="button" className="link" onClick={() => leaving(onClear)}>
-              Clear all
+          {shown.length > 0 && (
+            <button
+              type="button"
+              className="link"
+              onClick={() => leaving(() => onClear(shown.map((n) => n.id)))}
+            >
+              {filter === "all" ? "Clear all" : "Clear these"}
             </button>
           )}
           <Tooltip label="Close (Esc)">
