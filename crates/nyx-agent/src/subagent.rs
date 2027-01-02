@@ -1734,7 +1734,11 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
             done.text.push_str(&line);
         }
         if !cancelled {
-            crate::order_check::record_crediting(&job.parent_session, row, covered);
+            if covered == row.writes {
+                crate::order_check::record(&job.parent_session, row);
+            } else {
+                crate::order_check::record_crediting(&job.parent_session, row, covered);
+            }
         }
     }
     if job.extra.tracked {
