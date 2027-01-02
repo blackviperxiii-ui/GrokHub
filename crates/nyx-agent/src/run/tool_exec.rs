@@ -933,6 +933,16 @@ fn gate_tool_call(
 /// other call comes back as it was, less a `working_directory` that only
 /// names the workspace.
 fn repair_shell_lookup(input: &LoopIn<'_>, call: &FunctionCall) -> FunctionCall {
+    if call.name == "todo_write" {
+        if let Some(arguments) =
+            crate::session_tools::code_evidence::legacy_kind(input.conversation_id, &call.arguments)
+        {
+            return FunctionCall {
+                arguments,
+                ..call.clone()
+            };
+        }
+    }
     let repaired = (call.name == "run_terminal_command")
         .then(|| serde_json::from_str::<serde_json::Value>(&call.arguments).ok())
         .flatten()

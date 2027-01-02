@@ -3,13 +3,16 @@
 //! coding skills, the shipping permissions and no turn cap.
 //!
 //! `scripted` plays fixed model turns and checks what the harness does with
-//! them. This file holds the setup every part of the suite shares, so a change
-//! to how the app opens a project chat is mirrored here once.
+//! them. `live` gives a real model the tasks in `tasks`. This file holds the
+//! setup every part of the suite shares, so a change to how the app opens a
+//! project chat is mirrored here once.
 
+pub mod live;
 #[cfg(test)]
 mod report;
 #[cfg(test)]
 mod scripted;
+pub mod tasks;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -229,6 +232,8 @@ pub struct ChatSetup<'a> {
 #[derive(Debug, Default, Clone)]
 pub struct Turn {
     pub reply: String,
+    /// Every word the model streamed, including text a later step replaced.
+    pub streamed: String,
     pub stop_reason: String,
     pub compactions: u32,
     pub error: Option<String>,
@@ -243,6 +248,8 @@ pub struct ProjectChat {
     id: String,
     config_dir: PathBuf,
     pub cancel: CancelToken,
+    /// Where set, every question card is accepted through it.
+    answers: Option<std::sync::mpsc::Sender<crate::mcp::ElicitNote>>,
     _config: ConfigGuard,
 }
 
@@ -293,6 +300,7 @@ impl ProjectChat {
             id: setup.id.to_string(),
             config_dir: setup.config_dir.to_path_buf(),
             cancel,
+            answers: None,
             _config: config,
         }
     }
@@ -300,14 +308,32 @@ impl ProjectChat {
     pub fn say(&mut self, text: &str) -> Turn {
         let mut turn = Turn::default();
         let mut mark = 0;
+        let answers = self.answers.as_ref();
         let res = self.engine.prompt(text, None, &mut |ev| match ev {
-            AcpEvent::Text(chunk) => turn.reply.push_str(&chunk),
+            AcpEvent::Text(chunk) => {
+                turn.streamed.push_str(&chunk);
+                turn.reply.push_str(&chunk);
+            }
+            AcpEvent::Elicit(ask) => {
+                if let Some(answers) = answers {
+                    let id = match &ask.rpc_id {
+                        serde_json::Value::String(id) => id.clone(),
+                        other => other.to_string(),
+                    };
+                    let _ = answers.send(crate::mcp::ElicitNote {
+                        id,
+                        action: "accept".into(),
+                        content: None,
+                    });
+                }
+            }
             AcpEvent::DraftDropped => turn.reply.truncate(mark),
             AcpEvent::TextReplace { text, .. } => {
                 turn.reply.truncate(mark);
                 turn.reply.push_str(&text);
             }
             AcpEvent::Tool(card) => {
+                turn.streamed.push('\n');
                 mark = turn.reply.len();
                 turn.cards.push((card.id, card.status, card.detail));
             }

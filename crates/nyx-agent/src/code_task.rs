@@ -6,13 +6,14 @@
 //! returns structured JSON. Never touches `main` or `beta` directly.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::route::online_availability::{self, OnlineAvailability};
 use crate::route::planner_executor::{
-    self, choose_planner_lane, PlanningNeed, PlannerCall, PlannerLane, RunOutcome, VerifyOutcome,
+    self, choose_planner_lane, PlannerCall, PlannerLane, PlanningNeed, RunOutcome, VerifyOutcome,
 };
 use crate::work_order::{self, WorkOrder};
 use crate::Usage;
@@ -21,6 +22,18 @@ use crate::Usage;
 pub const WITHDRAWN: &str = "code-task is unavailable: it has no executor yet, so nothing was run or changed. Attach the project in Chat instead.";
 
 const PROTECTED: &[&str] = &["main", "beta", "master"];
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const GIT_OUTPUT_CAP: u64 = 64 * 1024 * 1024;
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const VERIFY_STREAM_CAP: u64 = 1024 * 1024;
+
+fn format_deadline(timeout: Duration) -> String {
+    if timeout.as_secs() > 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeTaskRequest {
@@ -172,14 +185,30 @@ fn fenced_json<'a>(text: &'a str, lang: &str) -> Option<&'a str> {
     Some(after[..end].trim())
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<String, CodeTaskError> {
-    let out = nyx_core::proc_util::command("git")
-        .args(args)
-        .current_dir(repo)
-        .output()
-        .map_err(|e| CodeTaskError {
-            message: format!("git {} failed to start: {e}", args.first().unwrap_or(&"")),
-        })?;
+fn run_git_with(
+    program: &str,
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cap: u64,
+) -> Result<String, CodeTaskError> {
+    let mut cmd = nyx_core::proc_util::command(program);
+    cmd.args(args).current_dir(repo);
+    let out = nyx_core::proc_util::output_whole(&mut cmd, timeout, cap).map_err(|e| {
+        let message = if e.kind() == std::io::ErrorKind::TimedOut {
+            format!(
+                "git {} timed out after {}: {e}",
+                args.join(" "),
+                format_deadline(timeout)
+            )
+        } else if e.kind() == std::io::ErrorKind::Other && e.to_string().contains("bytes of output")
+        {
+            format!("git {} output exceeded cap: {e}", args.join(" "))
+        } else {
+            format!("git {} failed to start: {e}", args.first().unwrap_or(&""))
+        };
+        CodeTaskError { message }
+    })?;
     if !out.status.success() {
         return Err(CodeTaskError {
             message: format!(
@@ -190,6 +219,10 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, CodeTaskError> {
         });
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<String, CodeTaskError> {
+    run_git_with("git", repo, args, GIT_TIMEOUT, GIT_OUTPUT_CAP)
 }
 
 fn ensure_branch(repo: &Path, branch: &str) -> Result<(), CodeTaskError> {
@@ -229,35 +262,63 @@ fn changed_files(repo: &Path) -> Result<Vec<String>, CodeTaskError> {
     Ok(files)
 }
 
-fn run_verify_command(repo: &Path, command: &str) -> VerifyOutcome {
-    let shell = if cfg!(windows) { "cmd" } else { "sh" };
-    let flag = if cfg!(windows) { "/C" } else { "-c" };
-    let out = nyx_core::proc_util::command(shell)
-        .arg(flag)
-        .arg(command)
-        .current_dir(repo)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => VerifyOutcome {
+fn run_verify_with(
+    shell: &str,
+    flag: &str,
+    repo: &Path,
+    command: &str,
+    timeout: Duration,
+    cap: u64,
+) -> VerifyOutcome {
+    let mut cmd = nyx_core::proc_util::command(shell);
+    cmd.arg(flag).arg(command).current_dir(repo);
+    match nyx_core::proc_util::capture_cancellable(&mut cmd, timeout, cap, || false) {
+        nyx_core::proc_util::CaptureOutcome::Completed(o) if o.success => VerifyOutcome {
             passed: true,
             command: command.into(),
             error: None,
         },
-        Ok(o) => VerifyOutcome {
+        nyx_core::proc_util::CaptureOutcome::Completed(o) => VerifyOutcome {
             passed: false,
             command: command.into(),
             error: Some(format!(
                 "exit {}: {}",
-                o.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&o.stderr).trim()
+                o.code.unwrap_or(-1),
+                o.stderr.trim()
             )),
         },
-        Err(e) => VerifyOutcome {
+        nyx_core::proc_util::CaptureOutcome::TimedOut => VerifyOutcome {
             passed: false,
             command: command.into(),
-            error: Some(e.to_string()),
+            error: Some(format!(
+                "verification timed out after {}",
+                format_deadline(timeout)
+            )),
+        },
+        nyx_core::proc_util::CaptureOutcome::Cancelled => VerifyOutcome {
+            passed: false,
+            command: command.into(),
+            error: Some("verification cancelled".into()),
+        },
+        nyx_core::proc_util::CaptureOutcome::SpawnFailed(e) => VerifyOutcome {
+            passed: false,
+            command: command.into(),
+            error: Some(format!("failed to start verification command: {e}")),
         },
     }
+}
+
+fn run_verify_command(repo: &Path, command: &str) -> VerifyOutcome {
+    let shell = if cfg!(windows) { "cmd" } else { "sh" };
+    let flag = if cfg!(windows) { "/C" } else { "-c" };
+    run_verify_with(
+        shell,
+        flag,
+        repo,
+        command,
+        VERIFY_TIMEOUT,
+        VERIFY_STREAM_CAP,
+    )
 }
 
 fn commit_changes(repo: &Path, message: &str) -> Result<Vec<String>, CodeTaskError> {
@@ -269,7 +330,18 @@ fn commit_changes(repo: &Path, message: &str) -> Result<Vec<String>, CodeTaskErr
         let _ = git(repo, &["add", "--", f]);
     }
     // Identity for the throwaway commit in tests / headless runs.
-    let _ = git(repo, &["-c", "user.name=Nyx Agent", "-c", "user.email=nyx@localhost", "commit", "-m", message]);
+    let _ = git(
+        repo,
+        &[
+            "-c",
+            "user.name=Nyx Agent",
+            "-c",
+            "user.email=nyx@localhost",
+            "commit",
+            "-m",
+            message,
+        ],
+    );
     let sha = git(repo, &["rev-parse", "HEAD"]).unwrap_or_default();
     if sha.is_empty() {
         Ok(Vec::new())
@@ -299,10 +371,7 @@ pub fn run_with(
     mut execute: impl FnMut(&Path, &WorkOrder) -> Result<(), CodeTaskError>,
 ) -> Result<CodeTaskResult, CodeTaskError> {
     refuse_protected(&req.branch)?;
-    let repo = req
-        .repo
-        .canonicalize()
-        .unwrap_or_else(|_| req.repo.clone());
+    let repo = req.repo.canonicalize().unwrap_or_else(|_| req.repo.clone());
     ensure_branch(&repo, &req.branch)?;
 
     let order = load_spec(&req.spec)?;
@@ -322,11 +391,13 @@ pub fn run_with(
     std::fs::create_dir_all(&session_dir).map_err(|e| CodeTaskError {
         message: format!("session dir: {e}"),
     })?;
-    std::fs::write(session_dir.join("project"), repo.to_string_lossy().as_bytes()).map_err(
-        |e| CodeTaskError {
-            message: format!("bind project: {e}"),
-        },
-    )?;
+    std::fs::write(
+        session_dir.join("project"),
+        repo.to_string_lossy().as_bytes(),
+    )
+    .map_err(|e| CodeTaskError {
+        message: format!("bind project: {e}"),
+    })?;
 
     let owned_avail;
     let avail = match avail {
@@ -360,7 +431,9 @@ pub fn run_with(
                 let mut next = prev.cloned().unwrap_or_else(|| order.clone());
                 if rescue {
                     if let Some(e) = err {
-                        next.context.facts.push(format!("previous verify error: {e}"));
+                        next.context
+                            .facts
+                            .push(format!("previous verify error: {e}"));
                     }
                 }
                 // Ensure concrete fields the card requires.
@@ -403,10 +476,7 @@ pub fn run_with(
         {
             let repo = repo_verify;
             move |wo| {
-                let cmd = wo
-                    .verify_command()
-                    .unwrap_or("true")
-                    .to_string();
+                let cmd = wo.verify_command().unwrap_or("true").to_string();
                 run_verify_command(&repo, &cmd)
             }
         },
@@ -633,5 +703,186 @@ mod tests {
         assert!(err.message.contains("--repo"));
         let err = parse_cli(&["--repo".into(), "/tmp/r".into()]).unwrap_err();
         assert!(err.message.contains("--branch"));
+    }
+
+    #[test]
+    fn run_git_with_preserves_stdout_errors_cap_and_timeout() {
+        let repo = temp_git("git-bounds");
+
+        let ok = run_git_with(
+            "git",
+            &repo,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            Duration::from_secs(5),
+            GIT_OUTPUT_CAP,
+        )
+        .expect("git succeeds");
+        assert_eq!(ok, "develop");
+
+        let nz = run_git_with(
+            "git",
+            &repo,
+            &["rev-parse", "--verify", "refs/heads/no-such-branch-here"],
+            Duration::from_secs(5),
+            GIT_OUTPUT_CAP,
+        )
+        .unwrap_err();
+        assert!(nz.message.contains("failed:"), "{}", nz.message);
+
+        let missing = run_git_with(
+            "nyx-no-such-git-binary",
+            &repo,
+            &["--version"],
+            Duration::from_secs(5),
+            GIT_OUTPUT_CAP,
+        )
+        .unwrap_err();
+        assert!(
+            missing.message.contains("failed to start"),
+            "{}",
+            missing.message
+        );
+        assert!(
+            !missing.message.contains("timed out"),
+            "{}",
+            missing.message
+        );
+
+        let capped =
+            run_git_with("git", &repo, &["--version"], Duration::from_secs(5), 4).unwrap_err();
+        assert!(
+            capped.message.contains("output exceeded cap") || capped.message.contains("bytes"),
+            "{}",
+            capped.message
+        );
+
+        #[cfg(windows)]
+        let (prog, args): (&str, &[&str]) = ("cmd", &["/C", "ping -n 30 127.0.0.1 >NUL"]);
+        #[cfg(not(windows))]
+        let (prog, args): (&str, &[&str]) = ("sh", &["-c", "sleep 30"]);
+        let start = std::time::Instant::now();
+        let timed_out = run_git_with(
+            prog,
+            &repo,
+            args,
+            Duration::from_millis(250),
+            GIT_OUTPUT_CAP,
+        )
+        .unwrap_err();
+        assert!(
+            timed_out.message.contains("timed out"),
+            "{}",
+            timed_out.message
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn run_verify_with_preserves_status_errors_caps_and_timeout() {
+        let repo = temp_git("verify-bounds");
+        let shell = if cfg!(windows) { "cmd" } else { "sh" };
+        let flag = if cfg!(windows) { "/C" } else { "-c" };
+
+        let ok = run_verify_with(shell, flag, &repo, "exit 0", Duration::from_secs(5), 1024);
+        assert!(ok.passed);
+        assert!(ok.error.is_none());
+
+        #[cfg(windows)]
+        let fail_script = "echo boom>&2& exit 7";
+        #[cfg(not(windows))]
+        let fail_script = "printf 'boom\\n' >&2; exit 7";
+        let nz = run_verify_with(
+            shell,
+            flag,
+            &repo,
+            fail_script,
+            Duration::from_secs(5),
+            1024,
+        );
+        assert!(!nz.passed);
+        let err = nz.error.unwrap_or_default();
+        assert!(err.contains("exit 7:"), "{err}");
+        assert!(err.contains("boom"), "{err}");
+
+        let missing = run_verify_with(
+            "nyx-no-such-verify-shell",
+            flag,
+            &repo,
+            "exit 0",
+            Duration::from_secs(5),
+            1024,
+        );
+        assert!(!missing.passed);
+        let merr = missing.error.unwrap_or_default();
+        assert!(merr.contains("failed to start"), "{merr}");
+        assert!(!merr.contains("timed out"), "{merr}");
+
+        #[cfg(windows)]
+        let noisy = "for /L %i in (1,1,200) do @echo 1234567890& for /L %i in (1,1,200) do @echo 1234567890>&2& exit 4";
+        #[cfg(not(windows))]
+        let noisy = "i=0; while [ $i -lt 200 ]; do printf '0123456789'; printf 'abcdefghij' >&2; i=$((i+1)); done; exit 4";
+        let capped = run_verify_with(shell, flag, &repo, noisy, Duration::from_secs(10), 64);
+        assert!(!capped.passed);
+        let cerr = capped.error.unwrap_or_default();
+        assert!(cerr.contains("exit 4:"), "{cerr}");
+        assert!(
+            cerr.len() <= 80,
+            "stderr was not bounded: {} bytes",
+            cerr.len()
+        );
+
+        #[cfg(windows)]
+        let stall = "ping -n 30 127.0.0.1 >NUL";
+        #[cfg(not(windows))]
+        let stall = "sleep 30";
+        let start = std::time::Instant::now();
+        let timed_out =
+            run_verify_with(shell, flag, &repo, stall, Duration::from_millis(250), 1024);
+        assert!(!timed_out.passed);
+        let terr = timed_out.error.unwrap_or_default();
+        assert!(terr.contains("timed out"), "{terr}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_verify_with_kills_descendants_on_timeout() {
+        let repo = temp_git("verify-tree");
+        let pid_file = repo.join("child.pid");
+        let script = format!(
+            "sleep 30 & printf '%s\\n' \"$!\" > {:?}; sleep 30",
+            pid_file
+        );
+        let start = std::time::Instant::now();
+        let out = run_verify_with("sh", "-c", &repo, &script, Duration::from_millis(300), 1024);
+        assert!(!out.passed);
+        assert!(
+            out.error.as_deref().unwrap_or("").contains("timed out"),
+            "{:?}",
+            out.error
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut gone = false;
+        while std::time::Instant::now() < deadline {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone, "grandchild pid {pid} survived verify timeout");
+        let _ = std::fs::remove_dir_all(repo);
     }
 }

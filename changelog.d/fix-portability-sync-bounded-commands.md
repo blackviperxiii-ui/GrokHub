@@ -1,0 +1,1 @@
+- Reliability: moved update rollback and Print Lab orientation cancellation off the UI thread, added timeouts and output caps to coding-task and macOS rollback subprocesses, and narrowed the portability check for English prose.

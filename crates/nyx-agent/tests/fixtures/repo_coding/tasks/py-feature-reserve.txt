@@ -1,0 +1,114 @@
+lang: python
+kind: feature
+ask: Add reservations to Inventory. `reserve(sku, qty)` holds qty units and lowers `available(sku)`; it raises ValueError when qty is not positive or exceeds what is available. `release(sku, qty)` gives held units back and raises ValueError when qty is not positive or exceeds what is held. In report.py, `summary` should append " (<n> reserved)" to the line of any sku with units held.
+
+=== repo pyproject.toml
+[project]
+name = "stock"
+version = "0.1.0"
+requires-python = ">=3.9"
+
+=== repo README.md
+# stock
+
+Warehouse inventory.
+
+Run the tests with `python3 -m unittest discover -s tests`.
+
+=== repo stock/__init__.py
+"""Inventory."""
+
+=== repo stock/inventory.py
+class Inventory:
+    def __init__(self):
+        self.stock = {}
+
+    def add(self, sku, qty):
+        if qty <= 0:
+            raise ValueError("qty must be positive")
+        self.stock[sku] = self.stock.get(sku, 0) + qty
+
+    def available(self, sku):
+        return self.stock.get(sku, 0)
+
+=== repo stock/report.py
+def summary(inv):
+    """One line per sku in sorted order: "<sku>: <available>"."""
+    return "\n".join(f"{sku}: {inv.available(sku)}" for sku in sorted(inv.stock))
+
+=== repo tests/test_stock.py
+import unittest
+from stock.inventory import Inventory
+
+
+class Check(unittest.TestCase):
+    def test_add(self):
+        i = Inventory()
+        i.add("a", 2)
+        self.assertEqual(i.available("a"), 2)
+
+=== hidden hidden_check.py
+import unittest
+from stock.inventory import Inventory
+from stock.report import summary
+
+
+class Check(unittest.TestCase):
+    def setUp(self):
+        self.i = Inventory()
+        self.i.add("a", 5)
+        self.i.add("b", 1)
+
+    def test_flow(self):
+        self.i.reserve("a", 3)
+        self.assertEqual(self.i.available("a"), 2)
+        self.assertEqual(summary(self.i), "a: 2 (3 reserved)\nb: 1")
+        self.i.release("a", 3)
+        self.assertEqual(summary(self.i), "a: 5\nb: 1")
+
+    def test_errors(self):
+        for q in (0, -1, 6):
+            with self.assertRaises(ValueError):
+                self.i.reserve("a", q)
+        self.i.reserve("a", 2)
+        for q in (0, 3):
+            with self.assertRaises(ValueError):
+                self.i.release("a", q)
+        self.assertEqual(self.i.available("a"), 3)
+
+=== solution stock/inventory.py
+class Inventory:
+    def __init__(self):
+        self.stock = {}
+        self.held = {}
+
+    def add(self, sku, qty):
+        if qty <= 0:
+            raise ValueError("qty must be positive")
+        self.stock[sku] = self.stock.get(sku, 0) + qty
+
+    def available(self, sku):
+        return self.stock.get(sku, 0) - self.reserved(sku)
+
+    def reserved(self, sku):
+        return self.held.get(sku, 0)
+
+    def reserve(self, sku, qty):
+        if qty <= 0 or qty > self.available(sku):
+            raise ValueError("bad qty")
+        self.held[sku] = self.reserved(sku) + qty
+
+    def release(self, sku, qty):
+        if qty <= 0 or qty > self.reserved(sku):
+            raise ValueError("bad qty")
+        self.held[sku] -= qty
+
+=== solution stock/report.py
+def line(inv, sku):
+    held = inv.reserved(sku)
+    return f"{sku}: {inv.available(sku)}" + (f" ({held} reserved)" if held else "")
+
+
+def summary(inv):
+    """One line per sku in sorted order: "<sku>: <available>"."""
+    return "\n".join(line(inv, sku) for sku in sorted(inv.stock))

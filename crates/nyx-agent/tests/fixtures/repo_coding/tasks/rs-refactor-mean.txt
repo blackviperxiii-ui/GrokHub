@@ -1,0 +1,89 @@
+lang: rust
+kind: refactor
+ask: Refactor the duplicated averaging in src/sales.rs and src/visits.rs into `pub fn mean(xs: &[i64]) -> i64` in a new public module `stats` (src/stats.rs). `mean` returns 0 for an empty slice. Keep forecast and estimate behaving exactly as they do now.
+must: src/sales.rs mean
+must: src/visits.rs mean
+must-not: src/sales.rs \bsum\b
+must-not: src/visits.rs \bsum\b
+
+=== repo Cargo.toml
+[package]
+name = "metrics"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+=== repo README.md
+# metrics
+
+Simple forecasts.
+
+Run the tests with `cargo test`.
+
+=== repo .gitignore
+target/
+
+=== repo src/lib.rs
+pub mod sales;
+pub mod visits;
+
+=== repo tests/basic.rs
+#[test]
+fn forecast() {
+    assert_eq!(metrics::sales::forecast(&[10, 20]), 25);
+}
+
+=== repo src/sales.rs
+pub fn forecast(xs: &[i64]) -> i64 {
+    if xs.is_empty() {
+        return 0;
+    }
+    let sum: i64 = xs.iter().sum();
+    sum / xs.len() as i64 + 10
+}
+
+=== repo src/visits.rs
+pub fn estimate(xs: &[i64]) -> i64 {
+    if xs.is_empty() {
+        return 0;
+    }
+    let sum: i64 = xs.iter().sum();
+    sum / xs.len() as i64 + 3
+}
+
+=== hidden tests/hidden.rs
+use metrics::{sales::forecast, stats::mean, visits::estimate};
+
+#[test]
+fn same() {
+    assert_eq!(mean(&[]), 0);
+    assert_eq!(mean(&[4, 7]), 5);
+    assert_eq!((forecast(&[]), estimate(&[])), (0, 0));
+    assert_eq!((forecast(&[0]), estimate(&[0])), (10, 3));
+    assert_eq!((forecast(&[4, 7]), estimate(&[4, 7])), (15, 8));
+}
+
+=== solution src/lib.rs
+pub mod sales;
+pub mod stats;
+pub mod visits;
+
+=== solution src/stats.rs
+pub fn mean(xs: &[i64]) -> i64 {
+    if xs.is_empty() {
+        return 0;
+    }
+    let sum: i64 = xs.iter().sum();
+    sum / xs.len() as i64
+}
+
+=== solution src/sales.rs
+pub fn forecast(xs: &[i64]) -> i64 {
+    if xs.is_empty() { 0 } else { crate::stats::mean(xs) + 10 }
+}
+
+=== solution src/visits.rs
+pub fn estimate(xs: &[i64]) -> i64 {
+    if xs.is_empty() { 0 } else { crate::stats::mean(xs) + 3 }
+}

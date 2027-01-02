@@ -1,0 +1,1 @@
+- Coding: finished todos in a project chat close when marked done together, and a todo tagged "update" closes after a file edit.
