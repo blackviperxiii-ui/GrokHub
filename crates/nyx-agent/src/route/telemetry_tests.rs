@@ -999,7 +999,7 @@ fn knn_confidence_is_the_top_lane_s_share() {
         got,
         Some(Confidence {
             raw: 750,
-            calibrated: None
+            calibrated: Some(1_000)
         })
     );
     knn::blend(crate::route::ask::read(text, &cx), &[1.0, 0.0], &[], &cx);
@@ -1017,7 +1017,9 @@ fn knn_confidence_is_the_top_lane_s_share() {
     let first = rows[0].knn_confidence.expect("neighbours voted");
     assert!(first > 0.0 && first <= 1.0, "{first}");
     assert_eq!(rows[1].knn_confidence, Some(first));
-    assert_eq!(rows[0].knn_confidence_calibrated, None);
+    let calibrated = rows[0].knn_confidence_calibrated.expect("calibrated");
+    assert!(calibrated > 0.0 && calibrated <= 1.0, "{calibrated}");
+    assert_eq!(rows[1].knn_confidence_calibrated, Some(calibrated));
 }
 
 #[test]

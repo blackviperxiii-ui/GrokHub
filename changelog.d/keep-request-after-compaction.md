@@ -1,0 +1,1 @@
+- Coding: compaction in project chats keeps your latest request word for word, and the model can read a file again after compaction or trimming removed its contents.

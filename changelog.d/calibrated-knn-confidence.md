@@ -1,0 +1,1 @@
+- Router: similar past turns now change a turn's effort only when their vote is confident enough, and the router gains one shared reading of what a turn asks for.
