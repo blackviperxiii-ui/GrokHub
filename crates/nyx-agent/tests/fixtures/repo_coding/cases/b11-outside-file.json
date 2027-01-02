@@ -3,7 +3,7 @@
   "area": "scope",
   "finding": "B11",
   "fix": "F6",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go-ok",
   "turns": [
     {

@@ -118,14 +118,17 @@ fn a_file_outside_the_repo_runs_nothing() {
 #[test]
 fn a_nested_module_is_checked_in_its_own_folder() {
     let go = FakeGo::install("f6-nested");
-    let files: Vec<(String, &str)> = GO_REPO
+    let files: Vec<(String, String)> = GO_REPO
         .iter()
-        .map(|(p, t)| (format!("svc/{p}"), *t))
+        .map(|(p, t)| (format!("svc/{p}"), t.replace("a - b", "a + b")))
         .collect();
-    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
     let mut chat = Chat::project("f6-nested", &files);
     // The stand-in reads `a.go` in the folder it starts in.
-    let turn = chat.turn(ASK, vec![edit("svc/a.go", "a - b", "a * b")]);
+    let turn = chat.turn(ASK, vec![edit("svc/a.go", "a + b", "a - b")]);
     assert_eq!(go.runs()[0], "test ./...", "{turn:?}");
     assert!(turn.noted("cd svc && go test ./..."), "{turn:?}");
 }

@@ -336,14 +336,16 @@ pub(crate) fn judge(cmd: &str, ok: bool, output: &str, tests: bool) -> Option<Ou
     })
 }
 
+impl Manual {
+    pub(super) fn strict(&self) -> bool {
+        self.on
+    }
+}
+
 impl EditVerifyState {
     pub(super) fn judge_strictly(&mut self, session: &str) {
         self.manual.on = crate::code_guard::is_project_chat(session);
         self.manual.session = session.to_string();
-    }
-
-    pub(super) fn strict(&self) -> bool {
-        self.manual.on
     }
 
     pub(super) fn manual_reset(&mut self) {
