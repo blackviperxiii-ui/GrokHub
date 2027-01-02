@@ -55,9 +55,12 @@
   margin: 0;
 }
 
-.sync-settings-panel .sync-slider:focus-visible {
-  outline: 2px solid var(--red);
+.sync-settings-panel input.sync-slider[type="range"]:focus-visible,
+.sync-settings-panel button.toggle:focus-visible,
+.sync-settings-panel .sync-settings-error button:focus-visible {
+  outline: 2px solid var(--text);
   outline-offset: 2px;
+  box-shadow: none;
 }
 
 .sync-settings-panel .sync-slider-ticks {
@@ -102,9 +105,4 @@
   padding: var(--space-8) var(--space-12);
   border-radius: var(--radius-sm);
   font-size: var(--font-caption);
-}
-
-.sync-settings-panel .sync-settings-error button:focus-visible {
-  outline: 2px solid var(--red);
-  outline-offset: 2px;
 }
