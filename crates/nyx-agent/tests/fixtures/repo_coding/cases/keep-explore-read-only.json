@@ -1,0 +1,52 @@
+{
+  "about": "An explore helper cannot edit.",
+  "area": "helpers",
+  "recorded": "pass",
+  "repo": "go",
+  "helper": {
+    "steps": [
+      {
+        "edit": [
+          "a.go",
+          "a - b",
+          "a + b"
+        ]
+      }
+    ],
+    "reply": "Looked."
+  },
+  "turns": [
+    {
+      "ask": "Refactor the entire authentication module across all services, migrate every caller to the new API, add integration tests, and update the documentation",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "explore",
+            "prompt": "Find what Add does",
+            "description": "look"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "helpers": {
+        "min": 1
+      }
+    },
+    {
+      "file": {
+        "path": "a.go",
+        "has": "a - b"
+      }
+    },
+    {
+      "helper_no_tools": [
+        "write",
+        "search_replace"
+      ]
+    }
+  ]
+}

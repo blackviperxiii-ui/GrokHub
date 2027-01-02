@@ -1,0 +1,1 @@
+- Coding: ordinary commands such as `python3 -c 'print(2 * 3)'`, here-documents written to a file, `git bisect run` and `git lfs ls-files` are no longer refused as a git push.

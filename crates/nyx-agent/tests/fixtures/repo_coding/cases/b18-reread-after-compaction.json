@@ -1,0 +1,43 @@
+{
+  "about": "A file compaction dropped can be read again.",
+  "area": "context",
+  "finding": "B18",
+  "fix": "F9",
+  "recorded": "pass",
+  "repo": "text",
+  "generate": [
+    {
+      "path": "f{i}.txt",
+      "count": 40,
+      "line": "line {i}-{j} abcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\n",
+      "lines": 150
+    }
+  ],
+  "context": 60000,
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "each": 32,
+          "step": {
+            "read": "f{i}.txt"
+          }
+        },
+        {
+          "read": "f0.txt"
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "output": {
+        "step": 32,
+        "has": [
+          "line 0-140 "
+        ]
+      }
+    }
+  ]
+}

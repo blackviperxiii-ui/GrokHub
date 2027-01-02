@@ -14,6 +14,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use super::light_start::TaskClass;
+use super::task_profile::{self, Domain, Level};
 use super::{local_sidecar, local_spec, local_swap};
 
 /// Hard ceiling on the time triage may add to a turn, connect to last byte.
@@ -69,9 +70,19 @@ where
 }
 
 fn ask_server(base_url: &str, token: &str, prompt: &str, cap: Duration) -> Result<String, String> {
+    ask_server_for(base_url, token, prompt, cap, 4)
+}
+
+fn ask_server_for(
+    base_url: &str,
+    token: &str,
+    prompt: &str,
+    cap: Duration,
+    max_tokens: u32,
+) -> Result<String, String> {
     let mut body = serde_json::json!({
         "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 4,
+        "max_tokens": max_tokens,
         "temperature": 0,
         "stream": false,
         "chat_template_kwargs": {"enable_thinking": false},
@@ -117,6 +128,69 @@ pub fn triage(config_dir: &Path, text: &str) -> Option<TaskClass> {
     }
     let prompt = prompt(text);
     run(CAP, move || ask_server(&base_url, &token, &prompt, CAP))
+}
+
+// ---------------------------------------------------------------- task profile
+
+/// Hard ceiling on triage for a [`super::task_profile::TaskProfile`].
+pub const PROFILE_CAP: Duration = Duration::from_millis(300);
+
+/// The question for a task profile: a domain and a level.
+pub fn profile_prompt(text: &str) -> String {
+    let slice: String = text.trim().chars().take(MAX_CHARS).collect();
+    format!(
+        "Classify the message with two words.\nFirst word: chat, writing, agentic (uses tools, \
+         files, apps or the web), code, reasoning, document.\nSecond word: light, standard, \
+         heavy.\nReply with only those two words.\n\nMessage:\n{slice}"
+    )
+}
+
+/// The domain and level a reply names in its first two words.
+pub fn parse_profile(reply: &str) -> Option<(Domain, Level)> {
+    let lower = reply.to_lowercase();
+    let mut words = lower
+        .split(|c: char| !(c.is_alphabetic() || c == '_'))
+        .filter(|w| !w.is_empty());
+    let domain = match words.next()? {
+        "document" => Domain::LongContext,
+        w => task_profile::parse_domain(w)?,
+    };
+    let level = task_profile::parse_level(words.next()?)?;
+    Some((domain, level))
+}
+
+/// [`run`] for a task profile.
+pub fn run_profile<F>(cap: Duration, ask: F) -> Option<(Domain, Level)>
+where
+    F: FnOnce() -> Result<String, String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(ask());
+    });
+    rx.recv_timeout(cap)
+        .ok()?
+        .ok()
+        .as_deref()
+        .and_then(parse_profile)
+}
+
+/// Place a message of any length with whatever local model is warm and idle.
+pub fn triage_profile(text: &str) -> Option<(Domain, Level)> {
+    let (base_url, token, _) = local_sidecar::idle_endpoint()?;
+    profile_at(base_url, token, text, PROFILE_CAP)
+}
+
+fn profile_at(
+    base_url: String,
+    token: String,
+    text: &str,
+    cap: Duration,
+) -> Option<(Domain, Level)> {
+    let prompt = profile_prompt(text);
+    run_profile(cap, move || {
+        ask_server_for(&base_url, &token, &prompt, cap, 8)
+    })
 }
 
 #[cfg(test)]

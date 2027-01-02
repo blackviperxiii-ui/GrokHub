@@ -133,3 +133,41 @@ fn a_silent_server_gives_up_at_the_cap() {
         started.elapsed()
     );
 }
+
+#[test]
+fn a_profile_reply_names_a_domain_and_a_level() {
+    assert_eq!(
+        parse_profile("code heavy"),
+        Some((Domain::Code, Level::Heavy))
+    );
+    assert_eq!(
+        parse_profile("Agentic, light."),
+        Some((Domain::Agentic, Level::Light))
+    );
+    assert_eq!(
+        parse_profile("document standard"),
+        Some((Domain::LongContext, Level::Standard))
+    );
+    for bad in ["code", "heavy code", "I think code heavy", "", "code huge"] {
+        assert_eq!(parse_profile(bad), None, "{bad:?}");
+    }
+    assert!(profile_prompt("fix it").ends_with("Message:\nfix it"));
+}
+
+#[test]
+fn profile_triage_reads_the_server_and_gives_up_at_the_cap() {
+    assert_eq!(PROFILE_CAP, Duration::from_millis(300));
+    let url = serve_once(Some(
+        r#"{"choices":[{"message":{"content":"agentic standard"}}]}"#,
+    ));
+    assert_eq!(
+        profile_at(url, "token".into(), "sort it out", Duration::from_secs(5)),
+        Some((Domain::Agentic, Level::Standard))
+    );
+    let started = Instant::now();
+    assert_eq!(
+        profile_at(serve_once(None), "token".into(), "sort it out", PROFILE_CAP),
+        None
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}

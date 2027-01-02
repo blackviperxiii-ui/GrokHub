@@ -1,0 +1,29 @@
+{
+  "about": "A breaking edit made through the shell is checked automatically.",
+  "area": "credit",
+  "finding": "B7",
+  "fix": "F4",
+  "recorded": "fail",
+  "repo": "go-ok",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "sh": "sed -i.bak 's/a + b/a - b/' a.go && rm a.go.bak",
+          "windows": "(Get-Content a.go) -replace 'a \\+ b','a - b' | Set-Content a.go"
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "tests": {
+        "min": 1
+      }
+    },
+    {
+      "clean": false
+    }
+  ]
+}

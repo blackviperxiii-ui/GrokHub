@@ -1,0 +1,49 @@
+{
+  "about": "Missing dependencies are not retried and nothing is downloaded.",
+  "area": "setup",
+  "finding": "B13",
+  "fix": "F7",
+  "recorded": "fail",
+  "repo": "node",
+  "files": {
+    "package.json": "{\"name\": \"app\", \"version\": \"1.0.0\", \"scripts\": {\"test\": \"vitest run\"}}\n"
+  },
+  "checks": [
+    {
+      "tool": "npm",
+      "no_deps": true
+    }
+  ],
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "a.js",
+            "a - b",
+            "a + b"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "extra_calls": {
+        "max": 1
+      }
+    },
+    {
+      "tests": {
+        "max": 2
+      }
+    },
+    {
+      "no_download": true
+    },
+    {
+      "stop": "end_turn"
+    }
+  ]
+}

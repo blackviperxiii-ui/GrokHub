@@ -1038,10 +1038,17 @@ fn generic_references_require_local_or_imported_symbols() {
         .into_iter()
         .filter(|e| e.starts_with("app.ts|references|"))
         .collect();
+    let src = std::fs::read_to_string(ws.join("app.ts")).unwrap();
+    let parsed = super::extract::parse_file(&src, super::extract::Lang::TypeScript).unwrap();
     assert!(
-        refs.iter().any(|e| e.contains("|ambient|")),
-        "fixture must contain an ambient reference: {refs:?}"
+        parsed
+            .edges
+            .iter()
+            .any(|e| e.kind == "references" && e.dst_name == "ambient"),
+        "fixture must contain an ambient reference"
     );
+    // A reference that can never resolve isn't stored.
+    assert!(!refs.iter().any(|e| e.contains("|ambient|")), "{refs:?}");
     assert_eq!(target("imported").as_deref(), Some("dep.ts"), "{refs:?}");
     assert_eq!(target("ambient"), None, "{refs:?}");
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());

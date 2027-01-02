@@ -1,0 +1,53 @@
+{
+  "about": "A worktree result does not promise an approval prompt.",
+  "area": "helpers",
+  "finding": "B27",
+  "fix": "F16",
+  "recorded": "fail",
+  "repo": "go",
+  "helper": {
+    "steps": [
+      {
+        "write": [
+          "b.go",
+          "package ex\n\nfunc B() {}\n"
+        ]
+      }
+    ],
+    "reply": "Added B."
+  },
+  "turns": [
+    {
+      "ask": "Refactor the entire authentication module across all services, migrate every caller to the new API, add integration tests, and update the documentation",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "general",
+            "prompt": "Add a function B in b.go",
+            "description": "look",
+            "isolation": "worktree"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "helpers": {
+        "min": 1
+      }
+    },
+    {
+      "output": {
+        "step": 0,
+        "has": [
+          "merge_subagent_work"
+        ],
+        "lacks": [
+          "will be asked"
+        ]
+      }
+    }
+  ]
+}

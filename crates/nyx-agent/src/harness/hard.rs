@@ -1682,9 +1682,23 @@ pub fn hard_class(name: &str, arguments: &str) -> Option<HardClass> {
     if SHELL_TOOLS.contains(&name) {
         let written = shell_text_arg(name, arguments).unwrap_or_default();
         let cmd = written.to_ascii_lowercase();
-        let hit = command_class(&cmd, &written)
-            .or_else(|| system_admin(&cmd))
-            .or_else(|| flagged_driver(&cmd));
+        // Text a here-document only writes to a file runs nothing.
+        let runs = if crate::tools::blender::is_script(name) {
+            None
+        } else {
+            super::git_words::without_data(&written)
+        };
+        let hit = match runs {
+            Some(runs) => {
+                let low = runs.to_ascii_lowercase();
+                command_class(&low, &runs)
+                    .or_else(|| system_admin(&low))
+                    .or_else(|| flagged_driver(&low))
+            }
+            None => command_class(&cmd, &written)
+                .or_else(|| system_admin(&cmd))
+                .or_else(|| flagged_driver(&cmd)),
+        };
         if crate::tools::blender::is_script(name) {
             return hit.or_else(|| Some(ptc_script_class(&cmd)));
         }
