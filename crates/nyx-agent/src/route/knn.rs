@@ -7,6 +7,8 @@
 //! computer saw. The `k` closest neighbours vote on the lane and the effort:
 //!
 //! - too few close neighbours (`knn:thin`): the rules stand;
+//! - a vote whose calibrated confidence is under [`TRUST`]: the rules stand,
+//!   untouched;
 //! - neighbours agreeing on one rung at [`AGREE`] or more win (`knn:agree`,
 //!   `knn:raise`, `knn:lower`), and on the lane too when the rules weren't sure
 //!   (`knn:lane`);
@@ -191,7 +193,7 @@ fn top<T: Ord + Copy>(w: &BTreeMap<T, f64>, total: f64) -> Option<(T, f64)> {
 pub struct Confidence {
     /// Weighted vote share of the top lane.
     pub raw: u16,
-    /// The same after calibration, once there is one.
+    /// The chance the top lane is right, from [`CALIBRATION`].
     pub calibrated: Option<u16>,
 }
 
@@ -223,13 +225,221 @@ fn lane_votes<'a>(near: &[(f32, &'a Entry)]) -> BTreeMap<&'a str, f64> {
     lanes
 }
 
-fn confidence_of(near: &[(f32, &Entry)]) -> Option<Confidence> {
+// ---------------------------------------------------------------- calibration
+
+/// Calibrated confidence a vote needs before it may change the read.
+pub const TRUST: f64 = 0.5;
+
+/// The mapping used when there is nothing sound to fit on: the input itself
+/// (vote share times mean cosine), which is never above the raw share.
+pub const FALLBACK_CALIBRATION: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 1.0)];
+
+/// `(input, calibrated)` points, rising in both, for the shipped embedding
+/// model. Regenerate with
+/// `GROKHUB_EMBED_DIR=<potion-base-8M folder> cargo test -p nyx-agent --lib knn_calibration_refit -- --nocapture`.
+///
+/// Fitted on [`SET`] alone by [`refit`].
+pub const CALIBRATION: &[(f64, f64)] = &[
+    (0.0588, 0.0),
+    (0.0945, 0.0),
+    (0.0947, 0.375),
+    (0.1132, 0.375),
+    (0.1133, 0.5915),
+    (0.3207, 0.5915),
+    (0.3451, 1.0),
+    (0.4053, 1.0),
+];
+
+/// One labeled vote: the calibration input and whether the top lane was right.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sample {
+    /// Vote share of the top lane.
+    pub share: f64,
+    /// `share` times the mean cosine of the voters.
+    pub input: f64,
+    pub hit: bool,
+}
+
+/// A fitted mapping, or the fallback and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fit {
+    pub points: Vec<(f64, f64)>,
+    pub fallback: Option<&'static str>,
+}
+
+fn unit_range(x: f64) -> bool {
+    (0.0..=1.0).contains(&x)
+}
+
+/// Whether `points` is a usable mapping: in range, inputs rising, outputs
+/// never falling.
+pub fn valid_calibration(points: &[(f64, f64)]) -> bool {
+    !points.is_empty()
+        && points.iter().all(|(x, y)| unit_range(*x) && unit_range(*y))
+        && points
+            .windows(2)
+            .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
+}
+
+/// Isotonic regression by pool-adjacent-violators over `(input, hit)`. Each
+/// pooled block becomes two points, at its lowest and highest input.
+pub fn fit(samples: &[(f64, bool)]) -> Fit {
+    let fallback = |why| Fit {
+        points: FALLBACK_CALIBRATION.to_vec(),
+        fallback: Some(why),
+    };
+    if samples.is_empty() {
+        return fallback("no calibration samples");
+    }
+    if samples.iter().any(|(x, _)| !unit_range(*x)) {
+        return fallback("a calibration input is outside 0 to 1");
+    }
+    if samples.iter().all(|(_, hit)| *hit == samples[0].1) {
+        return fallback("every calibration sample has the same outcome");
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // (lowest input, highest input, hits, count)
+    let mut blocks: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for (x, hit) in sorted {
+        let mut b = (x, x, f64::from(u8::from(hit)), 1.0);
+        while let Some(&last) = blocks.last() {
+            if last.1 < b.0 && last.2 / last.3 < b.2 / b.3 {
+                break;
+            }
+            blocks.pop();
+            b = (last.0, b.1, last.2 + b.2, last.3 + b.3);
+        }
+        blocks.push(b);
+    }
+    let mut points = Vec::new();
+    for (lo, hi, hits, n) in blocks {
+        points.push((lo, hits / n));
+        if hi > lo {
+            points.push((hi, hits / n));
+        }
+    }
+    let round = |x: f64| (x * 10_000.0).round() / 10_000.0;
+    let mut points: Vec<(f64, f64)> = points
+        .into_iter()
+        .map(|(x, y)| (round(x), round(y)))
+        .collect();
+    // Rounding can land two neighbouring blocks on one input; keep the higher.
+    points.reverse();
+    points.dedup_by(|a, b| a.0 == b.0);
+    points.reverse();
+    Fit {
+        points,
+        fallback: None,
+    }
+}
+
+/// `input` through `points`, interpolated between them and flat past either
+/// end. An unusable mapping reads as the fallback. `None` for a non-finite input.
+pub fn calibrate(points: &[(f64, f64)], input: f64) -> Option<f64> {
+    if !input.is_finite() {
+        return None;
+    }
+    let points = if valid_calibration(points) {
+        points
+    } else {
+        FALLBACK_CALIBRATION
+    };
+    let x = input.clamp(0.0, 1.0);
+    let at = points.partition_point(|(p, _)| *p <= x);
+    let y = match (at.checked_sub(1).map(|i| points[i]), points.get(at)) {
+        (Some((x0, y0)), Some(&(x1, y1))) => y0 + (y1 - y0) * (x - x0) / (x1 - x0),
+        (Some((_, y)), None) | (None, Some(&(_, y))) => y,
+        (None, None) => x,
+    };
+    Some(y.clamp(0.0, 1.0))
+}
+
+/// Expected calibration error of `(confidence, hit)` over ten equal bins.
+pub fn ece(rows: &[(f64, bool)]) -> f64 {
+    let mut bins = [(0.0, 0.0); 10];
+    for &(p, hit) in rows {
+        let b = &mut bins[((p * 10.0) as usize).min(9)];
+        b.0 += p;
+        b.1 += f64::from(u8::from(hit));
+    }
+    if rows.is_empty() {
+        return 0.0;
+    }
+    bins.iter().map(|(p, hits)| (p - hits).abs()).sum::<f64>() / rows.len() as f64
+}
+
+/// The top lane, its share and the calibration input of a vote.
+fn vote<'a>(v: &[f32], near: &[(f32, &'a Entry)]) -> Option<(&'a str, f64, f64)> {
     let total: f64 = near.iter().map(|(s, _)| *s as f64).sum();
-    let (_, share) = top(&lane_votes(near), total)?;
-    share.is_finite().then(|| Confidence {
-        raw: (share.clamp(0.0, 1.0) * 1_000.0).round() as u16,
-        calibrated: None,
-    })
+    let (lane, share) = top(&lane_votes(near), total)?;
+    let mean = near
+        .iter()
+        .map(|(_, e)| cosine(v, &e.v) as f64)
+        .sum::<f64>()
+        / near.len() as f64;
+    if !total.is_finite() || !share.is_finite() || !mean.is_finite() {
+        return None;
+    }
+    let share = share.clamp(0.0, 1.0);
+    Some((lane, share, (share * mean.clamp(0.0, 1.0)).clamp(0.0, 1.0)))
+}
+
+/// The vote each row of `rows` gets from its [`MIN_CLOSE`] closest entries in
+/// `bank`, leaving out the row's own entry when `rows` is the bank.
+///
+/// The labeled rows are too sparse for [`SIM_FLOOR`]: on the shipped model six
+/// of them have any neighbour above it and none has five. Offline scoring
+/// therefore lets the closest [`MIN_CLOSE`] vote at any positive cosine, which
+/// also covers the low inputs out-of-distribution turns produce.
+pub fn samples(
+    model: &StaticModel,
+    rows: &[(&str, AskKind, &str, &str)],
+    bank: &[(&str, AskKind, &str, &str)],
+    leave_one_out: bool,
+) -> Vec<Sample> {
+    let entries: Vec<Option<Entry>> = bank.iter().map(|r| seed_entry(model, r, false)).collect();
+    rows.iter()
+        .enumerate()
+        .filter_map(|(i, (text, kind, _, _))| {
+            let v = model.encode(ask::own_words(text))?;
+            let others = entries
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| !(leave_one_out && *j == i))
+                .filter_map(|(_, e)| e.as_ref());
+            let mut near: Vec<(f32, &Entry)> = others
+                .map(|e| (cosine(&v, &e.v), e))
+                .filter(|(s, _)| *s > 0.0)
+                .collect();
+            near.sort_by(|a, b| b.0.total_cmp(&a.0));
+            near.truncate(MIN_CLOSE);
+            let (lane, share, input) = vote(&v, &near)?;
+            Some(Sample {
+                share,
+                input,
+                hit: lane == kind.lane(),
+            })
+        })
+        .collect()
+}
+
+/// Fit on `tuning` alone, each row against the others. Offline only.
+pub fn fit_on(model: &StaticModel, tuning: &[(&str, AskKind, &str, &str)]) -> Fit {
+    let rows: Vec<(f64, bool)> = samples(model, tuning, tuning, true)
+        .into_iter()
+        .map(|s| (s.input, s.hit))
+        .collect();
+    fit(&rows)
+}
+
+/// The fit [`CALIBRATION`] comes from: [`SET`] and nothing else.
+pub fn refit(model: &StaticModel) -> Fit {
+    fit_on(model, SET)
+}
+
+fn thousandths(x: f64) -> u16 {
+    (x.clamp(0.0, 1.0) * 1_000.0).round() as u16
 }
 
 /// The rule read blended with its neighbours in `bank` (`v` is the turn's
@@ -245,17 +455,43 @@ pub fn blend<'a>(
 
 /// [`blend`] with an explicit clock for age-weighted neighbour votes.
 pub fn blend_at<'a>(
+    read: AskRead,
+    v: &[f32],
+    bank: impl IntoIterator<Item = &'a Entry>,
+    cx: &AskContext<'_>,
+    now_ms: u64,
+) -> AskRead {
+    blend_with(CALIBRATION, read, v, bank, cx, now_ms)
+}
+
+/// [`blend_at`] with the vote judged through `points`.
+pub(crate) fn blend_with<'a>(
+    points: &[(f64, f64)],
     mut read: AskRead,
     v: &[f32],
     bank: impl IntoIterator<Item = &'a Entry>,
     cx: &AskContext<'_>,
     now_ms: u64,
 ) -> AskRead {
+    CAPTURED.with(|c| c.set(None));
+    if !v.iter().all(|x| x.is_finite()) {
+        return read;
+    }
     let stakes = read.stakes != Stakes::None;
     let near = neighbours_at(v, bank, stakes, now_ms);
-    CAPTURED.with(|c| c.set(confidence_of(&near)));
+    let voted =
+        vote(v, &near).and_then(|(_, share, input)| Some((share, calibrate(points, input)?)));
+    CAPTURED.with(|c| {
+        c.set(voted.map(|(share, cal)| Confidence {
+            raw: thousandths(share),
+            calibrated: Some(thousandths(cal)),
+        }))
+    });
     if near.len() < MIN_CLOSE {
         read.rules.push(Verdict::Thin.id().into());
+        return read;
+    }
+    if voted.is_none_or(|(_, cal)| cal < TRUST) {
         return read;
     }
     let total: f64 = near.iter().map(|(s, _)| *s as f64).sum();
