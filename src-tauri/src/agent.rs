@@ -4473,7 +4473,7 @@ mod tests {
         assert!(!desk_ran("type hello from off"));
     }
 
-    /// A send and a raw disk write typed on the desktop: nothing can back
+    /// A send and a boot write typed on the desktop: nothing can back
     /// them up, so each runs only when the person asked for it. No card opens.
     #[test]
     fn a_risky_desktop_step_runs_in_always_only_when_asked_and_with_no_card() {
@@ -4485,9 +4485,9 @@ mod tests {
                 "hard-class send: Send cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
             ),
             (
-                "desk-disk",
-                "Partition /dev/sdb as gpt",
-                "parted /dev/sdb mklabel gpt",
+                "desk-boot",
+                "Install the bootloader on /dev/sdb",
+                "grub-install /dev/sdb",
                 "hard-class irreversible_os: Irreversible OS cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
             ),
         ] {

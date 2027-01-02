@@ -27,6 +27,12 @@ pub struct ActionBackupRow {
     pub verified: bool,
     pub restored_ms: Option<u64>,
     pub target_count: usize,
+    /// False when the backup holds nothing Undo can put back.
+    pub restorable: bool,
+    /// Some of what the command deleted could not be named in advance.
+    pub partial: bool,
+    /// Name of the Windows restore point made before the action.
+    pub restore_point: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -46,6 +52,11 @@ pub fn rows(config_dir: &Path) -> Vec<ActionBackupRow> {
                 + usize::from(m.service_backup.is_some())
                 + usize::from(m.driver_backup.is_some())
                 + usize::from(m.restore_point.is_some());
+            let restorable = m.restorable();
+            let restore_point = m
+                .restore_point
+                .filter(|point| point.created)
+                .map(|point| point.description);
             ActionBackupRow {
                 action_id: m.action_id,
                 created_ms: m.created_ms,
@@ -58,6 +69,9 @@ pub fn rows(config_dir: &Path) -> Vec<ActionBackupRow> {
                 verified: m.verified,
                 restored_ms: m.restored_ms,
                 target_count,
+                restorable,
+                partial: m.partial,
+                restore_point,
             }
         })
         .collect()
@@ -100,7 +114,45 @@ pub(crate) async fn undo_action_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nyx_agent::harness::{snapshot_paths, HardClass};
+    use nyx_agent::harness::{backups_root, snapshot_paths, HardClass, RestorePointBackup};
+
+    #[test]
+    fn a_backup_with_nothing_to_restore_says_so() {
+        let dir = std::env::temp_dir().join(format!("backups-row-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let f = ws.join("sample.txt");
+        std::fs::write(&f, b"hello").unwrap();
+        let mut manifest = snapshot_paths(
+            &dir,
+            HardClass::Delete,
+            "run_terminal_command",
+            "Reboot",
+            Some(&ws),
+            std::slice::from_ref(&f),
+            None,
+        )
+        .unwrap();
+        let file = backups_root(&dir)
+            .join(&manifest.action_id)
+            .join("manifest.json");
+        manifest.entries.clear();
+        manifest.partial = true;
+        for (created, shown) in [(true, Some("Before reboot")), (false, None)] {
+            manifest.restore_point = Some(RestorePointBackup {
+                description: "Before reboot".into(),
+                created,
+                note: String::new(),
+            });
+            std::fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let listed = rows(&dir);
+            assert!(!listed[0].restorable);
+            assert!(listed[0].partial);
+            assert_eq!(listed[0].restore_point.as_deref(), shown);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn list_and_undo_action_backup_restores_file() {
@@ -128,6 +180,9 @@ mod tests {
         assert_eq!(listed[0].action_id, manifest.action_id);
         assert_eq!(listed[0].summary, "Delete sample.txt");
         assert!(listed[0].restored_ms.is_none());
+        assert!(listed[0].restorable);
+        assert!(!listed[0].partial);
+        assert_eq!(listed[0].restore_point, None);
 
         let answered = undo_and_refresh(&dir, &manifest.action_id);
         assert!(answered.status.contains("Restored"), "{}", answered.status);

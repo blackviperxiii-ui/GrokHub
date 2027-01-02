@@ -377,7 +377,7 @@ pub(super) fn execute_tool_batch(
                         turn_request,
                     );
                 }
-                batch_failed = hard_step(&call.name, &gate_args);
+                batch_failed = hard_step(&call.name, &gate_args, state.gate.attended);
                 crate::hooks::on_permission_denied(
                     input.conversation_id,
                     input.workspace,
@@ -1043,8 +1043,9 @@ fn note_safety(
 
 /// A hard-class step (money, send, delete, credentials, irreversible OS) or
 /// a floor refusal. When one is denied, the rest of its batch does not run.
-fn hard_step(name: &str, arguments: &str) -> bool {
-    !crate::harness::decide(crate::harness::Step::Tool { name, arguments }).is_allow()
+fn hard_step(name: &str, arguments: &str, attended: bool) -> bool {
+    !crate::harness::decide_in_run(crate::harness::Step::Tool { name, arguments }, attended)
+        .is_allow()
 }
 
 /// The arguments the gate reads: a desktop call's own, plus the focused
@@ -1335,10 +1336,13 @@ fn note_tool(
     // The backup is taken where the call runs: a folder bound mid-turn wins.
     let live_ws = tools::project_folder::live_workspace(input.conversation_id);
     let ws = Some(workspace_for(input, &live_ws)).filter(|w| !w.as_os_str().is_empty());
-    let auto_backup_id = match crate::harness::decide(crate::harness::Step::Tool {
-        name: &call.name,
-        arguments: &call.arguments,
-    }) {
+    let auto_backup_id = match crate::harness::decide_in_run(
+        crate::harness::Step::Tool {
+            name: &call.name,
+            arguments: &call.arguments,
+        },
+        gate.attended,
+    ) {
         crate::harness::GateOutcome::AutoBackup { class, .. } => Some(class),
         _ => None,
     }
@@ -1347,14 +1351,24 @@ fn note_tool(
     });
     let auto_backup_id = match auto_backup_id {
         Some(Ok(manifest)) => {
-            on_event(LoopEvent::Thought(
-                format!(
-                    "Auto-backup {} ready ({}).",
-                    manifest.action_id,
-                    manifest.strategy.label()
-                )
-                .into(),
-            ));
+            if manifest.partial {
+                on_event(LoopEvent::Thought(
+                    format!(
+                        "Auto-backup {} is partial: some targets could not be named. /rewind covers the workspace.",
+                        manifest.action_id
+                    )
+                    .into(),
+                ));
+            } else if manifest.restorable() {
+                on_event(LoopEvent::Thought(
+                    format!(
+                        "Auto-backup {} ready ({}).",
+                        manifest.action_id,
+                        manifest.strategy.label()
+                    )
+                    .into(),
+                ));
+            }
             // Typed shell deletes: FileSnapshot then remove targets (keystrokes
             // alone never delete). Skip the GUI type call so smoke/CI do not
             // stall in a re-plan loop with the folder still present.
@@ -1403,7 +1417,8 @@ fn note_tool(
                     }
                 }
             }
-            Some((manifest.action_id, manifest.strategy))
+            let rolls_back = crate::harness::backup::rolls_back(&manifest, &call.arguments);
+            Some((manifest.action_id, rolls_back))
         }
         Some(Err(err)) => {
             let output = ToolOutput::err(format!("Auto-backup failed before execution: {err}"));
@@ -1469,10 +1484,8 @@ fn note_tool(
     if let Some(open) = journal {
         open.settle(&output);
     }
-    if let Some((action_id, strategy)) = auto_backup_id {
-        // A failed merge changed nothing or keeps its own journal; resetting
-        // the whole repo would only put the person's work at risk.
-        if output.failed && strategy != crate::harness::BackupStrategy::GitRefCheckpoint {
+    if let Some((action_id, rolls_back)) = auto_backup_id {
+        if output.failed && rolls_back {
             match crate::harness::rollback_after_failed_verify(&config_dir, &action_id) {
                 Ok(restored) => {
                     output.text = format!(

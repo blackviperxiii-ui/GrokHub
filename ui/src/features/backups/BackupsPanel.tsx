@@ -42,6 +42,14 @@ export function formatBackupCount(count: number): string {
   return count === 1 ? "1 item" : `${count} items`;
 }
 
+/** Why a backup offers no Undo, and where its undo lives instead. */
+function nothingToRestore(r: ActionBackupRow): string {
+  if (r.restorePoint) return `Nothing to restore here. Windows restore point: "${r.restorePoint}"`;
+  if (r.strategy === "change_ledger_record") return "Nothing to restore here. Undo it from change history.";
+  if (r.partial) return "Nothing to restore here. Try /rewind in the chat.";
+  return "Nothing to restore";
+}
+
 /** Settings -> Behavior panel showing recent automatic backups with one-click Undo. */
 export function BackupsPanel() {
   const [rows, setRows] = useState<ActionBackupRow[] | null>(null);
@@ -137,21 +145,30 @@ export function BackupsPanel() {
                   {formatBackupTime(r.createdMs)} · {formatBackupBytes(r.totalBytes)} ·{" "}
                   {formatBackupCount(r.targetCount)}
                 </p>
-              </div>
-              <div className="card-buttons">
-                {r.restoredMs !== null ? (
-                  <span className="note">Restored {formatBackupTime(r.restoredMs)}</span>
-                ) : (
-                  <button
-                    type="button"
-                    className="quiet"
-                    disabled={loading || busyId !== null}
-                    onClick={(e) => void undo(e, r.actionId)}
-                  >
-                    {busyId === r.actionId ? "Restoring…" : "Undo"}
-                  </button>
+                {r.partial && r.restorable !== false && (
+                  <p className="note backups-meta">
+                    Partial backup: some deleted files could not be identified in advance. Try /rewind in the chat
+                    for those.
+                  </p>
                 )}
+                {r.restorable === false && <p className="note backups-meta">{nothingToRestore(r)}</p>}
               </div>
+              {r.restorable !== false && (
+                <div className="card-buttons">
+                  {r.restoredMs !== null ? (
+                    <span className="note">Restored {formatBackupTime(r.restoredMs)}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={loading || busyId !== null}
+                      onClick={(e) => void undo(e, r.actionId)}
+                    >
+                      {busyId === r.actionId ? "Restoring…" : "Undo"}
+                    </button>
+                  )}
+                </div>
+              )}
             </li>
           ))}
         </ul>

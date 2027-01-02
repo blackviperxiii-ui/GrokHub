@@ -1244,14 +1244,25 @@ fn always_allow_stops_only_for_the_users_deny_rules() {
             "Auto runs {command:?}"
         );
     }
-    // Raw disk and boot writes are still hard classes. They are refused
+    // Partition tools run in an attended chat.
+    for command in [
+        "sudo parted /dev/sdb mklabel gpt",
+        "sudo fdisk /dev/sdb",
+        "sudo sgdisk -o /dev/sdb",
+    ] {
+        for mode in [PermMode::Always, PermMode::Auto] {
+            assert_eq!(
+                decide(mode, "run_terminal_command", &shell(command)),
+                Decision::Run,
+                "{mode:?} runs {command:?}"
+            );
+        }
+    }
+    // Boot writes are still hard classes. They are refused
     // without consent and run in every mode when the user asks. Nothing parks.
     for command in [
         "sudo grub-install --target=x86_64-efi",
         "sudo grub-mkconfig -o /boot/grub/grub.cfg",
-        "sudo parted /dev/sdb mklabel gpt",
-        "sudo fdisk /dev/sdb",
-        "sudo sgdisk -o /dev/sdb",
         "sudo efibootmgr -b 0003 -B",
         "sudo bootctl install",
         "sudo mkinitcpio -P",
