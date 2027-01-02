@@ -6,7 +6,7 @@
 
 use super::{Reply, Request, Source, SourceError};
 
-/// Largest body read for a source's package list (Thunderstore's is big).
+/// Largest body read for one part of Thunderstore's package list.
 pub const LIST_CAP: u64 = 96 * 1024 * 1024;
 /// Largest body read for anything else.
 pub const BODY_CAP: u64 = 8 * 1024 * 1024;
@@ -65,9 +65,10 @@ pub fn redirect_target(from: &str, location: &str) -> Option<String> {
     None
 }
 
-/// The body cap for a URL: a package list may be large.
+/// The body cap for a URL: a package list may be large. Thunderstore keeps
+/// its list index and chunks under `/blob-storage/` on its CDN.
 pub fn cap_for(url: &str) -> u64 {
-    if url.contains("/api/v1/package/") {
+    if url.contains("/api/v1/package-listing-index/") || url.contains("/blob-storage/") {
         LIST_CAP
     } else {
         BODY_CAP
@@ -192,9 +193,47 @@ mod tests {
     }
 
     #[test]
+    fn thunderstores_current_cdn_serves_files_and_icons() {
+        let req = Request::get(
+            Source::Thunderstore,
+            "https://thunderstore.io/package/download/a/b/1.0.0/".into(),
+        );
+        let hop = |to: &'static str| {
+            move |url: &str| {
+                Ok(if url.starts_with("https://thunderstore.io/") {
+                    Reply {
+                        status: 302,
+                        headers: vec![("location".into(), to.into())],
+                        ..Reply::default()
+                    }
+                } else {
+                    Reply::ok(url)
+                })
+            }
+        };
+        let cdn = "https://ccdn.thunderstore.io/live/repository/packages/a-b-1.0.0.zip";
+        assert_eq!(follow(&req, hop(cdn)).unwrap().body, cdn.as_bytes());
+        let off = follow(&req, hop("https://ccdn.thunderstore.io.evil.example/x.zip"));
+        assert_eq!(
+            off,
+            Err(SourceError::Net(
+                "Thunderstore sent Nyx Agent somewhere else, so it stopped".into()
+            ))
+        );
+        assert_eq!(
+            image_source("https://ccdn.thunderstore.io/live/repository/icons/a-b-1.0.0.png"),
+            Some(Source::Thunderstore)
+        );
+    }
+
+    #[test]
     fn a_package_list_gets_the_large_cap() {
         assert_eq!(
-            cap_for("https://thunderstore.io/c/x/api/v1/package/"),
+            cap_for("https://thunderstore.io/c/x/api/v1/package-listing-index/"),
+            LIST_CAP
+        );
+        assert_eq!(
+            cap_for("https://ccdn.thunderstore.io/live/blob-storage/sha256/ab.cd.blob"),
             LIST_CAP
         );
         assert_eq!(cap_for("https://api.modrinth.com/v2/search"), BODY_CAP);

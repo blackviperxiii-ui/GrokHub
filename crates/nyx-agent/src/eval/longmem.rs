@@ -37,7 +37,7 @@ fn write_backend(cfg: &Path, amr: bool) {
     let body = if amr {
         "{\"memory_backend\":\"amr\"}\n"
     } else {
-        "{}\n"
+        "{\"memory_backend\":\"legacy\"}\n"
     };
     fs::write(cfg.join("app.json"), body).unwrap();
 }

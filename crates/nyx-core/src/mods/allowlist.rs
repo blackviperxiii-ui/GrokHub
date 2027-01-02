@@ -68,7 +68,11 @@ impl Source {
                 "edge.forgecdn.net",
                 "mediafilez.forgecdn.net",
             ],
-            Source::Thunderstore => &["thunderstore.io", "gcdn.thunderstore.io"],
+            Source::Thunderstore => &[
+                "thunderstore.io",
+                "ccdn.thunderstore.io",
+                "gcdn.thunderstore.io",
+            ],
             Source::Modrinth => &["api.modrinth.com", "cdn.modrinth.com"],
         }
     }
@@ -88,7 +92,11 @@ impl Source {
                 "edge.forgecdn.net",
                 "mediafilez.forgecdn.net",
             ],
-            Source::Thunderstore => &["gcdn.thunderstore.io", "thunderstore.io"],
+            Source::Thunderstore => &[
+                "ccdn.thunderstore.io",
+                "gcdn.thunderstore.io",
+                "thunderstore.io",
+            ],
             Source::Modrinth => &["cdn.modrinth.com"],
         }
     }

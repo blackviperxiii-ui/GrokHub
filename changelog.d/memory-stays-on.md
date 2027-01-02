@@ -1,0 +1,1 @@
+- Memory: Personal cards keep reaching chat after settings are saved, turning off learning from chats also stops background learning, and profile lines you wrote or imported into USER.md are kept as Personal cards or notes.
