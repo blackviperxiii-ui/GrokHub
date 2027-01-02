@@ -1,0 +1,4 @@
+- Local AI: a background engine update no longer rebuilds the settings page for every download chunk.
+- Local AI: going back to Auto releases Keep loaded, and the button is hidden while a picked model stays loaded.
+- Local AI: turning Dynamic on shows Auto in the model selector, and saving settings no longer restores an old pick.
+- Local AI: fixes on the crash card reload the model, the Vulkan engine fix appears only where it works, and failed starts in Auto show advice too.
