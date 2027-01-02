@@ -89,4 +89,33 @@ mod tests {
         assert!(!same_name("a (x).zip", "a.zip"));
         assert!(!same_name("ab.zip", "a.zip"));
     }
+
+    #[test]
+    fn an_opaque_storage_key_finds_the_newest_archive_of_its_size() {
+        let dir = temp_config("pickup-opaque");
+        let key = "be/db/9d/bedb9dce-bfbc-443e-a37b-7caf0824c401";
+        let since = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let put = |name: &str, bytes: &[u8], at: i64| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let shift = Duration::from_secs(at.unsigned_abs());
+            let when = if at < 0 { since - shift } else { since + shift };
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(when).unwrap();
+        };
+        put("old.zip", b"12345", -60);
+        put("other-size.zip", b"123", 10);
+        put("notes.txt", b"12345", 20);
+        put("mod.zip.crdownload", b"12345", 30);
+        assert_eq!(find(&dir, key, 5, since), None);
+
+        put("Better Sky 1.0.7z", b"12345", 5);
+        put("Better Sky 1.0 (1).ZIP", b"12345", 8);
+        assert_eq!(
+            find(&dir, key, 5, since),
+            Some(dir.join("Better Sky 1.0 (1).ZIP"))
+        );
+        assert_eq!(find(&dir, key, 0, since), None, "no size, no match");
+        assert_eq!(find(&dir, "named.zip", 5, since), None);
+    }
 }

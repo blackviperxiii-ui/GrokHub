@@ -192,6 +192,40 @@ mod tests {
     }
 
     #[test]
+    fn thunderstores_current_cdn_serves_files_and_icons() {
+        let req = Request::get(
+            Source::Thunderstore,
+            "https://thunderstore.io/package/download/a/b/1.0.0/".into(),
+        );
+        let hop = |to: &'static str| {
+            move |url: &str| {
+                Ok(if url.starts_with("https://thunderstore.io/") {
+                    Reply {
+                        status: 302,
+                        headers: vec![("location".into(), to.into())],
+                        ..Reply::default()
+                    }
+                } else {
+                    Reply::ok(url)
+                })
+            }
+        };
+        let cdn = "https://ccdn.thunderstore.io/live/repository/packages/a-b-1.0.0.zip";
+        assert_eq!(follow(&req, hop(cdn)).unwrap().body, cdn.as_bytes());
+        let off = follow(&req, hop("https://ccdn.thunderstore.io.evil.example/x.zip"));
+        assert_eq!(
+            off,
+            Err(SourceError::Net(
+                "Thunderstore sent Nyx Agent somewhere else, so it stopped".into()
+            ))
+        );
+        assert_eq!(
+            image_source("https://ccdn.thunderstore.io/live/repository/icons/a-b-1.0.0.png"),
+            Some(Source::Thunderstore)
+        );
+    }
+
+    #[test]
     fn a_package_list_gets_the_large_cap() {
         assert_eq!(
             cap_for("https://thunderstore.io/c/x/api/v1/package/"),

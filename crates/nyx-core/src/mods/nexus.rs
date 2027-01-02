@@ -411,6 +411,46 @@ mod tests {
         assert!(Nexus { key: None }.files(&fake, SKY, "abc").is_err());
     }
 
+    /// Answers like the live API: starred search terms match nothing, and
+    /// `modId` needs `gameId` beside it.
+    struct LiveRules;
+
+    impl Fetch for LiveRules {
+        fn send(&self, req: &Request) -> Result<Reply, SourceError> {
+            let body: Value = serde_json::from_str(req.body.as_deref().unwrap()).unwrap();
+            let filter = &body["variables"]["filter"];
+            let value = |k: &str| filter[k][0]["value"].as_str().map(str::to_string);
+            let none = r#"{"data":{"mods":{"totalCount":0,"nodes":[]}}}"#;
+            if let Some(id) = value("modId") {
+                return Ok(Reply::ok(&match value("gameId") {
+                    None => r#"{"errors":[{"message":"gameId is required when filtering by modId"}],"data":null}"#.into(),
+                    Some(g) if g == "1704" && id == "12604" => fixture("nexus_detail.json"),
+                    Some(_) => none.into(),
+                }));
+            }
+            Ok(Reply::ok(&match value("name").as_deref() {
+                Some("skyui") => fixture("nexus_search.json"),
+                _ => none.into(),
+            }))
+        }
+    }
+
+    #[test]
+    fn search_and_detail_follow_the_live_api_rules() {
+        let nexus = Nexus { key: None };
+        let page = nexus
+            .search(&LiveRules, SKY, &Query::search("skyui"))
+            .unwrap();
+        assert_eq!(page.total, Some(1234));
+        assert_eq!(page.mods[0].name, "SkyUI");
+        let d = nexus.detail(&LiveRules, SKY, "12604").unwrap();
+        assert_eq!(d.summary.id, "12604");
+        assert_eq!(
+            d.summary.page_url,
+            "https://www.nexusmods.com/skyrimspecialedition/mods/12604"
+        );
+    }
+
     #[test]
     fn rate_limit_headers_stop_requests() {
         let mut r = Reply::ok("");
