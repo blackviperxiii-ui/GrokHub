@@ -267,22 +267,6 @@ impl HubShare {
         Self::with(config_dir, bind, none)
     }
 
-    #[cfg(test)]
-    pub(crate) fn pair_for_test(port: u16, code: &str, name: &str) -> (u16, String) {
-        tests::pair(port, code, name)
-    }
-
-    /// The real listener, following the LAN setting, on `port` and without mDNS.
-    #[cfg(test)]
-    pub(crate) fn following_lan_setting(config_dir: &Path, port: u16) -> Self {
-        let share = Self {
-            persist_tls_in_dir: true,
-            ..Self::with(config_dir, nyx_hub::serve_lan_with, || None)
-        };
-        lock(&share.hub).port = port;
-        share
-    }
-
     fn with(config_dir: &Path, bind: Bind, lan: fn() -> Option<IpAddr>) -> Self {
         let path = config_dir.join("hub-state.json");
         let purge = nyx_core::state::purge_legacy_hub_snapshots(&path);
@@ -1148,7 +1132,7 @@ mod tests {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    pub(crate) fn pair(port: u16, code: &str, name: &str) -> (u16, String) {
+    fn pair(port: u16, code: &str, name: &str) -> (u16, String) {
         let body = format!(r#"{{"code":"{code}","deviceId":"laptop-1","deviceName":"{name}"}}"#);
         let out = tls_raw(
             port,
@@ -1784,6 +1768,170 @@ mod tests {
         share.unpair_peer(&peer_id).unwrap();
         assert!(share.view().peers.is_empty());
         assert!(load_hub_state(&share.path).unwrap().peers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real listener, following the LAN setting, on `port` and without mDNS.
+    fn following_lan_setting(config_dir: &Path, port: u16) -> HubShare {
+        let share = HubShare {
+            persist_tls_in_dir: true,
+            ..HubShare::with(config_dir, nyx_hub::serve_lan_with, no_lan)
+        };
+        lock(&share.hub).port = port;
+        share
+    }
+
+    const LOCAL: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    fn lan_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fleet-lan-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind((LOCAL, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn reachable(ip: IpAddr, port: u16) -> bool {
+        TcpStream::connect_timeout(&std::net::SocketAddr::new(ip, port), Duration::from_secs(5))
+            .is_ok()
+    }
+
+    fn pair_companion(ip: IpAddr, port: u16, code: &str) -> String {
+        let body = format!(r#"{{"code":"{code}","id":"desk","name":"Desk","platform":"linux"}}"#);
+        let mut s = TcpStream::connect((ip, port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "POST /node/v1/pair HTTP/1.0\r\nHost: {ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn turning_lan_on_opens_running_listeners_and_keeps_their_codes() {
+        // A computer with no network has no other address to try.
+        let Some(lan) = crate::remote::lan_ip() else {
+            return;
+        };
+        let dir = lan_dir("on");
+        let share = following_lan_setting(&dir, free_port());
+        let companions = crate::companions::Companions::following_lan_setting(&dir, free_port());
+        let shared = share.start().unwrap();
+        let hosted = companions.start().unwrap();
+        assert!(!shared.code.is_empty() && !hosted.code.is_empty());
+        assert!(reachable(LOCAL, shared.port) && reachable(LOCAL, hosted.port));
+        assert!(!reachable(lan, shared.port) && !reachable(lan, hosted.port));
+
+        assert!(
+            crate::set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)).unwrap()
+        );
+
+        assert!(reachable(lan, shared.port), "sharing stayed on loopback");
+        assert!(reachable(lan, hosted.port), "companions stayed on loopback");
+        let now = share.view();
+        assert_eq!(
+            (now.on, now.port, &now.code),
+            (true, shared.port, &shared.code)
+        );
+        assert_eq!(
+            share.mesh_endpoint().map(|(port, _)| port),
+            Some(shared.port)
+        );
+        let now = companions.view();
+        assert_eq!(
+            (now.on, now.port, &now.code),
+            (true, hosted.port, &hosted.code)
+        );
+
+        // Asking again changes nothing.
+        assert!(
+            crate::set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)).unwrap()
+        );
+        let out = pair_companion(lan, hosted.port, &hosted.code);
+        assert!(out.contains(" 200 "), "{out}");
+        let (status, out) = pair(shared.port, &shared.code, "Peer");
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(share.view().peers[0].name, "Peer");
+
+        crate::set_lan_listeners_in(&dir, false, None, Some(&share), Some(&companions)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turning_lan_on_leaves_stopped_listeners_off() {
+        let dir = lan_dir("off");
+        let (share_port, host_port) = (free_port(), free_port());
+        let share = following_lan_setting(&dir, share_port);
+        let companions = crate::companions::Companions::following_lan_setting(&dir, host_port);
+        let lan = crate::remote::lan_ip().unwrap_or(LOCAL);
+
+        crate::set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)).unwrap();
+        assert!(!share.view().on && !companions.view().on);
+        assert!(!reachable(lan, share_port) && !reachable(lan, host_port));
+
+        crate::set_lan_listeners_in(&dir, false, None, Some(&share), Some(&companions)).unwrap();
+        share.start().unwrap();
+        companions.start().unwrap();
+        share.stop();
+        companions.stop().unwrap();
+
+        crate::set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)).unwrap();
+        assert!(!share.view().on && !companions.view().on);
+        assert!(!reachable(lan, share_port) && !reachable(lan, host_port));
+
+        assert_eq!(share.start().unwrap().port, share_port);
+        assert!(
+            reachable(lan, share_port),
+            "the next start listens on the network"
+        );
+        share.stop_listener();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Linux refuses `0.0.0.0` while another socket holds the port on one address.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_taken_port_leaves_lan_off_and_both_listeners_running() {
+        let Some(lan) = crate::remote::lan_ip() else {
+            return;
+        };
+        let dir = lan_dir("taken");
+        let share = following_lan_setting(&dir, free_port());
+        let companions = crate::companions::Companions::following_lan_setting(&dir, free_port());
+        let shared = share.start().unwrap();
+        let hosted = companions.start().unwrap();
+        let taken = std::net::TcpListener::bind((lan, hosted.port)).unwrap();
+
+        assert_eq!(
+            crate::set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)),
+            Err(format!(
+                "Companions could not open port {} on this computer's network.",
+                hosted.port
+            ))
+        );
+        assert!(!nyx_core::fleet_lan::lan_bind_allowed(&dir));
+        assert!(reachable(LOCAL, shared.port) && reachable(LOCAL, hosted.port));
+        assert!(!reachable(lan, shared.port));
+        assert_eq!(share.view().code, shared.code);
+        assert_eq!(companions.view().code, hosted.code);
+
+        drop(taken);
+        assert!(
+            crate::set_lan_listeners_in(&dir, true, None, Some(&share), Some(&companions)).unwrap()
+        );
+        assert!(reachable(lan, shared.port) && reachable(lan, hosted.port));
+        crate::set_lan_listeners_in(&dir, false, None, Some(&share), Some(&companions)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
