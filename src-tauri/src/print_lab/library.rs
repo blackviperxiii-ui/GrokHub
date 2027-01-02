@@ -70,6 +70,10 @@ pub(super) fn index_splits(root: &Path, files: &mut Vec<ModelFile>) -> Result<()
             let name = format!("{relative}/{file_name}");
             let path = entry.path();
             if kind.is_dir() {
+                // Intermediate cuts that older splits left behind.
+                if file_name == "_work" && relative != "splits" {
+                    continue;
+                }
                 pending.push((path, name));
             } else if kind.is_file() && relative != "splits" {
                 if let Some(format) = format_of(&path) {
@@ -134,14 +138,57 @@ pub(super) fn file_below(root: PathBuf, name: &str, missing: &str) -> Result<Pat
     Ok(path)
 }
 
+fn bad_char(c: char) -> bool {
+    c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
+fn reserved(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((base.starts_with("COM") || base.starts_with("LPT"))
+            && base.len() == 4
+            && matches!(base.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// The name an imported file gets in the library: its own, changed only as
+/// far as [`validate_filename`] needs.
+pub(super) fn import_name(name: &str) -> String {
+    if validate_filename(name).is_ok() {
+        return name.to_string();
+    }
+    let clean: String = name
+        .chars()
+        .map(|c| if bad_char(c) { '_' } else { c })
+        .collect();
+    let (stem, ext) = split_ext(clean.trim());
+    let mut stem = stem.trim().to_string();
+    if reserved(&stem) {
+        let end = stem.find('.').unwrap_or(stem.len());
+        stem.insert_str(end, "_model");
+    }
+    // Leave room for the extension and a " (10000)" suffix.
+    let room = 240usize.saturating_sub(ext.len());
+    if stem.len() > room {
+        stem.truncate(stem.floor_char_boundary(room));
+        stem.truncate(stem.trim_end().len());
+    }
+    if stem.is_empty() {
+        stem = "model".into();
+    }
+    format!("{stem}.{ext}")
+}
+
 fn validate_filename(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.trim() != name
         || name.ends_with('.')
         || name.len() > 255
-        || name.chars().any(|c| {
-            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-        })
+        || name.chars().any(bad_char)
         || !matches!(
             Path::new(name).components().collect::<Vec<_>>().as_slice(),
             [Component::Normal(_)]
@@ -149,17 +196,7 @@ fn validate_filename(name: &str) -> Result<(), String> {
     {
         return Err("Enter a file name without folders or special characters.".into());
     }
-    let base = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((base.starts_with("COM") || base.starts_with("LPT"))
-            && base.len() == 4
-            && matches!(base.as_bytes()[3], b'1'..=b'9'));
-    if reserved {
+    if reserved(name) {
         return Err("That file name is reserved by the system. Choose another name.".into());
     }
     if format_of(Path::new(name)).is_none() {
@@ -495,7 +532,7 @@ pub fn import_dropped(config_dir: &Path, name: &str, bytes: &[u8]) -> Result<Mod
     Err("Too many models have that name. Rename the file and try again.".into())
 }
 
-/// Save a model handed over from Pulse. Reuse an identical copy and keep any
+/// Save an imported model. Reuse an identical copy and keep any
 /// different model that already has the same name.
 pub(crate) fn import_reusing(
     config_dir: &Path,
