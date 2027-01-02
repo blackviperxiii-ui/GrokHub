@@ -686,6 +686,21 @@ impl DiscordLink {
         Self::at(None, msg_discord::API_BASE, token, true)
     }
 
+    /// Loopback constructor with an optional deterministic clock for tests.
+    #[doc(hidden)]
+    pub fn at_for_test(
+        rest: &str,
+        token: &str,
+        clock: Option<Arc<TestClock>>,
+    ) -> Result<Self, String> {
+        if !rest.starts_with("http://127.0.0.1:") {
+            return Err("Test Discord base must be loopback.".into());
+        }
+        let mut link = Self::at(None, rest, token, false)?;
+        link.rate_limit = RateLimit::with_clock(clock);
+        Ok(link)
+    }
+
     fn at(
         gateway_at: Option<&str>,
         rest: &str,

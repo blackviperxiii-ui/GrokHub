@@ -2361,13 +2361,7 @@ mod tests {
             session: Some(chat_session),
             live: None,
         };
-        for forbidden in [
-            "repo_map",
-            "code_explore",
-            "lsp",
-            "merge_work",
-            "board_cards",
-        ] {
+        for forbidden in ["repo_map", "code_explore", "lsp", "merge_work"] {
             let out = crate::tools::dispatch_for_job(&ctx, forbidden, "{}", None);
             assert!(out.failed, "dispatch must refuse {forbidden} in chat");
             assert_eq!(
@@ -2379,6 +2373,31 @@ mod tests {
                 out.text
                     .contains("Chat can read, search and edit files itself"),
                 "{}",
+                out.text
+            );
+        }
+        // board_cards stays allowed on dispatch in Chat so local cards or the
+        // plain no-board explanation work even with no saved board and Notion
+        // disconnected.
+        {
+            struct Disconnected;
+            impl crate::board_notion::NotionCall for Disconnected {
+                fn call(&self, _tool: &str, _args: &Value) -> Result<Value, String> {
+                    Err("Notion connector is not connected".into())
+                }
+            }
+            let _board = crate::tools::board_cards::BoardForTests::set(None);
+            let _notion =
+                crate::tools::board_cards::NotionForTests::set(std::sync::Arc::new(Disconnected));
+            let out = crate::tools::dispatch_for_job(&ctx, "board_cards", "{}", None);
+            assert!(
+                !out.text.contains(crate::tools::CHAT_CODE_TOOL_REFUSED),
+                "board_cards must not be refused as Code-only in chat: {}",
+                out.text
+            );
+            assert!(
+                out.text.contains("No board is linked to this project"),
+                "expected plain no-board explanation, got: {}",
                 out.text
             );
         }

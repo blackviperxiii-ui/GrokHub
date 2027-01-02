@@ -1,0 +1,1 @@
+- When no board is linked to a project, `board_cards` now explains the missing board, skips Notion when offline, falls back read-only to project Obsidian Kanban files and the local Workboard (`workboard.json`), and returns actionable next steps if no readable cards exist.

@@ -357,14 +357,17 @@ mod tests {
             json!({ "chat_id": 5001, "text": "hi" })
         );
         let long = "é".repeat(MAX_TEXT + 10);
-        assert_eq!(
-            send_message_body(1, &long)["text"]
-                .as_str()
-                .unwrap()
-                .chars()
-                .count(),
-            MAX_TEXT
-        );
+        let parts = crate::msg_split::split_message(&long, MAX_TEXT);
+        assert_eq!(parts.len(), 2);
+        let mut joined = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            let body = send_message_body(1, part);
+            let text = body["text"].as_str().unwrap();
+            assert!(text.chars().count() <= MAX_TEXT);
+            let prefix = format!("({}/2) ", i + 1);
+            joined.push_str(text.strip_prefix(&prefix).unwrap());
+        }
+        assert_eq!(joined, long);
     }
 
     #[test]

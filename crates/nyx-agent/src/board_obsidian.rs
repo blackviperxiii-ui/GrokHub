@@ -31,6 +31,100 @@ pub struct VaultBoard {
     pub title: String,
 }
 
+/// One card read from an Obsidian Kanban file inside a project workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalKanbanCard {
+    /// 1-based card position within its file.
+    pub order: usize,
+    pub title: String,
+    pub status: String,
+    pub tags: Vec<String>,
+    pub body: String,
+    pub url: String,
+    pub source_file: String,
+}
+
+/// A project Kanban file that matched the header scan but failed to read or parse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KanbanReadError {
+    pub file: String,
+    pub error: String,
+}
+
+/// Read-only snapshot of Obsidian Kanban cards inside a project workspace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceKanban {
+    pub cards: Vec<LocalKanbanCard>,
+    pub files: Vec<String>,
+    pub errors: Vec<KanbanReadError>,
+}
+
+/// Read all Obsidian Kanban cards inside `workspace` without claiming or writing.
+///
+/// Reuses the bounded scan limits and parser, skips `target/` in addition to the
+/// standard hidden / `node_modules` skips, includes unassigned cards and cards
+/// without block ids, and records per-file read or parse failures in `errors`.
+pub fn read_workspace_cards(workspace: &Path) -> WorkspaceKanban {
+    let mut out = WorkspaceKanban::default();
+    if !workspace.is_dir() {
+        return out;
+    }
+    let Ok(root) = workspace.canonicalize() else {
+        return out;
+    };
+    let mut boards = Vec::new();
+    scan_vault(&root, &root, 0, &["target"], &mut boards);
+    boards.sort_by(|a, b| a.title.cmp(&b.title));
+    for board in boards {
+        let path = Path::new(&board.id);
+        let doc = match read_text(path).and_then(|text| parse_doc(&text)) {
+            Ok(doc) => doc,
+            Err(error) => {
+                out.errors.push(KanbanReadError {
+                    file: board.title,
+                    error,
+                });
+                continue;
+            }
+        };
+        let mut pos = 0usize;
+        let mut found_in_file = false;
+        for lane in &doc.lanes {
+            for (start, end) in card_spans(&lane.lines) {
+                let first = &lane.lines[start];
+                pos += 1;
+                let body = lane.lines[start + 1..end]
+                    .iter()
+                    .map(|line| {
+                        line.strip_prefix("  ")
+                            .or_else(|| line.strip_prefix('\t'))
+                            .unwrap_or_else(|| line.trim_start())
+                            .trim_end()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .trim()
+                    .to_string();
+                let block_id = block_id_at(first).map(|(_, id)| id);
+                out.cards.push(LocalKanbanCard {
+                    order: pos,
+                    title: title_of(first),
+                    status: lane.name.clone(),
+                    tags: tags_of(first),
+                    body,
+                    url: file_url_opt(path, block_id),
+                    source_file: board.title.clone(),
+                });
+                found_in_file = true;
+            }
+        }
+        if found_in_file {
+            out.files.push(board.title);
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 pub struct ObsidianBoard;
 
@@ -69,7 +163,7 @@ impl ObsidianBoard {
             }]);
         }
         let mut out = Vec::new();
-        scan_vault(&path, &path, 0, &mut out);
+        scan_vault(&path, &path, 0, &[], &mut out);
         out.sort_by(|a, b| a.title.cmp(&b.title));
         Ok(out)
     }
@@ -739,6 +833,10 @@ fn vault_rel(path: &Path) -> String {
 }
 
 fn file_url(path: &Path, id: &str) -> String {
+    file_url_opt(path, Some(id))
+}
+
+fn file_url_opt(path: &Path, id: Option<&str>) -> String {
     let clean = strip_verbatim(path);
     let mut text = clean.to_string_lossy().replace('\\', "/");
     if !text.starts_with('/') {
@@ -754,12 +852,20 @@ fn file_url(path: &Path, id: &str) -> String {
             _ => encoded.push_str(&format!("%{byte:02X}")),
         }
     }
-    encoded.push_str("#^");
-    encoded.push_str(id);
+    if let Some(id) = id.filter(|id| !id.is_empty()) {
+        encoded.push_str("#^");
+        encoded.push_str(id);
+    }
     encoded
 }
 
-fn scan_vault(dir: &Path, root: &Path, depth: usize, out: &mut Vec<VaultBoard>) {
+fn scan_vault(
+    dir: &Path,
+    root: &Path,
+    depth: usize,
+    extra_skip: &[&str],
+    out: &mut Vec<VaultBoard>,
+) {
     if depth > SCAN_DEPTH || out.len() >= SCAN_CAP {
         return;
     }
@@ -774,7 +880,7 @@ fn scan_vault(dir: &Path, root: &Path, depth: usize, out: &mut Vec<VaultBoard>) 
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || name == "node_modules" {
+        if name.starts_with('.') || name == "node_modules" || extra_skip.contains(&name.as_ref()) {
             continue;
         }
         let path = entry.path();
@@ -785,7 +891,7 @@ fn scan_vault(dir: &Path, root: &Path, depth: usize, out: &mut Vec<VaultBoard>) 
             continue;
         }
         if canon.is_dir() {
-            scan_vault(&canon, root, depth + 1, out);
+            scan_vault(&canon, root, depth + 1, extra_skip, out);
         } else if name.ends_with(".md") && kanban_head(&canon) {
             let title = vault_rel(canon.strip_prefix(root).unwrap_or(&canon));
             out.push(VaultBoard {
@@ -1339,6 +1445,101 @@ mod tests {
                 "Obsidian board is busy.".to_string()
             )]
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_workspace_cards_reads_unassigned_no_id_and_bodies_without_writing() {
+        let root = std::env::temp_dir().join(format!(
+            "grokhub-obsidian-local-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("target")).unwrap();
+        let board_text = "\
+---
+kanban-plugin: board
+---
+
+## Todo
+
+- [ ] Unassigned task without block id
+  First detail line
+\tSecond detail line
+- [ ] Tagged task #Nyx #Backend ^card-tagged
+
+## Done
+
+- [x] Shipped item #User
+";
+        let board_path = root.join("Tasks.md");
+        fs::write(&board_path, board_text).unwrap();
+        // Ignored inside target/.
+        fs::write(root.join("target/Ignored.md"), board_text).unwrap();
+        // Non-kanban markdown ignored.
+        fs::write(root.join("README.md"), "# Readme\n- [ ] Not a kanban\n").unwrap();
+
+        let before = fs::read(&board_path).unwrap();
+        let snap = read_workspace_cards(&root);
+        assert_eq!(fs::read(&board_path).unwrap(), before);
+        assert!(snap.errors.is_empty(), "{:?}", snap.errors);
+        assert_eq!(snap.files, vec!["Tasks.md".to_string()]);
+        assert_eq!(snap.cards.len(), 3, "{:?}", snap.cards);
+
+        let first = &snap.cards[0];
+        assert_eq!(first.order, 1);
+        assert_eq!(first.title, "Unassigned task without block id");
+        assert_eq!(first.status, "Todo");
+        assert!(first.tags.is_empty());
+        assert_eq!(first.body, "First detail line\nSecond detail line");
+        assert!(first.url.starts_with("file:///"), "{}", first.url);
+        assert!(!first.url.contains("#^"), "{}", first.url);
+        assert_eq!(first.source_file, "Tasks.md");
+
+        let second = &snap.cards[1];
+        assert_eq!(second.order, 2);
+        assert_eq!(second.title, "Tagged task");
+        assert_eq!(second.tags, vec!["Nyx".to_string(), "Backend".to_string()]);
+        assert!(second.url.ends_with("#^card-tagged"), "{}", second.url);
+        assert!(second.body.is_empty());
+
+        let third = &snap.cards[2];
+        assert_eq!(third.order, 3);
+        assert_eq!(third.status, "Done");
+        assert_eq!(third.tags, vec!["User".to_string()]);
+        assert!(!third.url.contains("#^"), "{}", third.url);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_workspace_cards_records_malformed_file_and_keeps_good_files() {
+        let root = std::env::temp_dir().join(format!(
+            "grokhub-obsidian-malformed-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bad_text = "---\nkanban-plugin: board\n---\nNo lanes here at all\n";
+        let bad = root.join("Broken.md");
+        let good = root.join("Good.md");
+        fs::write(&bad, bad_text).unwrap();
+        fs::write(&good, FIXTURE).unwrap();
+
+        let bad_before = fs::read(&bad).unwrap();
+        let good_before = fs::read(&good).unwrap();
+        let snap = read_workspace_cards(&root);
+        assert_eq!(fs::read(&bad).unwrap(), bad_before);
+        assert_eq!(fs::read(&good).unwrap(), good_before);
+
+        assert_eq!(snap.errors.len(), 1, "{:?}", snap.errors);
+        assert_eq!(snap.errors[0].file, "Broken.md");
+        assert!(!snap.errors[0].error.is_empty());
+        assert_eq!(snap.files, vec!["Good.md".to_string()]);
+        assert_eq!(snap.cards.len(), 4);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

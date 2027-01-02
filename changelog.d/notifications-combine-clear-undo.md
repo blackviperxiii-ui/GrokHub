@@ -1,0 +1,1 @@
+- Notifications: combine multiple clears made during one opening of the bell into a single Undo toast on close so every cleared batch can be restored in order.
