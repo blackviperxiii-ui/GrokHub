@@ -1,0 +1,59 @@
+.mod-keys {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--space-12);
+  min-width: 0;
+  padding: var(--space-8) var(--space-16);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--elev-1);
+}
+
+.mod-keys:has(.mod-keys-form) {
+  padding: var(--space-12) var(--space-16);
+}
+
+.mod-keys-head,
+.mod-keys-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.mod-keys-head {
+  justify-content: space-between;
+}
+
+.mod-keys-about {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-4) var(--space-12);
+  min-width: 0;
+}
+
+.mod-keys-about strong {
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  font-weight: 600;
+}
+
+.mod-keys-form input {
+  flex: 1 1 260px;
+  min-width: 0;
+  min-height: 36px;
+  background: var(--bg);
+  border-radius: var(--radius-sm);
+}
+
+.mod-keys .mods-open-fallback {
+  order: 1;
+}
+
+.mod-keys .note {
+  margin: 0;
+}

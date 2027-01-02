@@ -24,6 +24,9 @@ pub(crate) mod context;
 mod file_cache;
 #[path = "print_lab/fleet.rs"]
 pub(crate) mod fleet;
+#[cfg(desktop)]
+#[path = "print_lab/fleet_watch.rs"]
+pub(crate) mod fleet_watch;
 #[path = "print_lab/ledger.rs"]
 pub(crate) mod ledger;
 #[path = "print_lab/library.rs"]

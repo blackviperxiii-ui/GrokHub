@@ -473,6 +473,25 @@ pub fn hub_exe() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// `nyx-agent node …`: run the companion command in the bundled hub, which
+/// release installs keep off PATH, and return its exit code. `program` is
+/// how this app was started, so the hub's next steps name the same command.
+/// `node run` lasts until the person stops it, so there is no time limit.
+pub fn run_node(hub: Option<PathBuf>, program: &str, args: &[String]) -> Result<i32, String> {
+    let hub = hub.ok_or(
+        "nyx-agent node needs nyx-hub, which is missing from this install. Reinstall the app.",
+    )?;
+    let status = nyx_core::proc_util::command(&hub)
+        .arg("node")
+        .args(args)
+        .env("NYX_NODE_PROGRAM", program)
+        .spawn()
+        .and_then(|mut child| child.wait())
+        .map_err(|e| format!("Couldn't run {}: {e}", hub.display()))?;
+    // No code: a signal ended it.
+    Ok(status.code().unwrap_or(1))
+}
+
 /// `sudo` in agent commands asks once per session through the OS dialog: the
 /// askpass server starts with the bundled `grokhub-hub` as the helper the
 /// script runs. Linux only; elsewhere, or without the binary, nothing starts.

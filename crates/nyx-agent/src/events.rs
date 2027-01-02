@@ -229,19 +229,23 @@ impl NativeEngine {
             )
     }
 
-    /// The last two user texts in this chat, oldest first, as the Brief reads them.
+    /// The last two user texts in this chat, oldest first, as the Brief reads
+    /// them. Notes the app wrote for the model are skipped.
     fn recent_user_texts(&self) -> Vec<String> {
         self.history
             .iter()
+            .rev()
             .filter(|item| matches!(item, InputItem::Message { role, .. } if role == "user"))
-            .map(|item| {
+            .filter_map(|item| {
                 let text = crate::compact::message_text(item);
                 let visible = crate::prefix_cache::visible_user_text(&text);
-                nyx_core::card_report::split_card_carry(visible)
-                    .map_or(visible, |(_, user)| user)
-                    .to_string()
+                if crate::brain::is_app_written(visible) {
+                    return None;
+                }
+                let user = nyx_core::card_report::split_card_carry(visible)
+                    .map_or(visible, |(_, user)| user);
+                Some(crate::brain::own_ask(user))
             })
-            .rev()
             .take(2)
             .collect::<Vec<_>>()
             .into_iter()
@@ -265,7 +269,8 @@ impl NativeEngine {
     /// Brain 1: sort the ask and store its Brief for the trail.
     /// The Brief changes nothing about the run or its reply. It is returned so
     /// the turn's router can read its intent, care, domain and confidence.
-    fn write_brief(&self, text: &str, pictures: usize) -> crate::brain::Brief {
+    /// Beside it comes whether the run goes without an execution checklist.
+    fn write_brief(&self, text: &str, pictures: usize) -> (crate::brain::Brief, bool) {
         let recent = self.recent_user_texts();
         let background = self.is_background();
         // A chat opened from a card: the Brief reads the person's words, and
@@ -275,7 +280,7 @@ impl NativeEngine {
             None => (text, None),
         };
         let anchor = carried.or_else(|| self.card_anchor());
-        let own = nyx_core::at_context::without_print_lab(text);
+        let own = crate::brain::own_ask(text);
         let text = own.as_str();
         let code_project = crate::code_guard::is_set(&self.conversation_id)
             || crate::code_guard::is_project_chat(&self.conversation_id);
@@ -315,7 +320,7 @@ impl NativeEngine {
                 .map(|r| r.out.text)
                 .map_err(|e| e.to_string())
         };
-        let brief = crate::brain::classify(
+        let mut brief = crate::brain::classify(
             &input,
             if self.brief_model {
                 Some(&mut ask)
@@ -340,6 +345,23 @@ impl NativeEngine {
             .and_then(|p| crate::route::goal::RouteGoal::of(&p.goal, &p.reason));
         crate::route::goal::set_goal(&chat_id, goal.clone());
         crate::route::goal::set_goal(&self.conversation_id, goal);
+        // Scheduling / casual / Nyx follow-ups: no execution playbook checklist.
+        // Project chats, board cards, workflows and resumed work keep theirs.
+        let resumes = crate::brain::is_go_on(text) || crate::drive::is_pushback(text);
+        let no_playbook_todos = !code_project
+            && !resumes
+            && self.plan_ctx.board_card_id.is_none()
+            && !matches!(
+                self.plan_ctx.trigger,
+                Some(
+                    nyx_core::wire::PlanTrigger::Workflow | nyx_core::wire::PlanTrigger::Migration
+                )
+            )
+            && crate::brain::decide_no_playbook_todos(text, &brief)
+            && crate::session_tools::match_workflow(&dir, text).is_none_or(|w| w.id == "default");
+        if no_playbook_todos {
+            brief.done.clear();
+        }
         // Brain 2: the run's checkpoints read the done list and care.
         crate::checkpoint::set_turn_brief(&self.conversation_id, brief.clone());
         // Topic switch: stand down prior unfinished intentions/todos for this
@@ -392,13 +414,6 @@ impl NativeEngine {
                 .filter(|_| !unsure)
                 .map(crate::brain::PolicyPick::style),
         );
-        // Scheduling / casual / Nyx follow-ups: no execution playbook checklist.
-        let no_playbook_todos = crate::brain::decide_no_playbook_todos(text, &brief);
-        crate::plan_run::set_no_playbook_todos(&self.conversation_id, no_playbook_todos);
-        let mut brief = brief;
-        if no_playbook_todos {
-            brief.done.clear();
-        }
         // Brain 3: the Brief's intent, domain, mood and this computer's OS pick the playbook.
         // Ignore pasted goal text after "My goal there:" when choosing.
         let playbook_ask = crate::brain::ask_without_goal_appendix(text);
@@ -419,20 +434,10 @@ impl NativeEngine {
             )
         };
         let (books, _) = crate::brain::playbook::load(&dir);
-        let picked = if unsure || no_playbook_todos {
-            // Conversational hangout is fine without a checklist; skip execution books.
-            if no_playbook_todos && !unsure {
-                crate::brain::playbook::pick(
-                    &books,
-                    playbook_brief.intent.as_str(),
-                    &playbook_brief.domain,
-                    crate::brain::playbook::host_os(),
-                    &playbook_brief.mood,
-                )
-                .filter(|p| p.id == "chat-hangout")
-            } else {
-                None
-            }
+        // Talk playbooks are fine without a checklist; skip execution books.
+        let talks = playbook_brief.intent == crate::brain::Intent::Chat;
+        let picked = if unsure || (no_playbook_todos && !talks) {
+            None
         } else {
             crate::brain::playbook::pick(
                 &books,
@@ -508,7 +513,7 @@ impl NativeEngine {
             playbook_id,
         };
         let _ = crate::brain::record_brief(&dir, &line);
-        line.brief
+        (line.brief, no_playbook_todos)
     }
 
     /// Replace the in-memory transcript with a session file. The next prompt continues it.
@@ -632,7 +637,7 @@ impl NativeEngine {
             });
             return Ok(());
         }
-        let brief = self.write_brief(text, images.len());
+        let (brief, no_playbook_todos) = self.write_brief(text, images.len());
         crate::tools::note_turn_brief(&self.conversation_id, &brief);
         // LO-43: a plain read-only ask ("list my skills") runs its one tool
         // and answers from a template, with no model call.
@@ -677,6 +682,10 @@ impl NativeEngine {
         }
         let policy = crate::perm::Policy::load(&self.workspace);
         crate::mcp::set_workspace(&self.workspace);
+        let plan = self
+            .plan_ctx
+            .clone()
+            .with_no_playbook_todos(no_playbook_todos);
         let input = LoopIn {
             client: self.client.as_ref(),
             workspace: &self.workspace,
@@ -700,7 +709,7 @@ impl NativeEngine {
             shared_client: Some(Arc::clone(&self.client)),
             shared_permits: Some(Arc::clone(&self.permits)),
             shared_desktop: None,
-            plan: self.plan_ctx.clone(),
+            plan: plan.clone(),
         };
         let session = self.conversation_id.clone();
         let cwd = self.workspace.display().to_string();
@@ -719,7 +728,7 @@ impl NativeEngine {
         let mut meter_used = crate::compact::estimate_input_tokens(&self.history);
         let mut meter_limit = self.context_length;
         let mut shown = crate::held::Shown::new(&session);
-        crate::plan_run::begin_run(&session, self.plan_ctx.clone());
+        crate::plan_run::begin_run(&session, plan);
         let continuation = crate::brain::is_go_on(typed);
         let _ = crate::session_tools::prepare_user_turn(&session, continuation);
         let out = run_loop_pictures(
@@ -1656,7 +1665,7 @@ mod tests {
             desktop: None,
             permits: Arc::new(crate::gate::ClosedPermits),
         });
-        let brief = engine.write_brief("work the card", 0);
+        let (brief, _) = engine.write_brief("work the card", 0);
         crate::code_guard::set_project_chat(&cid, false);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(brief.intent, crate::brain::Intent::Task);
@@ -2792,5 +2801,281 @@ mod tests {
         );
         drop(_guard);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    mod brief_input_tests {
+        use super::*;
+
+        const REPLY: &str = "Standup at nine, lunch at noon, then the call at three.";
+
+        /// Reads one file (when `tool` is set), then replies. Keeps what each
+        /// model call saw of the run.
+        struct Probe {
+            id: String,
+            tool: bool,
+            seen: Mutex<Vec<(bool, Vec<String>)>>,
+        }
+
+        impl ModelClient for Probe {
+            fn stream(
+                &self,
+                req: &crate::ResponsesRequest,
+                _cancel: &CancelToken,
+                sink: &mut dyn FnMut(crate::StreamEvent),
+            ) -> Result<crate::TurnOutput, crate::ClientError> {
+                if crate::judge::is_judge_request(req) {
+                    return Ok(crate::TurnOutput {
+                        text: crate::judge::passing_verdict(req),
+                        ..Default::default()
+                    });
+                }
+                let done = crate::checkpoint::turn_brief(&self.id)
+                    .map(|b| b.done)
+                    .unwrap_or_default();
+                let mut seen = self.seen.lock().unwrap();
+                seen.push((crate::plan_run::no_playbook_todos(&self.id), done));
+                if self.tool && seen.len() == 1 {
+                    return Ok(crate::TurnOutput {
+                        calls: vec![crate::FunctionCall {
+                            call_id: "call_1".into(),
+                            name: "read_file".into(),
+                            arguments: r#"{"target_file":"a.txt"}"#.into(),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                sink(crate::StreamEvent::TextDelta(REPLY.into()));
+                Ok(crate::TurnOutput {
+                    text: REPLY.into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        fn probe(dir: &std::path::Path, tag: &str, tool: bool) -> (NativeEngine, Arc<Probe>) {
+            let id = format!("{tag}-{}", std::process::id());
+            let client = Arc::new(Probe {
+                id: id.clone(),
+                tool,
+                seen: Mutex::default(),
+            });
+            let mut engine = NativeEngine::new(EngineParts {
+                client: client.clone(),
+                workspace: dir.to_path_buf(),
+                model: "grok-4.7".into(),
+                effort: None,
+                system: "sys".into(),
+                conversation_id: id,
+                auth_kind: AuthKind::ApiKey,
+                max_turns: 8,
+                cancel: CancelToken::new(),
+                steer: SteerQueue::new(),
+                halt: Box::new(NoHalt),
+                gate: Gate {
+                    mode: crate::PermMode::Auto,
+                    readonly_session: false,
+                    attended: true,
+                    desktop: false,
+                },
+                desktop: None,
+                permits: Arc::new(crate::gate::ClosedPermits),
+            });
+            engine.set_plan_ctx(crate::plan_run::PlanRunCtx::user(
+                nyx_core::wire::PlanTrigger::Composer,
+            ));
+            (engine, client)
+        }
+
+        fn say(engine: &mut NativeEngine, text: &str) -> String {
+            let mut out = String::new();
+            engine
+                .prompt(text, None, &mut |ev| {
+                    if let AcpEvent::Text(t) = ev {
+                        out.push_str(&t);
+                    }
+                })
+                .unwrap();
+            out
+        }
+
+        fn last_line(dir: &std::path::Path) -> crate::brain::BriefLine {
+            crate::brain::read_briefs(dir).pop().unwrap()
+        }
+
+        fn user(text: &str) -> InputItem {
+            InputItem::Message {
+                role: "user".into(),
+                content: vec![crate::ContentPart::InputText(text.into())],
+            }
+        }
+
+        #[test]
+        fn a_planning_ask_runs_without_a_checklist() {
+            let _legacy = crate::tools::registry::LegacyPromptGuard::set();
+            let dir = crate::harness::test_dir("eng-no-todos");
+            std::fs::write(dir.join("a.txt"), "standup 9am, call 3pm").unwrap();
+            let _guard = crate::perm::ConfigGuard::set(&dir);
+            let (mut engine, client) = probe(&dir, "no-todos", true);
+            let reply = say(&mut engine, "plan my day around standup and a 3pm call");
+            let notes: Vec<String> = engine
+                .history
+                .iter()
+                .filter(|item| crate::compact::is_app_note(item))
+                .map(crate::compact::message_text)
+                .collect();
+            assert_eq!(notes, Vec::<String>::new());
+            assert_eq!(reply, REPLY);
+            assert_eq!(
+                *client.seen.lock().unwrap(),
+                vec![(true, Vec::new()), (true, Vec::new())]
+            );
+            // The next turn decides again.
+            say(&mut engine, "organize my downloads folder");
+            assert_eq!(
+                client.seen.lock().unwrap().last().unwrap(),
+                &(
+                    false,
+                    vec!["files in place".to_string(), "nothing lost".to_string()]
+                )
+            );
+            // A project chat keeps its checklist.
+            crate::code_guard::set_project_chat(&client.id, true);
+            say(&mut engine, "plan my day around standup and a 3pm call");
+            crate::code_guard::set_project_chat(&client.id, false);
+            assert_eq!(
+                client.seen.lock().unwrap().last().unwrap(),
+                &(
+                    false,
+                    vec![
+                        "one plan drafted".to_string(),
+                        "nothing booked automatically".to_string()
+                    ]
+                )
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn follow_ups_skip_the_notes_the_app_wrote() {
+            let dir = crate::harness::test_dir("eng-follow-notes");
+            let _guard = crate::perm::ConfigGuard::set(&dir);
+            let after = |tag: &str, ask: &str, next: &str, notes: bool| {
+                let (mut engine, _) = probe(&dir, tag, false);
+                say(&mut engine, ask);
+                if notes {
+                    for _ in 0..2 {
+                        engine.history.push(user(&crate::compact::cabin_note_text(
+                            "Not done yet: the service is still broken. Fix the errors.",
+                        )));
+                    }
+                    engine.history.push(user(
+                        "<background-notice>\nSubagent s1 finished.\n</background-notice>",
+                    ));
+                }
+                say(&mut engine, next);
+                let line = last_line(&dir);
+                (line.brief, line.playbook_id)
+            };
+            let clean = after("clean-yes", "Run a health check on my pc", "yes", false);
+            assert_eq!(clean.0.domain, "pc-health");
+            assert_eq!(clean.0.done[0], "approved fixes applied");
+            let noted = after("noted-yes", "Run a health check on my pc", "yes", true);
+            assert_eq!(noted, clean);
+            let clean = after(
+                "clean-go",
+                "organize my downloads folder",
+                "continue",
+                false,
+            );
+            assert_eq!(clean.1, "files");
+            let noted = after("noted-go", "organize my downloads folder", "continue", true);
+            assert_eq!(noted, clean);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn attached_files_and_context_are_not_read_as_the_ask() {
+            let dir = crate::harness::test_dir("eng-own-ask");
+            let _guard = crate::perm::ConfigGuard::set(&dir);
+            let with = |ask: &str, kind, name: &str| {
+                let line = nyx_core::attach_send_line(kind, name, &format!("/home/user/{name}"));
+                nyx_core::append_composer(ask, &line)
+            };
+            let (mut engine, _) = probe(&dir, "own-ask", false);
+            say(
+                &mut engine,
+                &with("Summarize this", nyx_core::AttachKind::Doc, "report.pdf"),
+            );
+            let brief = last_line(&dir).brief;
+            assert_eq!(
+                (brief.intent, brief.domain.as_str()),
+                (crate::brain::Intent::Research, "web")
+            );
+
+            let (mut engine, _) = probe(&dir, "own-ask-code", false);
+            say(
+                &mut engine,
+                &with("fix this", nyx_core::AttachKind::Text, "main.rs"),
+            );
+            let brief = last_line(&dir).brief;
+            assert_eq!(
+                (brief.intent, brief.domain.as_str()),
+                (crate::brain::Intent::Repair, "code")
+            );
+            // The follow-up reads the earlier ask the same way.
+            say(&mut engine, "continue");
+            assert_eq!(last_line(&dir).brief.domain, "code");
+
+            std::fs::write(
+                dir.join("main.rs"),
+                "// error on port 80, restart the service\n",
+            )
+            .unwrap();
+            let ask = "what does this do? @file:main.rs";
+            let typed = serde_json::from_value(serde_json::json!(ask)).unwrap();
+            let sent = nyx_core::at_context::attach_at_context(ask, &typed, &dir);
+            assert!(sent.contains("restart the service"), "{sent}");
+            let (mut engine, _) = probe(&dir, "own-ask-at", false);
+            say(&mut engine, &sent);
+            let brief = last_line(&dir).brief;
+            assert_eq!(
+                (brief.intent, brief.domain.as_str()),
+                (crate::brain::Intent::Question, "code")
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn chat_turns_get_their_talk_playbook() {
+            let dir = crate::harness::test_dir("eng-talk-books");
+            let _guard = crate::perm::ConfigGuard::set(&dir);
+            let (mut engine, client) = probe(&dir, "talk-books", false);
+            say(&mut engine, "hey, I'm really stressed");
+            assert_eq!(last_line(&dir).playbook_id, "wind-down");
+            let block = crate::checkpoint::turn_playbook(&client.id).unwrap();
+            assert!(block.contains("Winding down"), "{block}");
+            assert!(
+                block.ends_with(crate::brain::NO_PLAYBOOK_TODOS_NOTE),
+                "{block}"
+            );
+
+            let shipped = nyx_core::playbook::BUILTIN
+                .iter()
+                .find(|t| t.contains("id = \"chat-hangout\""))
+                .unwrap();
+            let own = nyx_core::playbook::renamed(shipped, "my-talk", "My talk").replacen(
+                "[applies_when]\n",
+                "[applies_when]\npriority = 1\n",
+                1,
+            );
+            crate::brain::playbook::save(&dir, &own).unwrap();
+            let (mut engine, _) = probe(&dir, "talk-books-own", false);
+            say(&mut engine, "hi there");
+            assert_eq!(last_line(&dir).playbook_id, "my-talk");
+            // Planning stays free of its execution playbook.
+            say(&mut engine, "plan my day around standup and a 3pm call");
+            assert_eq!(last_line(&dir).playbook_id, "");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
