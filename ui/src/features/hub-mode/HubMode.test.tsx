@@ -124,6 +124,26 @@ describe("HubMode", () => {
     expect(await screen.findByText(LEAD_PLAN)).toBeVisible();
   });
 
+  it("promises no device setup while Matter setup is hidden", async () => {
+    const hidden = { ...OFF, enabled: true, matterAvailable: false, commissionable: 2 };
+    vi.mocked(api.getHubMode).mockResolvedValueOnce(hidden);
+    const first = render(<HubMode onNote={vi.fn()} />);
+    expect(await screen.findByLabelText("What the network check found")).toHaveTextContent(
+      "No other smart-home hub was found on your network. Adding devices here isn't available yet. Connect Home Assistant to control your devices.",
+    );
+    expect(screen.getByText("Shows the smart-home hubs on your network and lets this PC keep your automations running. Off by default.")).toBeVisible();
+    expect(screen.getByText("2 devices nearby are in pairing mode.")).toBeInTheDocument();
+    expect(first.container.textContent).not.toMatch(/Devices you add|run your smart-home|ready to add/);
+    first.unmount();
+
+    vi.mocked(api.getHubMode).mockResolvedValueOnce({ ...ON_JOIN, matterAvailable: false, homeAssistant: true });
+    render(<HubMode onNote={vi.fn()} />);
+    expect(await screen.findByLabelText("What the network check found")).toHaveTextContent(
+      "Another smart-home hub is on your network. Adding devices here isn't available yet. Nyx Agent controls your devices through Home Assistant.",
+    );
+    expect(screen.getByText("1 device nearby is in pairing mode.")).toBeInTheDocument();
+  });
+
   it("a failed read shows Try again instead of vanishing", async () => {
     vi.mocked(api.getHubMode).mockClear();
     vi.mocked(api.getHubMode).mockRejectedValueOnce(new Error("offline"));

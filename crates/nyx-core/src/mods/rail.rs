@@ -282,3 +282,33 @@ pub fn for_you(
         &pool, plays, &have_all, prefs, adult_ok, now,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wow_forever_only_install_can_be_modded() {
+        let root = crate::print3d::plate::Scratch::new().unwrap();
+        let addons = root.0.join("_forever_").join("Interface").join("AddOns");
+        std::fs::create_dir_all(addons.join("Questie")).unwrap();
+        let game = BnetGame {
+            product: "wowf".into(),
+            install: root.0.clone(),
+            prefix: None,
+        };
+        let rail = mod_rail(&[], &[game], false);
+        assert_eq!(rail.cant, []);
+        assert_eq!(rail.games.len(), 1);
+        assert_eq!(rail.games[0].entry.id, "wow");
+        assert_eq!(pool_source(&rail.games[0]), Some(Source::CurseForge));
+        assert_eq!(
+            installed_mods(&rail.games[0], None),
+            [Installed {
+                name: "Questie".into(),
+                detail: "Addon, Forever".into(),
+                link: None,
+            }]
+        );
+    }
+}

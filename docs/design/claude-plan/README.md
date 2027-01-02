@@ -67,7 +67,7 @@ the same `AcpEvent`s the chat already shows:
 | `stream_event` thinking delta | Thought |
 | `assistant` `tool_use` block | Tool row, in progress, with a short summary of its input |
 | `user` `tool_result` block | Same row, done or failed, output clipped as for native tools |
-| `permission_denied` | Same row, failed, "Not allowed" |
+| `permission_denied` | Same row, failed, with the reason it gave or else "Not allowed" |
 | `assistant.error` | Error. `authentication_failed` reads "Sign in to Claude Code: run `claude auth login`" |
 | `result` | Usage, then the turn ends |
 | Exit with no `result` | Error, then the turn ends |
@@ -81,7 +81,7 @@ so it isn't used.
 A chat turn passes `--restricted`, `--strict-mcp-config` and
 `--permission-mode default`. Restricted mode ignores the user's, the
 project's and the project's local Claude Code settings files, so no allow
-rule or hook there can approve a call without the card (a cloned project's
+rule or hook there can approve a call without the app (a cloned project's
 `.claude/settings.json` included). It also keeps the file tools inside the
 chat's folder, refuses `bypassPermissions`, and asks before a write to
 settings, git or tool config. `--strict-mcp-config` loads no MCP server from
@@ -90,18 +90,36 @@ decide which calls need asking: reading inside the chat's folder and
 read-only commands such as `echo` go ahead, and a command that changes
 something, an edit, a write, or a read outside the folder asks.
 
-- **Asking on the chat's card.** A chat turn passes
+- **Asking the app.** A chat turn passes
   `--permission-prompt-tool stdio` and `--tools Read Grep Glob Bash Edit Write`.
   No MCP server is needed: Claude Code writes a `control_request` line
   (`subtype: can_use_tool`, with `tool_name`, `input`, `description` and
-  `permission_suggestions`) and waits. The app shows its normal approval card
-  (tool, command or file, and why) and writes back a `control_response` line:
-  `{behavior: "allow", updatedInput}` with the input unchanged, or
-  `{behavior: "deny", message}`. Stop or Halt while the card waits denies with
+  `permission_suggestions`) and waits. The app writes back a
+  `control_response` line: `{behavior: "allow", updatedInput}` with the input
+  unchanged, or `{behavior: "deny", message}`. Stop or Halt denies with
   `interrupt: true`, which ends the turn. Any other control request gets an
   error response, so a turn never hangs on one. stdin stays open until the
   turn's `result` line, then closes so Claude Code exits.
-- **Always allow** takes what Claude Code suggested for that call (its
+- **The native gate answers.** The desktop app shows no card. It reads the
+  call as its own matching tool (`Bash` as `run_terminal_command`, `Write` as
+  `write`, `Edit` as `search_replace`, `Read` as `read_file`) and decides it
+  as an attended native turn does: the hard classes, the user's deny rules
+  and the project chat's guard. A step a backup covers, such as a delete or
+  an edit to `AGENTS.md`, runs after that backup is taken, and Undo restores
+  it. A step no backup covers runs when the user's message asks for it, or
+  when the next message says yes to the call just refused. A push the project
+  guard approves needs no ask. A refusal goes back with the gate's own reason,
+  and the tool row keeps it.
+- **Deny rules.** Each turn reads the user's deny rules, the project's
+  `.claude/settings.json` included. They go to Claude Code as
+  `--disallowedTools` in its own form (`Bash(git push*)`, `Read(/.env)` from
+  the chat's folder, `Read(//srv/keys/**)` from the root), so they also hold
+  for reads and read-only commands Claude Code never asks about. A path on a
+  Grep rule becomes a Read rule, the only form Claude Code honors there. Every
+  call that asks is checked against the same rules again.
+- **Hosts with cards.** A host that shows approval cards puts the tool,
+  command or file, and why on one, unless a deny rule refuses the call first.
+- **Always allow** on such a card takes what Claude Code suggested for that call (its
   `permission_suggestions`), set to last for that Claude Code session only,
   and sends them back as `updatedPermissions`, so they hold for the rest of
   the turn. The app keeps them for the open chat and passes them to later
@@ -114,7 +132,7 @@ something, an edit, a write, or a read outside the folder asks.
 - **Planning turns stay read-only.** A turn the app runs as a plan not yet
   approved, or a question, gets only `--tools Read Grep Glob` and none of the
   "Always allow" grants, as a native turn in that mode does.
-- **When nobody can be asked** (no approval cards, as in tests), a turn has
+- **When nothing can answer** (no approvals at all, as in tests), a turn has
   only `--tools Read Grep Glob` and `--permission-prompts none`, so anything
   that would ask is refused and shows as a failed row.
 
@@ -129,6 +147,21 @@ user moves a chat onto the plan in words ("from now on, use Claude") and back
 `{config}/claude-plan-chats.json` (`byWords`; a list the old tab menu switch
 saved reads as empty, so those chats are back on Auto). **Stop using for chats** switches
 every chat back. Auto routing never picks it on its own.
+
+Casual chat, such as "hi", is answered by the app's own engine even in a chat
+on the plan. The words that move the chat there, turns with an attachment,
+project chats, and follow-ups to Claude's last turn ("yes", "go ahead",
+"option 2", or any yes to a refused step) stay on the plan. The chat's earlier messages count when the app
+judges whether a turn is casual.
+
+Turns the Claude Code session hasn't seen open its next message as a short
+recap: those answered natively since its last turn, or the whole chat when a
+new session starts. The recap keeps the newest messages, up to about 8,000
+characters, with secrets removed. `{config}/claude-plan-chats.json` keeps how
+many saved messages the session has seen. A goal pinned with `/goal` opens
+each message the same way. Both ride in the message because Claude Code keeps
+a session's first system prompt for every later turn. History saves only what
+the user wrote.
 
 Each turn checks `claude auth status` again (about a quarter of a second). A
 chat on the plan sends nothing while Claude Code is signed out or signed in
@@ -190,7 +223,7 @@ Each step is its own PR into `beta`.
    `{config}/claude-plan-chats.json`, so after a restart the next message
    resumes it. Switching the chat back reads those turns into the app's own
    engine; switching it off and on again starts a new Claude Code session,
-   since that session never saw the turns in between. Deleting a message
+   which gets a recap of the chat. Deleting a message
    also starts a new session, since Claude Code's session would still hold
    it, and deleting a chat drops it from the file. Tool rows aren't saved
    yet.
