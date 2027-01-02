@@ -188,7 +188,7 @@ fn a_repair_ask_gets_no_mood_cue_and_is_told_to_fix_forward() {
     let mut chat = chat_with("work-repair", &files(1));
     chat.then(read("r1", "f0.txt"));
     chat.then(reply(FINAL));
-    chat.ask("Run the tests and tell me what fails");
+    chat.ask("Fix the bug in a.go so the tests pass.");
     let text = text_of(&first(&chat));
     assert!(
         text.contains("Steps for this turn: Code changes."),
