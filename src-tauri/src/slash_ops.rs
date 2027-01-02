@@ -526,7 +526,7 @@ fn privacy_text(config_dir: &Path) -> String {
         "/privacy — what leaves this computer".to_string(),
         String::new(),
         format!(
-            "Allowed by default: {} (chats and memory in model prompts), and chat text elsewhere, logged below. Sending your memory anywhere else waits for your OK: a hard card, or a grant in Settings → Permissions.",
+            "Allowed by default: {} (chats and memory in model prompts), and text the agent puts in connector calls, searches and web addresses, logged below. That text can include notes from your memory. Other AI providers and hub hand-offs need a grant. Offline only stops internet traffic.",
             nyx_core::DEFAULT_CONNECTOR_HOSTS.join(", ")
         ),
         String::new(),
@@ -948,6 +948,10 @@ mod tests {
         assert!(
             privacy.starts_with("/privacy — what leaves this computer"),
             "{privacy}"
+        );
+        assert_eq!(
+            privacy.lines().nth(2),
+            Some("Allowed by default: grok.com, x.ai, api.x.ai (chats and memory in model prompts), and text the agent puts in connector calls, searches and web addresses, logged below. That text can include notes from your memory. Other AI providers and hub hand-offs need a grant. Offline only stops internet traffic.")
         );
         assert!(
             privacy.contains("- None on. Every grant is off."),
