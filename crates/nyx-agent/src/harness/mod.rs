@@ -159,10 +159,10 @@ pub use detect::{
 };
 pub use egress::{
     append_egress, connector_host_block, current_origin, current_recall, egress_dest, egress_path,
-    guard_egress, guard_provider, guard_quiet, is_local_dest, is_model_host, model_text_classes,
-    read_egress, read_egress_report, record_approved_once, record_connector_ask, DataClass,
-    EgressBasis, EgressLine, EgressRead, EgressReq, OriginScope, RecallScope, EGRESS_FILE,
-    HUB_DEST, HUB_SYNC_DATA, XAI_MODEL_ENDPOINTS,
+    guard_egress, guard_model_text, guard_provider, guard_quiet, is_local_dest, is_model_host,
+    model_text_classes, read_egress, read_egress_report, record_approved_once,
+    record_connector_ask, DataClass, EgressBasis, EgressLine, EgressRead, EgressReq, OriginScope,
+    RecallScope, EGRESS_FILE, HUB_DEST, HUB_SYNC_DATA, XAI_MODEL_ENDPOINTS,
 };
 pub use evidence::{
     evidence_summary, latest_evidence_turn, run_evidence, RunEvidence, EVIDENCE_LINES_CAP,

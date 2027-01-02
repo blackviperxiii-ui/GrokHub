@@ -90,6 +90,12 @@ pub enum Step<'a> {
         data: &'a [DataClass],
         ledger: &'a ConsentLedger,
     },
+    /// Text the model wrote into a connector call, search or fetch. Unlike
+    /// [`Step::Egress`], a recalled memory line in it needs no grant.
+    ModelText {
+        dest: &'a str,
+        data: &'a [DataClass],
+    },
     /// A read of a learning scope (P5). Off unless the user granted it.
     Scope {
         scope: &'a Scope,
@@ -188,6 +194,9 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
     let hit = match step {
         Step::Egress { dest, data, ledger } => {
             return crate::harness::egress::check(dest, data, ledger).0;
+        }
+        Step::ModelText { dest, data } => {
+            return crate::harness::egress::check_model_text(dest, data).0;
         }
         Step::Provider { dest, data, ledger } => {
             if ledger.locked().is_none() && ledger.destination_grant(dest, data).is_some() {
@@ -309,7 +318,10 @@ fn explicit_consent(class: HardClass, step: &Step<'_>) -> bool {
             "run_terminal_command".to_string(),
             serde_json::json!({ "command": command }).to_string(),
         ),
-        Step::Egress { .. } | Step::Scope { .. } | Step::Provider { .. } => return false,
+        Step::Egress { .. }
+        | Step::ModelText { .. }
+        | Step::Scope { .. }
+        | Step::Provider { .. } => return false,
     };
     let proactive = matches!(step, Step::Proactive { .. });
     if !matches!(step, Step::Desk { .. }) {

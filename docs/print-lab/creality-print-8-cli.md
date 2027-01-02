@@ -73,7 +73,12 @@ Intel in one DMG); there are no separate arm64/x86_64 8.0 DMGs. No fallback to
 - Job Application metadata is `Creality_Print V8.0.0.0` on Creality Print 8.x
   (8.0 rejects `V7.0.0.0` as an unsupported 3MF version) and stays
   `Creality_Print V7.0.0.0` on 7.3.x so plates are not recentered. Dashed
-  Application names still recenter.
+  Application names still recenter. The version comes from
+  `build::creality_version`, which also reads the `<version>-<ms>` folder of
+  an install Print Lab manages.
+- A bed temperature of 0 on every plate is refused as "does not support
+  filament", even with `--no-check`. Only the later layers' value counts, so
+  the job gives those 1 and `cool_bed` writes 0 back into the G-code.
 - Bundled Print Lab presets stay the OrcaSlicer v2.5.4 Creality vendor pack
   (`profiles.json.gz`); Creality Print 8.0 CLI accepts those keys for K2 Plus /
   CFS. Override keys are checked against the 8.0 Creality vendor key list in

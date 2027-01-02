@@ -707,9 +707,7 @@ fn clear_dead_query(config_dir: &std::path::Path, query: &str) {
 }
 
 fn guard_hop(url: &str) -> Result<(), String> {
-    let data = crate::harness::model_text_classes(url);
-    let req = crate::harness::EgressReq::new(url, data);
-    crate::harness::guard_quiet(&crate::perm::config_dir(), &req)
+    crate::harness::guard_model_text(&crate::perm::config_dir(), url, url)
 }
 
 fn get_text(url: &str, fetch: &dyn PageFetch) -> Result<String, String> {
@@ -1934,6 +1932,37 @@ mod tests {
             .map(|l| (l.dest, l.basis))
             .collect();
         assert_eq!(logged, [("127.0.0.2".to_string(), "chat".to_string())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_search_for_a_recalled_line_goes_and_is_logged_as_personal() {
+        use crate::harness::DataClass;
+        let dir = crate::harness::test_dir("web-search-recall");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let line = "the harbor ferry leaves at nine";
+        let _recall = crate::harness::RecallScope::enter(vec![line.to_string()]);
+        let fetch = FakeFetch {
+            body: r#"{"results":[{"title":"Ferry","url":"https://a.example/","content":"times"}]}"#
+                .into(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let hits = search_searxng(line, "https://searx.example", &fetch).unwrap();
+        assert_eq!(hits[0].title, "Ferry");
+        assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+        let log = crate::harness::read_egress(&dir);
+        let rows: Vec<(&str, &str, &[DataClass])> = log
+            .iter()
+            .map(|l| (l.dest.as_str(), l.basis.as_str(), l.data_classes.as_slice()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![(
+                "searx.example",
+                "recall",
+                &[DataClass::Chat, DataClass::Personal][..]
+            )]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -77,6 +77,7 @@ export interface TelemetryView {
   name: string;
   reachable: boolean;
   error: string | null;
+  /** The catalog model, such as `Creality K2 Plus`, or what the printer calls itself when unknown. */
   model: string | null;
   bucket: string | null;
   state: string | null;
