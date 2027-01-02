@@ -31,6 +31,7 @@ const WATCHED: &[&str] = &[
 /// What one node kind means to extraction.
 #[derive(Clone, Copy, Default)]
 struct Kind {
+    name: bool,
     def: bool,
     edge: bool,
     scope: Option<bool>,
@@ -46,6 +47,16 @@ fn kinds(lang: Lang) -> &'static [Kind] {
             .map(|id| {
                 let name = grammar.node_kind_for_id(id as u16).unwrap_or("");
                 Kind {
+                    name: matches!(
+                        name,
+                        "identifier"
+                            | "type_identifier"
+                            | "field_identifier"
+                            | "property_identifier"
+                            | "shorthand_field_identifier"
+                            | "constant"
+                            | "name"
+                    ),
                     def: extract::DEF_KINDS.contains(&name),
                     edge: extract::EDGE_KINDS.contains(&name),
                     scope: extract::call_scope(name),
@@ -61,6 +72,7 @@ fn kinds(lang: Lang) -> &'static [Kind] {
 
 /// A visited node that may define a symbol or hold an edge.
 pub struct At<'a> {
+    pub name: bool,
     pub def: bool,
     pub edge: bool,
     pub in_call: bool,
@@ -93,13 +105,14 @@ pub fn collect<'a, S: Copy + Default>(
         let (mut state, in_call, above) = stack
             .last()
             .map_or((S::default(), false, 0), |&(_, s, c, a)| (s, c, a));
-        if kind.def || kind.edge {
+        if kind.def || kind.edge || kind.name {
             let up = |n: usize| stack.len().checked_sub(n).map(|i| stack[i].0);
             ABOVE.set(Some(above));
             state = visit(
                 node,
                 state,
                 At {
+                    name: kind.name,
                     def: kind.def,
                     edge: kind.edge,
                     in_call,

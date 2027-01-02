@@ -259,7 +259,9 @@ pub fn tool_set_for_kind(kind: &str) -> ToolSet {
 pub fn schemas_for_job(gate: &Gate, set: &ToolSet) -> Vec<Value> {
     if set.strict {
         let mut tools: Vec<Value> = super::defs::all_defs()
-            .filter(|def| (def.visible)(gate) && set.allows(def.name))
+            .filter(|def| {
+                (def.visible)(gate) && set.allows(def.name) && super::defs::leads_bound(def.name)
+            })
             .map(|def| (def.schema)())
             .collect();
         for tool in crate::session_tools::schemas() {

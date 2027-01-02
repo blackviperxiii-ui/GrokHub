@@ -12,6 +12,18 @@ pub fn sample<T>(
     limit: usize,
     focus: &[String],
 ) -> bool {
+    sample_matching(root, files, limit, focus, &[])
+}
+
+/// [`sample`], keeping the files named in `matching` (best first) after
+/// the focused ones and before the rest.
+pub fn sample_matching<T>(
+    root: &Path,
+    files: &mut Vec<(String, PathBuf, T)>,
+    limit: usize,
+    focus: &[String],
+    matching: &[String],
+) -> bool {
     if files.len() <= limit {
         return false;
     }
@@ -56,6 +68,25 @@ pub fn sample<T>(
                 if selected.len() == limit {
                     break;
                 }
+            }
+        }
+    }
+
+    if !matching.is_empty() && selected.len() < limit {
+        let at: HashMap<&str, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.0.as_str(), i))
+            .collect();
+        for name in matching {
+            if selected.len() == limit {
+                break;
+            }
+            if let Some(&i) = at.get(name.as_str())
+                && !taken[i]
+            {
+                selected.push(i);
+                taken[i] = true;
             }
         }
     }

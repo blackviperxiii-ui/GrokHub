@@ -264,7 +264,7 @@ pub(crate) fn bound_project_chat() -> bool {
     current_session().is_some_and(|s| crate::code_guard::is_project_chat(&s))
 }
 
-fn current_session() -> Option<String> {
+pub(super) fn current_session() -> Option<String> {
     SESSION.with(|cell| cell.borrow().clone())
 }
 
@@ -498,6 +498,7 @@ pub(crate) fn load_for_ask(session: &str, names: &[&str]) -> Vec<Value> {
     let rows = offered_defs(&gate, crate::code_guard::is_chat_only(session));
     names
         .iter()
+        .filter(|name| super::defs::leads_here(session, name))
         .filter_map(|name| rows.iter().find(|def| def.name == *name))
         .map(|def| {
             remember_loaded(session, def.name);
