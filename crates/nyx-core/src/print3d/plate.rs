@@ -293,6 +293,35 @@ pub fn transformed_copy(
     fs::read(output).map_err(|e| e.to_string())
 }
 
+/// The model in `source` under `matrix`, in its own format: a binary STL
+/// for an STL and a 3MF for a 3MF.
+pub(super) fn posed_bytes(source: &Path, matrix: &PlateMatrix) -> Result<Vec<u8>, String> {
+    let is_stl = source
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+    if !is_stl {
+        return transformed_copy(source, matrix, None);
+    }
+    validate_matrix(matrix)?;
+    let mesh = read_stl(source)?;
+    let mut out = vec![0u8; 80];
+    out.extend((mesh.triangles.len() as u32).to_le_bytes());
+    for triangle in &mesh.triangles {
+        out.extend([0u8; 12]);
+        for corner in triangle {
+            for value in apply(matrix, mesh.vertices[*corner]) {
+                let value = value as f32;
+                if !value.is_finite() {
+                    return Err("The transformed model has invalid coordinates.".into());
+                }
+                out.extend(value.to_le_bytes());
+            }
+        }
+        out.extend([0u8; 2]);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

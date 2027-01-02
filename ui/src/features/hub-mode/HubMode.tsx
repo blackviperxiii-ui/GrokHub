@@ -19,6 +19,21 @@ export const SHARE_PLAN =
   "Another smart-home hub is on your network. Devices you add with a code from that hub's app stay in that app too.";
 export const LEAD_PLAN =
   `No other smart-home hub was found on your network. Devices you add here are run by ${PRODUCT_NAME}.`;
+export const HUB_MODE_HELP_NO_MATTER =
+  "Shows the smart-home hubs on your network and lets this PC keep your automations running. Off by default.";
+
+function plan(view: HubModeView): string {
+  const joined = view.defaultOffer === "join";
+  if (view.matterAvailable !== false) return joined ? SHARE_PLAN : LEAD_PLAN;
+  const found = joined
+    ? "Another smart-home hub is on your network."
+    : "No other smart-home hub was found on your network.";
+  const control = view.homeAssistant
+    ? `${PRODUCT_NAME} controls your devices through Home Assistant.`
+    : "Connect Home Assistant to control your devices.";
+  return `${found} Adding devices here isn't available yet. ${control}`;
+}
+
 export const SERVICE_LABEL = "Run as a background service";
 export const SERVICE_HELP =
   "Keeps your home automations running when the app is closed. Unlocking a door, opening the garage and turning off the alarm still need you in the app.";
@@ -105,12 +120,14 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
     ) : null;
   }
 
+  const nearby = view.matterAvailable === false ? "in pairing mode" : "ready to add";
+
   return (
     <div className="hub-mode" role="group" aria-label="Hub mode">
       <Toggle checked={view.enabled} disabled={busy} onChange={(on) => void flip(on)}>
         {HUB_MODE_LABEL}
       </Toggle>
-      <p className="note">{HUB_MODE_HELP}</p>
+      <p className="note">{view.matterAvailable === false ? HUB_MODE_HELP_NO_MATTER : HUB_MODE_HELP}</p>
       {/* Notice stays in Settings whether hub mode is on or off. */}
       <p className="note" role="note">
         {view.notice}
@@ -118,7 +135,7 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
       {view.enabled && (
         <>
           <p className="note" aria-label="What the network check found">
-            {view.defaultOffer === "join" ? SHARE_PLAN : LEAD_PLAN}
+            {plan(view)}
           </p>
           <details className="note">
             <summary>Network details</summary>
@@ -130,8 +147,8 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
             {view.commissionable > 0 && (
               <p>
                 {view.commissionable === 1
-                  ? "1 device nearby is ready to add."
-                  : `${view.commissionable} devices nearby are ready to add.`}
+                  ? `1 device nearby is ${nearby}.`
+                  : `${view.commissionable} devices nearby are ${nearby}.`}
               </p>
             )}
             {view.borderRouters.length > 0 && (

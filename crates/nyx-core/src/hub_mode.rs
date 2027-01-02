@@ -13,6 +13,10 @@ pub const SETTINGS_KEY: &str = "hubMode";
 /// Exact notice shown when hub mode turns on, and kept in Settings.
 pub const HUB_NOTICE: &str = "Hub mode needs this PC on. If the PC sleeps, shuts down or you sign out, your home automations stop, and other apps lose the Matter bridge and the Thread border router that this PC runs. Apple Home, Google Home and Home Assistant keep working on their own.";
 
+/// The same notice while no Matter controller can run, so there is no
+/// Matter bridge to lose.
+pub const HUB_NOTICE_NO_MATTER: &str = "Hub mode needs this PC on. If the PC sleeps, shuts down or you sign out, your home automations stop, and so does any Thread border router that this PC runs. Apple Home, Google Home and Home Assistant keep working on their own.";
+
 /// Default offer when one or more `_matter._tcp` fabrics were found.
 pub const OFFER_JOIN: &str = "join";
 /// Default offer when no fabric was found.

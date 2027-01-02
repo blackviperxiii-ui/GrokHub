@@ -1,0 +1,4 @@
+- Print Lab: Split now cuts a model the way you turned or scaled it in the viewport.
+- Print Lab: the agent's model list no longer shows leftover working files from older splits.
+- Mods: World of Warcraft: Forever installs get the same addon support as other WoW versions.
+- Hub mode: while Matter setup is unavailable, the panel no longer suggests adding devices there and points to Home Assistant.
