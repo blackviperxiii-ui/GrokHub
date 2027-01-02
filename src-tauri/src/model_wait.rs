@@ -216,12 +216,12 @@ pub fn take_resume(chat: &str) -> Option<Resume> {
 }
 
 /// One look: start a wait the router reported, and run a check when due.
-/// `ping` sends one small call to a resting model.
+/// `ping` sends one small call to a resting model; `None` when it sent none.
 pub fn tick(
     config_dir: &Path,
     now: u64,
     since: &str,
-    ping: &mut dyn FnMut(&ModelMeta) -> bool,
+    ping: &mut dyn FnMut(&ModelMeta) -> Option<bool>,
 ) -> Option<Resume> {
     observe(config_dir, now, since);
     let model = due_check(now)?;
@@ -268,10 +268,10 @@ pub fn start_watch(config_dir: std::path::PathBuf, mut told: impl FnMut(&Resume)
         // The keychain is read only when a resting model is pinged.
         let mut bearer: Option<Option<String>> = None;
         let mut ping = |m: &ModelMeta| {
-            bearer
-                .get_or_insert_with(|| crate::oauth::bearer(&crate::oauth::Keychain).ok().flatten())
-                .as_deref()
-                .is_some_and(|b| nyx_agent::route::sources::ping_model(&dir, b, m))
+            let bearer = bearer.get_or_insert_with(|| {
+                crate::oauth::bearer(&crate::oauth::Keychain).ok().flatten()
+            });
+            wait::plan_ping(&dir, bearer.as_deref(), m)
         };
         if let Some(resume) = tick(&config_dir, now, &since_label(now), &mut ping) {
             told(&resume);
