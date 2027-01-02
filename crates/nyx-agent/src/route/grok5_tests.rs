@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use nyx_core::local_facts::routing::Override;
 use nyx_core::model_registry::profile::{write_profile, EffortTiming, ModelProfile, ProbeResult};
 use nyx_core::model_registry::quota::QuotaLedger;
 use nyx_core::model_registry::store::{load_registry, registry_path, save_registry};
@@ -557,4 +558,46 @@ fn casual_chat_stays_on_the_same_local_model_with_grok5_listed() {
     let models: Vec<&str> = after.iter().map(|(m, _)| m.as_str()).collect();
     assert_eq!(models, ["local:small"; 5]);
     assert_eq!(after, before);
+}
+
+#[test]
+fn grok5_is_read_through_its_profile_by_the_catalog_routing_facts() {
+    let mut g5 = row(G5);
+    g5.aliases = vec!["fixture-alias-5".into()];
+    let reg = registry(Credential::ApiKey, vec![row("grok-4.7"), g5], false);
+    let dir = save("g5-facts", &reg);
+    let lane = |id: &str| {
+        let mut c = super::capabilities::derive_caps(&ModelMeta::bare(id));
+        assert!(super::capabilities::apply_seed(id, &mut c), "{id}");
+        (c.reasoning, c.code, c.long_context, c.tools)
+    };
+    let (reason, _, _) = needs();
+    let hard = ask("chat:reason", TaskSize::Medium, 4_000, reason);
+
+    for id in [G5, "fixture-alias-5"] {
+        assert_eq!(lane(id), (97, 84, 87, 92), "{id}");
+        assert!(super::multi_agent_eligible(&hard, id), "{id}");
+    }
+    assert!(super::is_multi_agent("grok-4.20-multi-agent-0309"));
+    let r = choose(&hard, &reg);
+    assert_eq!(r.model, G5, "{:?}", r.rule_ids);
+
+    // Fallback facts never replace the profile's lane or roles.
+    {
+        let _o = Override::set(Some(
+            r#"{"schema":1,"cloud":{"grok-5-beta":{"aliases":["fixture-alias-5"],
+              "seed":{"reasoning":1,"code":1},"multi_agent":true}}}"#,
+        ));
+        for id in [G5, "fixture-alias-5"] {
+            assert_eq!(lane(id), (97, 84, 87, 92), "{id}");
+            assert!(!super::is_multi_agent(id), "{id}");
+        }
+    }
+
+    // The facts decide which profile roles mean several agents.
+    let _o = Override::set(Some(r#"{"schema":1,"multi_agent_roles":["agentic"]}"#));
+    for id in [G5, "fixture-alias-5"] {
+        assert!(!super::multi_agent_eligible(&hard, id), "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
