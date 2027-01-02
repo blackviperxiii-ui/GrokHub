@@ -87,6 +87,61 @@ fn wow_install_and_remove_addon_updates_the_row() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn a_wow_forever_install_gets_the_addon() {
+    let root = temp("wow-forever");
+    let install = root.join("World of Warcraft");
+    let forever = install.join("_forever_");
+    fs::create_dir_all(&forever).expect("flavor");
+    fs::write(forever.join("Wow.exe"), b"").expect("exe");
+    let games = vec![BnetGame {
+        product: "wowf".into(),
+        install,
+        prefix: None,
+    }];
+    let view = wow_view_from(&games, true, None, SystemTime::UNIX_EPOCH);
+    assert_eq!(view.caption, "Forever · Battle.net");
+    assert_eq!(view.flavors[0].flavor, "_forever_");
+    assert_eq!(view.flavors[0].action.as_deref(), Some("Remove addon"));
+    assert!(wow_addon::addon_dir(&forever)
+        .join("NyxAgent.toc")
+        .is_file());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_removed_wow_addon_stays_gone_until_the_next_visit() {
+    let root = temp("wow-remove");
+    let install = wow_install(&root);
+    let classic = install.join("_classic_");
+    fs::create_dir_all(classic.join("WTF")).expect("wtf");
+    let games = vec![BnetGame {
+        product: "wow".into(),
+        install: install.clone(),
+        prefix: None,
+    }];
+    wow_view_from(&games, true, None, SystemTime::UNIX_EPOCH);
+
+    let view = wow_addon_action_in(&games, &install, "_retail_", "remove").expect("remove");
+    assert!(!addon_dir_installed(&install));
+    assert_eq!(view.flavors[0].addon_line, "Nyx Agent addon not installed");
+    assert_eq!(view.flavors[0].action, None);
+    assert_eq!(view.flavors[1].action.as_deref(), Some("Remove addon"));
+    assert!(view
+        .note
+        .starts_with("Removed the Nyx Agent addon from WoW Retail."));
+
+    let view = wow_addon_action_in(&games, &install, "_classic_", "remove").expect("remove");
+    assert!(!addon_dir_installed(&install));
+    assert!(!wow_addon::addon_dir(&classic).exists());
+    assert!(view.flavors.iter().all(|f| f.action.is_none()));
+
+    let next = wow_view_from(&games, true, None, SystemTime::UNIX_EPOCH);
+    assert!(addon_dir_installed(&install));
+    assert_eq!(next.flavors[1].action.as_deref(), Some("Remove addon"));
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn addon_dir_installed(install: &Path) -> bool {
     WowFlavor::Retail
         .dir(install)

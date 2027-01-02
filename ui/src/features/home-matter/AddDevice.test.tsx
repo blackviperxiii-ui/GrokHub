@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AddDevice, JOIN_HINT, MATTER_NOTE, NEW_HINT } from "./AddDevice";
@@ -30,6 +30,15 @@ describe("AddDevice", () => {
       message:
         "This device's fabric table is full, so Nyx Agent cannot join. Remove an unused Matter fabric on the device (Apple Home, Google Home, or another app), then try again.",
     });
+  });
+
+  it("stays hidden when no Matter controller is available", async () => {
+    vi.mocked(api.getHomeMatter).mockResolvedValue({ ...SCAN, available: false });
+    const { container } = render(<AddDevice onNote={vi.fn()} />);
+    expect(container).toBeEmptyDOMElement();
+    await act(async () => {});
+    expect(api.getHomeMatter).toHaveBeenCalled();
+    expect(container).toBeEmptyDOMElement();
   });
 
   it("shows scan findings and join hint", async () => {

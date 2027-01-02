@@ -85,6 +85,7 @@ export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {
       />
     ) : null;
   }
+  if (view.available === false) return null;
 
   return (
     <div className="matter-bridge" role="group" aria-label="Matter bridge">

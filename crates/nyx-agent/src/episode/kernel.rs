@@ -1239,18 +1239,24 @@ impl Run<'_, '_> {
                 reason: MERGE_NOT_HERE.into(),
             };
         }
-        let hard = harness::decide(Step::Tool {
-            name: &call.name,
-            arguments: &call.arguments,
-        });
+        let hard = harness::decide_in_run(
+            Step::Tool {
+                name: &call.name,
+                arguments: &call.arguments,
+            },
+            self.k.gate.attended,
+        );
         if !hard.is_allow() {
             return hard;
         }
         let desk_verdict = if let Some(args) = hinted {
-            let desk = harness::decide(Step::Desk {
-                tool: &call.name,
-                args,
-            });
+            let desk = harness::decide_in_run(
+                Step::Desk {
+                    tool: &call.name,
+                    args,
+                },
+                self.k.gate.attended,
+            );
             if !desk.is_allow() {
                 return desk;
             }

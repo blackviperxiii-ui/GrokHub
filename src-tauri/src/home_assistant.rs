@@ -207,6 +207,11 @@ impl HomeAssistantOps for Host {
         let (settings, token) = self.credentials()?;
         ha::call_service(&settings.base_url, &token, domain, service, entity_id, data)
     }
+
+    fn temperature_unit(&self) -> Result<ha::TemperatureUnit, String> {
+        let (settings, token) = self.credentials()?;
+        ha::temperature_unit(&settings.base_url, &token)
+    }
 }
 
 /// Register or clear the chat host from the current settings + token.

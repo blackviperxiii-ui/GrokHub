@@ -275,6 +275,13 @@ fn should_review(input: &ReviewIn<'_>) -> bool {
     if hard_shell(input.name, input.arguments) {
         return false;
     }
+    let step = crate::harness::Step::Tool {
+        name: input.name,
+        arguments: input.arguments,
+    };
+    if crate::harness::os_refusal(&step).is_some() {
+        return false;
+    }
     !input.policy.is_some_and(|policy| {
         perm::explicit_ask(policy, input.name, input.arguments, input.workspace)
     })

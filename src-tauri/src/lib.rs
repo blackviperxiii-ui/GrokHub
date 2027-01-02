@@ -898,7 +898,7 @@ async fn run_slash(
     .await?
 }
 
-/// `app` reaches this computer's hub for `/sync` and `/inhabit`; a paired
+/// `app` reaches this computer's hub for `/sync`; a paired
 /// browser has none.
 fn run_slash_line(
     state: &ShellState,
@@ -3319,7 +3319,7 @@ fn workspace(state: &ShellState) -> PathBuf {
 
 /// The folder a line typed in `conversation_id` works in: a project chat
 /// session's own, else the app's.
-/// `/sync` and `/inhabit` ask this computer's hub, which a browser can't reach.
+/// `/sync` asks this computer's hub, which a browser can't reach.
 #[cfg(desktop)]
 fn hub_slash(
     config_dir: &Path,
@@ -3343,7 +3343,6 @@ fn hub_slash(
             };
             Ok(slash::Effect::Notice { text })
         }
-        slash::HubSend::Inhabit { .. } => hub_send::check(config_dir, &share, send),
     }
 }
 
