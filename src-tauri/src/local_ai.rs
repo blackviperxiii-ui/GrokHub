@@ -793,6 +793,17 @@ pub fn file_row(path: &Path, bytes: u64, source: &'static str, seen: &[String]) 
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let name = local_discover::ollama_name(path).unwrap_or(name);
+    named_file_row(path, name, bytes, source, seen)
+}
+
+fn named_file_row(
+    path: &Path,
+    name: String,
+    bytes: u64,
+    source: &'static str,
+    seen: &[String],
+) -> FileRow {
     let third_party = !ls::local_models().iter().any(|m| m.owns_file(&name));
     let abliterated = ls::file_is_uncensored(&name);
     let shown = path.display().to_string();
@@ -810,8 +821,14 @@ pub fn file_row(path: &Path, bytes: u64, source: &'static str, seen: &[String]) 
     }
 }
 
-fn file_row_from(f: &FoundModel, seen: &[String]) -> FileRow {
-    let mut r = file_row(&f.path, f.bytes, source_name(f.source), seen);
+pub(crate) fn file_row_from(f: &FoundModel, seen: &[String]) -> FileRow {
+    let source = source_name(f.source);
+    let mut r = if f.source == Source::Ollama {
+        // Ollama's files are named by their hash.
+        named_file_row(&f.path, f.name.clone(), f.bytes, source, seen)
+    } else {
+        file_row(&f.path, f.bytes, source, seen)
+    };
     r.blocked = f
         .blocked
         .as_deref()
@@ -1117,6 +1134,31 @@ pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, 
     )
 }
 
+/// Back to Auto, for a pinned model that is being removed.
+pub(crate) fn clear_pin(config_dir: &Path) -> Result<(), String> {
+    set_preferred_with(config_dir, "", local_sidecar::ensure_preferred, |_| ())
+}
+
+/// Added files the model library deleted. A page read before that may still
+/// list them.
+static DELETED_FILES: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+/// Drop the deleted `file` from the added files.
+pub(crate) fn forget_file(config_dir: &Path, file: &Path) -> Result<(), String> {
+    DELETED_FILES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((config_dir.to_path_buf(), file.to_path_buf()));
+    let _held = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = load(config_dir);
+    let before = config.own_files.len();
+    config.own_files.retain(|f| Path::new(f) != file);
+    if config.own_files.len() == before {
+        return Ok(());
+    }
+    save_locked(config_dir, &config)
+}
+
 fn set_preferred_with<T>(
     config_dir: &Path,
     preferred: &str,
@@ -1364,6 +1406,15 @@ fn note_shown(config_dir: &Path, files: &[String]) {
 /// `page` with the added files the page never saw put back: in the saved
 /// file now, but not in what the page was last shown.
 fn with_files_added_since(config_dir: &Path, mut page: LocalAiConfig) -> LocalAiConfig {
+    let deleted = DELETED_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    page.own_files.retain(|f| {
+        let f = Path::new(f);
+        f.exists()
+            || !deleted
+                .iter()
+                .any(|(dir, gone)| dir == config_dir && gone == f)
+    });
+    drop(deleted);
     let shown = SHOWN_FILES.lock().unwrap_or_else(|e| e.into_inner());
     let Some((_, seen)) = shown.iter().find(|(dir, _)| dir == config_dir) else {
         return page;
@@ -1560,12 +1611,18 @@ fn view_with(
     }
 }
 
-/// "Add a model file": the path must be a `.gguf` that exists.
+/// "Add a model file": the path must be a `.gguf` that exists, or an Ollama
+/// model. Any part of a split model adds its first part.
 pub fn model_file(path: &str, seen: &[String]) -> Result<FileRow, String> {
     let path = PathBuf::from(path.trim());
+    let path = nyx_core::gguf::split_shard_paths(&path)
+        .and_then(|all| all.into_iter().next())
+        .filter(|first| first.is_file())
+        .unwrap_or(path);
     let gguf = path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        || local_discover::is_ollama_model(&path);
     if !gguf {
         return Err("Pick a .gguf model file.".into());
     }
@@ -1583,7 +1640,8 @@ pub fn model_file(path: &str, seen: &[String]) -> Result<FileRow, String> {
             why
         });
     }
-    Ok(file_row(&path, meta.len(), "Model file", seen))
+    let bytes = nyx_core::gguf::model_bytes(&path).max(meta.len());
+    Ok(file_row(&path, bytes, "Model file", seen))
 }
 
 /// The speed test: the model with and without its draft model.
@@ -1619,7 +1677,10 @@ pub const SPEED_TEST_LOCAL_OFF: &str =
 
 /// Saves the page's choices, clamped, and reads the page again.
 pub fn save_view(config_dir: &Path, config: LocalAiConfig) -> Result<LocalAiView, String> {
-    save_view_with(config_dir, config, true, refreshed)
+    save_view_with(config_dir, config, true, refreshed, |dir| {
+        let key = bench_machine_key(&cached_machine(dir));
+        nyx_agent::route::local_bench::switch_if_measured_slow(dir, &key);
+    })
 }
 
 /// [`save_view`] for a crash-card fix: the model then starts again with the
@@ -1687,9 +1748,14 @@ fn save_view_with(
     config: LocalAiConfig,
     watch_model_change: bool,
     refresh: impl FnOnce(&Path) -> LocalAiView,
+    switch_if_slow: impl FnOnce(&Path),
 ) -> Result<LocalAiView, String> {
     let before = watch_model_change.then(|| local_sidecar::find_model(config_dir));
+    let switch_on = config.auto_switch_too_slow && !load(config_dir).auto_switch_too_slow;
     store_page(config_dir, config)?;
+    if switch_on {
+        switch_if_slow(config_dir);
+    }
     // A newly added (or removed) model file loads on the next request, not
     // after a restart.
     if let Some(before) = before
@@ -1740,7 +1806,16 @@ pub(crate) fn save_view_isolated(
     config_dir: &Path,
     config: LocalAiConfig,
 ) -> Result<LocalAiView, String> {
-    save_view_with(config_dir, config, false, view_isolated)
+    save_view_isolated_with(config_dir, config, |_| {})
+}
+
+#[cfg(test)]
+pub(crate) fn save_view_isolated_with(
+    config_dir: &Path,
+    config: LocalAiConfig,
+    switch_if_slow: impl FnOnce(&Path),
+) -> Result<LocalAiView, String> {
+    save_view_with(config_dir, config, false, view_isolated, switch_if_slow)
 }
 
 /// Reset Advanced: the tuning and app lists go back to the defaults; the

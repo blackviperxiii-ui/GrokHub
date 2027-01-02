@@ -289,6 +289,19 @@ export function LocalAi({
     if (!edited) return show(next);
     keepForm(next);
   });
+  const [libraryChanges, setLibraryChanges] = useState(0);
+  useEffect(() => {
+    if (libraryChanges === 0) return;
+    let active = true;
+    void getLocalAi()
+      .then((next) => {
+        if (active) refresh(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [libraryChanges]);
 
   /** Saves a crash-card fix and loads the model again with it. */
   function reloadWith(next: LocalAiConfig, said = "") {
@@ -1234,15 +1247,23 @@ export function LocalAi({
           </p>
           {config.ownFiles.length > 0 && (
             <ul aria-label="Added model files">
-              {config.ownFiles.map((path) => (
-                <li key={path} className="local-model file" aria-label={fileName(path)}>
-                  <span className="local-model-name">{fileName(path)}</span>
-                  <span className="local-model-meta">{path}</span>
-                  <button type="button" className="quiet remove-file" onClick={() => removePath(path)}>
-                    Remove
-                  </button>
-                </li>
-              ))}
+              {config.ownFiles.map((path) => {
+                // Ollama names its files by hash; show the model's name.
+                const known = /^sha256-[0-9a-f]{64}$/i.test(fileName(path))
+                  ? ([...view.picker.onThisPc, ...extraFiles].find((f) => f.path === path) ??
+                    view.modelChoices?.find((c) => c.id === path))
+                  : undefined;
+                const name = known?.name ?? fileName(path);
+                return (
+                  <li key={path} className="local-model file" aria-label={name}>
+                    <span className="local-model-name">{name}</span>
+                    <span className="local-model-meta">{path}</span>
+                    <button type="button" className="quiet remove-file" onClick={() => removePath(path)}>
+                      Remove
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
           {found.length > 0 && (
@@ -1410,7 +1431,10 @@ export function LocalAi({
             {note.text}
           </p>
         )}
-      <ModelLibrary focus={focus} />
+      <ModelLibrary
+        focus={focus}
+        onChanged={() => setLibraryChanges((n) => n + 1)}
+      />
     </section>
   );
 }

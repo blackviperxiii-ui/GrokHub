@@ -110,7 +110,18 @@ fn flush_applied_event() {
     let Some(app) = APP.get() else {
         return;
     };
-    use tauri::Emitter;
+    use tauri::{Emitter, Manager};
+    if kinds.prefs {
+        if let Some(state) = app.try_state::<crate::ShellState>() {
+            match adopt_synced_prefs(&state) {
+                Ok(Some(now)) => {
+                    crate::desktop_nyx::publish(app, &now);
+                }
+                Ok(None) => {}
+                Err(err) => eprintln!("fleet sync: couldn't reload synced settings: {err}"),
+            }
+        }
+    }
     let payload = json!({
         "prefs": kinds.prefs,
         "memory": kinds.memory,
@@ -125,6 +136,27 @@ fn flush_applied_event() {
     }
     if !nyx_core::mesh_sync_pass::catchup_active() {
         CATCHUP_SUPPRESS.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Take the preferences sync wrote to `shell.json` into the live settings,
+/// so the next save keeps them. `None` when there was nothing new.
+fn adopt_synced_prefs(
+    state: &crate::ShellState,
+) -> Result<Option<crate::settings::ShellSettings>, String> {
+    let mut adopted = false;
+    let saved = crate::change_settings(state, |now| {
+        let synced = nyx_core::app_json::adopt_synced_shell_prefs(&state.config_dir);
+        if synced.is_empty() {
+            return Err(String::new());
+        }
+        adopted = true;
+        crate::settings::with_synced(now, synced)
+    });
+    if adopted {
+        saved.map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -391,6 +423,7 @@ fn update_peer_sync_meta(
     };
     let entry = map.entry(hub_id.to_string()).or_default();
     update(entry);
+    nyx_core::mesh_collections::remember_local_device_id(config_dir, &entry.local_device_id);
     let _ = save_sync_cursors(config_dir, &map);
 }
 
@@ -403,7 +436,8 @@ fn remove_peer_sync_meta(config_dir: &Path, hub_id: &str) {
         eprintln!("fleet sync: cursors file unreadable; leaving it untouched");
         return;
     };
-    if map.remove(hub_id).is_some() {
+    if let Some(gone) = map.remove(hub_id) {
+        nyx_core::mesh_collections::remember_local_device_id(config_dir, &gone.local_device_id);
         let _ = save_sync_cursors(config_dir, &map);
     }
     nyx_core::sync_gc::forget_peer(config_dir, hub_id);
@@ -2189,6 +2223,7 @@ pub fn sync_now(
 /// Starts the persistent Fleet reconnect, heartbeat, wake, and network-change
 /// worker. Uses a `Condvar` (no busy loops).
 pub fn start(config_dir: PathBuf, share: Arc<crate::hub_share::HubShare>) {
+    nyx_core::app_json::use_shell_prefs(&config_dir, true);
     start_with_stop(config_dir, share, Arc::new(AtomicBool::new(false)));
 }
 
@@ -2198,6 +2233,7 @@ pub fn start_with_stop(
     share: Arc<crate::hub_share::HubShare>,
     stop: Arc<AtomicBool>,
 ) {
+    nyx_core::app_json::use_shell_prefs(&config_dir, false);
     nyx_core::sync_signal::set_local_write_observer(request_sync_wake);
     nyx_core::sync_signal::set_remote_apply_observer(on_remote_applied);
     std::thread::spawn(move || {
@@ -4623,4 +4659,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A hub serving sync from `hub_cfg`, joined by `peer_cfg` as `me`.
+    fn joined_pair(hub_cfg: &Path, peer_cfg: &Path, me: &str) -> String {
+        let hub_store = open_local_sync_store(hub_cfg).unwrap();
+        open_local_sync_store(peer_cfg).unwrap();
+        let mut st = HubState::empty();
+        st.sharing = true;
+        let code = st.rotate_pair().code;
+        let hub_id = st.device_id.clone();
+        let (port, _) = nyx_hub::serve_background_tls_with_sync(
+            Arc::new(Mutex::new(st)),
+            0,
+            None,
+            nyx_hub::Cert::ephemeral().unwrap(),
+            Arc::new(HubKeyStore::default()),
+            Some(hub_store),
+        )
+        .unwrap();
+        join(
+            peer_cfg,
+            &format!("127.0.0.1:{port}"),
+            &code,
+            (me, "Peer"),
+            10,
+        )
+        .unwrap();
+        hub_id
+    }
+
+    #[test]
+    fn a_joined_computer_keeps_its_id_and_its_own_jobs_after_restart() {
+        use nyx_core::mesh_collections as mesh;
+        let base = temp("joiner-owns");
+        let (hub_cfg, peer_cfg) = (base.join("hub"), base.join("peer"));
+        let me = crate::hub_share::HubShare::on_loopback(&peer_cfg).fleet().0;
+        let hub_id = joined_pair(&hub_cfg, &peer_cfg, &me);
+        let paired = load_sync_cursors(&peer_cfg)[&hub_id]
+            .local_device_id
+            .clone();
+        assert!(!paired.is_empty());
+
+        mesh::set_category(&peer_cfg, mesh::SyncCategory::Routines, true).unwrap();
+        let clock = nyx_core::LocalClock::at_offset(nyx_core::now_ms(), 0);
+        let job = crate::automations::add(&peer_cfg, "every day at 7am summarize my inbox", clock)
+            .unwrap()[0]
+            .id
+            .clone();
+        sync_now(&peer_cfg, &hub_id, &me).unwrap();
+        assert!(mesh::this_device_owns_automation(&peer_cfg, &paired, &job));
+        assert!(peer_cfg.join(mesh::AUTOMATION_OWNERS_FILE).is_file());
+
+        let again = crate::hub_share::HubShare::on_loopback(&peer_cfg).fleet().0;
+        assert_eq!(again, paired);
+        assert!(mesh::local_device_may_run_automation(&peer_cfg, &job));
+
+        remove_peer_sync_meta(&peer_cfg, &hub_id);
+        let after = crate::hub_share::HubShare::on_loopback(&peer_cfg).fleet().0;
+        assert_eq!(after, paired);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_synced_theme_reaches_live_settings_and_survives_a_later_save() {
+        use crate::settings::{self, ShellSettings, Theme};
+        let base = temp("live-theme");
+        let (hub_cfg, peer_cfg) = (base.join("hub"), base.join("peer"));
+        let hub_id = joined_pair(&hub_cfg, &peer_cfg, "d-peer-theme");
+        nyx_core::app_json::use_shell_prefs(&peer_cfg, true);
+        let state = crate::web_command_tests::state_at(&peer_cfg);
+        assert_eq!(adopt_synced_prefs(&state).unwrap(), None);
+
+        let mut chosen = ShellSettings {
+            theme: Theme::Light,
+            show_thinking: false,
+            ..ShellSettings::default()
+        };
+        chosen.behavior.autocomplete = true;
+        chosen.behavior.quiet_start = "22:00".into();
+        chosen.behavior.quiet_end = "07:00".into();
+        settings::save(&hub_cfg, &chosen).unwrap();
+        sync_now(&peer_cfg, &hub_id, "d-peer-theme").unwrap();
+
+        // A save from the stale copy lands before the reload.
+        crate::change_settings(&state, |now| {
+            Ok(ShellSettings {
+                last_chat: "c1".into(),
+                ..now
+            })
+        })
+        .unwrap();
+        assert_eq!(settings::load(&peer_cfg).theme, Theme::Light);
+
+        adopt_synced_prefs(&state)
+            .unwrap()
+            .expect("synced settings");
+        let live = crate::current(&state);
+        assert_eq!(live.theme, Theme::Light);
+        assert!(!live.show_thinking);
+        assert_eq!(live.behavior, chosen.behavior);
+        assert_eq!(live.last_chat, "c1");
+
+        crate::change_settings(&state, |now| Ok(ShellSettings { dnd: true, ..now })).unwrap();
+        let saved = settings::load(&peer_cfg);
+        assert_eq!((saved.theme, saved.dnd), (Theme::Light, true));
+
+        // A change made here afterwards goes back the other way.
+        crate::change_settings(&state, |now| {
+            Ok(ShellSettings {
+                theme: Theme::OledBlack,
+                ..now
+            })
+        })
+        .unwrap();
+        sync_now(&peer_cfg, &hub_id, "d-peer-theme").unwrap();
+        assert_eq!(settings::load(&hub_cfg).theme, Theme::OledBlack);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

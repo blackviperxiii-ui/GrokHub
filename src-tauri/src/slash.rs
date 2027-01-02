@@ -748,6 +748,21 @@ pub fn hits_with(draft: &str, remote: bool, skills: Option<HitsCtx<'_>>) -> Vec<
     out
 }
 
+/// The command a skill runs by: its name, or the hyphenated form the skill
+/// writer stores (`/clip-trimmer`) when the name isn't one command word.
+pub fn skill_command(name: &str) -> String {
+    let plain = format!("/{name}");
+    if command_word(&plain).is_some_and(|word| word.len() == plain.len()) {
+        return plain;
+    }
+    let slug = nyx_core::skill_dir_name(name);
+    if slug.is_empty() {
+        plain
+    } else {
+        format!("/{slug}")
+    }
+}
+
 fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
     let page = crate::skills::load(cx.config_dir, cx.workspace, cx.home);
     for row in &page.rows {
@@ -760,7 +775,7 @@ fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
         if cx.code_session && row.source == crate::skills::Source::Chat {
             continue;
         }
-        let cmd = format!("/{}", row.name);
+        let cmd = skill_command(&row.name);
         let lower = cmd.to_ascii_lowercase();
         if !lower.starts_with(needle) {
             continue;

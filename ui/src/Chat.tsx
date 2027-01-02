@@ -2001,7 +2001,7 @@ function ChatInner({
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const attach = useAttachments(conversationId, { remote });
   const hasProject = !remote && !embedded && Boolean(bound && !bound.missing);
-  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, Boolean(embedded || actionsIn));
+  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, Boolean(embedded || actionsIn), actionsIn);
   const [slashAt, setSlashAt] = useState(0);
   // Escape hides the list until the draft changes.
   const [slashShut, setSlashShut] = useState<string | null>(null);
@@ -4058,6 +4058,7 @@ function ChatInner({
       return;
     }
     slashing.current.delete(line);
+    if (effect.kind === "notice" && /^\s*\/(project|room)\b/i.test(line)) noteProjectBound(targetConv);
     if (openNow.current !== targetConv) return;
     onRan?.();
     setAck((now) => (now === SLASH_RUNNING ? null : now));

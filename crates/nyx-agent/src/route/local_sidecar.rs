@@ -1140,6 +1140,10 @@ fn verify_model_before_launch(model: &Path) -> Result<(), String> {
         && model.is_file()
         && let Err(why) = nyx_core::gguf_scan::scan_file(model)
     {
+        // Ollama's files are only ever read.
+        if nyx_core::local_discover::ollama_blob_path(model) {
+            return Err(why);
+        }
         let root = nyx_core::model_registry::store::models_dir(&nyx_core::paths::config_dir());
         let qroot = if model.starts_with(&root) {
             root.as_path()
@@ -2828,6 +2832,8 @@ fn paths_stamp(config_dir: &Path) -> PathsStamp {
         config_dir.join("bin"),
         nyx_core::rocm_engine::choice_path(config_dir),
         config_dir.join("local_ai.json"),
+        config_dir.join(nyx_core::model_lifecycle::LEDGER_FILE),
+        config_dir.join(TOO_SLOW_FILE),
         config_dir.join("models"),
         config_dir
             .join("models")
@@ -3130,8 +3136,9 @@ pub fn own_files(config_dir: &Path) -> Vec<PathBuf> {
     own_entries(config_dir)
         .into_iter()
         .filter(|p| {
-            p.extension()
+            (p.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                || nyx_core::local_discover::is_ollama_model(p))
                 && p.is_file()
                 && !helper_gguf(p)
                 && whole_split(p)
@@ -3144,6 +3151,15 @@ pub fn own_files(config_dir: &Path) -> Vec<PathBuf> {
 fn whole_split(path: &Path) -> bool {
     nyx_core::gguf::split_shard_paths(path).is_none_or(|all| {
         all.first().is_some_and(|first| first == path) && all.iter().all(|s| s.is_file())
+    })
+}
+
+/// What a model file is called: its Ollama `name:tag`, else its file name.
+pub fn file_label(path: &Path) -> String {
+    nyx_core::local_discover::ollama_name(path).unwrap_or_else(|| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| path.to_string_lossy().into_owned(), str::to_string)
     })
 }
 
@@ -3213,14 +3229,23 @@ pub fn model_choices(config_dir: &Path) -> Vec<ModelChoice> {
         }
         let _ = path;
     }
+    for (old, path) in pin::stand_ins(config_dir) {
+        let (id, name) = match pin::successor_of(config_dir, &old) {
+            Some(next) if next.id == old.id => (old.id, next.name.to_string()),
+            Some(_) => (old.id, old.name),
+            None if preferred_model(config_dir).as_deref() == Some(old.id.as_str()) => {
+                (old.id, old.name)
+            }
+            None => (path.to_string_lossy().into_owned(), old.name),
+        };
+        if seen.insert(id.clone()) {
+            out.push(ModelChoice { id, name });
+        }
+    }
     for path in own_files(config_dir) {
         let id = path.to_string_lossy().into_owned();
         if seen.insert(id.clone()) {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(id.as_str())
-                .to_string();
+            let name = file_label(&path);
             out.push(ModelChoice { id, name });
         }
     }
@@ -3237,13 +3262,7 @@ pub fn preferred_label(config_dir: &Path) -> Option<String> {
         .into_iter()
         .find(|c| c.id == id || Path::new(&c.id) == Path::new(&id))
         .map(|c| c.name)
-        .or_else(|| {
-            Path::new(&id)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-                .or(Some(id))
-        })
+        .or_else(|| Some(file_label(Path::new(&id))))
 }
 
 /// Auto's home model: downloads and added files scored on merit (size,
@@ -3271,13 +3290,19 @@ fn resolve_model_file(config_dir: &Path) -> Option<PathBuf> {
             push_auto_file(&mut files, &mut seen, path, model);
         }
     }
+    // A model waiting for its replacement keeps its place until then.
+    for (old, path) in pin::stand_ins(config_dir) {
+        if let Some(next) = pin::successor_of(config_dir, &old) {
+            push_auto_file(&mut files, &mut seen, path, Some(next));
+        }
+    }
     for path in own_files(config_dir) {
         let model = super::local_swap::catalog_for(&path).filter(|m| m.is_chat());
         push_auto_file(&mut files, &mut seen, path, model);
     }
     let machine = super::local_autoconfig::launch_profile().map(|lp| lp.picker_profile(None));
     if let Some(p) = nyx_core::local_picker::auto_home_for(machine.as_ref(), &files) {
-        return Some(p);
+        return Some(faster_than(config_dir, &p).unwrap_or(p));
     }
     for dir in dirs.into_iter().flatten() {
         if let Some(p) = first_gguf(&dir) {
@@ -3401,7 +3426,62 @@ pub fn keep_loaded() -> bool {
 static AUTO_SWITCH_TOO_SLOW: AtomicBool = AtomicBool::new(false);
 
 pub fn set_auto_switch_too_slow(on: bool) {
-    AUTO_SWITCH_TOO_SLOW.store(on, Ordering::SeqCst);
+    if AUTO_SWITCH_TOO_SLOW.swap(on, Ordering::SeqCst) != on {
+        clear_paths_cache();
+    }
+}
+
+/// The switch [`maybe_auto_switch_too_slow`] made, under the config folder.
+const TOO_SLOW_FILE: &str = "local/too_slow_switch.json";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct TooSlowSwitch {
+    from: String,
+    to: String,
+}
+
+/// The downloaded file of catalog model `m`.
+fn downloaded_file(config_dir: &Path, m: &LocalModel) -> Option<(PathBuf, PathBuf)> {
+    [
+        user_models_dir_for(config_dir),
+        Some(config_dir.join("models")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|dir| nyx_core::model_download::complete(dir, m))
+    .map(|dir| {
+        let file = nyx_core::model_download::final_path(&dir, m);
+        (dir, file)
+    })
+}
+
+fn catalog_rank(m: &LocalModel) -> Option<usize> {
+    nyx_core::local_setup::local_models()
+        .iter()
+        .position(|x| x.id == m.id)
+}
+
+/// The model the remembered switch moved to, while both are downloaded.
+fn remembered_switch(config_dir: &Path) -> Option<(&'static LocalModel, PathBuf)> {
+    let text = std::fs::read_to_string(config_dir.join(TOO_SLOW_FILE)).ok()?;
+    let switch: TooSlowSwitch = serde_json::from_str(&text).ok()?;
+    let from = nyx_core::local_setup::model_by_id(&switch.from)?;
+    let to = nyx_core::local_setup::model_by_id(&switch.to)?;
+    downloaded_file(config_dir, from)?;
+    let (_, file) = downloaded_file(config_dir, to)?;
+    Some((to, file))
+}
+
+/// The smaller model to use in place of Auto's `home`, while the setting is
+/// on and both models of the remembered switch are still downloaded.
+fn faster_than(config_dir: &Path, home: &Path) -> Option<PathBuf> {
+    if !auto_switch_too_slow() {
+        return None;
+    }
+    let (to, file) = remembered_switch(config_dir)?;
+    // Never trade up: Auto may already have picked something smaller.
+    let home = autoconfig::catalog_model_for(home)?;
+    (catalog_rank(home)? < catalog_rank(to)?).then_some(file)
 }
 
 pub fn auto_switch_too_slow() -> bool {
@@ -3426,42 +3506,46 @@ pub(crate) fn log_first_load_bench(
 }
 
 /// When `auto_switch_too_slow` is enabled and measured decode speed is below
-/// 2.0 tok/s, activate the next smaller downloaded catalog model so subsequent
-/// turns run faster.
+/// 2.0 tok/s, move Auto to the next smaller downloaded catalog model so
+/// subsequent turns run faster. A pinned model stays.
 pub fn maybe_auto_switch_too_slow(
     config_dir: &Path,
     current_model: &Path,
     decode_tok_s: f64,
 ) -> Option<&'static nyx_core::local_setup::LocalModel> {
-    if !should_auto_switch_too_slow(auto_switch_too_slow(), decode_tok_s) {
+    if !should_auto_switch_too_slow(auto_switch_too_slow(), decode_tok_s) || home_forced(config_dir)
+    {
         return None;
     }
     let current = autoconfig::catalog_model_for(current_model)?;
     let mut cursor = current;
     while let Some(smaller) = autoconfig::next_smaller(cursor.id) {
-        for dir in [
-            user_models_dir_for(config_dir),
-            Some(config_dir.join("models")),
-        ]
-        .into_iter()
-        .flatten()
+        if let Some((dir, _)) = downloaded_file(config_dir, smaller)
+            && nyx_core::model_download::activate(&dir, smaller).is_ok()
         {
-            if nyx_core::model_download::complete(&dir, smaller)
-                && nyx_core::model_download::activate(&dir, smaller).is_ok()
-            {
-                clear_paths_cache();
-                health::log_to(
-                    config_dir,
-                    "auto_switch_too_slow",
-                    Some(&format!(
-                        "{} ({decode_tok_s:.2} tok/s < 2.0) -> {}",
-                        current.name, smaller.name
-                    )),
-                    None,
-                );
-                stop_global();
-                return Some(smaller);
+            let smaller_kept = remembered_switch(config_dir)
+                .is_some_and(|(kept, _)| catalog_rank(kept) > catalog_rank(smaller));
+            if !smaller_kept {
+                let switch = TooSlowSwitch {
+                    from: current.id.into(),
+                    to: smaller.id.into(),
+                };
+                let text = serde_json::to_string(&switch).ok()?;
+                let file = config_dir.join(TOO_SLOW_FILE);
+                nyx_core::pulse_writer::write_atomic(&file, &text).ok()?;
             }
+            clear_paths_cache();
+            health::log_to(
+                config_dir,
+                "auto_switch_too_slow",
+                Some(&format!(
+                    "{} ({decode_tok_s:.2} tok/s < 2.0) -> {}",
+                    current.name, smaller.name
+                )),
+                None,
+            );
+            stop_global();
+            return Some(smaller);
         }
         cursor = smaller;
     }
@@ -6663,6 +6747,10 @@ pub mod fake_server {
 #[cfg(test)]
 #[path = "local_sidecar_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "local_select_tests.rs"]
+mod select_tests;
 
 #[cfg(test)]
 #[path = "local_sidecar_pin_tests.rs"]

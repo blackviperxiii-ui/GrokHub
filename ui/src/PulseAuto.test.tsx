@@ -112,6 +112,30 @@ describe("PulseAuto", () => {
     ).toHaveAttribute("aria-checked", "true");
   });
 
+  it("turns the watchers on and leaves out fixes this computer can't run", async () => {
+    const label = "Watch for things worth a heads-up";
+    const note = "Read only. Posts a Pulse card about low disk space.";
+    const withWatchers = (on: boolean): Shape => ({
+      ...shape(false, false),
+      fixes: [],
+      watchers: { id: "nudgeWatchers", label, note, on },
+    });
+    api.getPulseAuto.mockResolvedValue(withWatchers(false));
+    api.setPulseAutoFix.mockResolvedValue(withWatchers(true));
+    render(<PulseAuto />);
+    const watchers = await screen.findByRole("switch", { name: label });
+    expect(watchers).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("heading", { name: "Watchers" })).toBeVisible();
+    expect(screen.getByText(note)).toBeVisible();
+    expect(screen.queryByText(AUTO_FIXES_HELP)).toBeNull();
+    await userEvent.click(watchers);
+    expect(api.setPulseAutoFix).toHaveBeenCalledWith("nudgeWatchers", true);
+    expect(await screen.findByRole("switch", { name: label })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+  });
+
   it("says why a save failed and keeps the switch as it was", async () => {
     api.getPulseAuto.mockResolvedValue(shape(false, false));
     api.setPulseAutoFix.mockRejectedValue("app.json is busy. Try again.");

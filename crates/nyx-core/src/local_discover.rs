@@ -73,7 +73,12 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
                 continue;
             }
             walk(&path, depth + 1, out);
-        } else if kind.is_file() && is_model_gguf(&path) {
+        } else if kind.is_file()
+            && is_model_gguf(&path)
+            // A split model loads from its first part.
+            && crate::gguf::split_shard_paths(&path)
+                .is_none_or(|all| all.first() == Some(&path))
+        {
             out.push(path);
         }
     }
@@ -118,7 +123,8 @@ fn projector_beside(model: &Path, source: Source) -> bool {
 }
 
 fn found(root: &Path, path: PathBuf, source: Source) -> Option<FoundModel> {
-    let bytes = fs::metadata(&path).ok()?.len();
+    fs::metadata(&path).ok()?;
+    let bytes = crate::gguf::model_bytes(&path);
     let name = path
         .strip_prefix(root)
         .ok()
@@ -139,10 +145,17 @@ fn found(root: &Path, path: PathBuf, source: Source) -> Option<FoundModel> {
 
 /// One model file the user added, wherever it is.
 pub fn added_file(path: &Path) -> Option<FoundModel> {
-    found(path.parent()?, path.to_path_buf(), Source::Folder)
+    let mut model = found(path.parent()?, path.to_path_buf(), Source::Folder)?;
+    if let Some(name) = ollama_name(path) {
+        model.name = name;
+        model.source = Source::Ollama;
+        model.sha256 = blob_digest(path).map(str::to_ascii_lowercase);
+    }
+    Some(model)
 }
 
-/// Every model GGUF under `roots`, named by its path under the root.
+/// Every model GGUF under `roots`, named by its path under the root. A
+/// split model is listed once, by its first part, with its whole size.
 pub fn scan_folders(roots: &[PathBuf], source: Source) -> Vec<FoundModel> {
     let mut out = Vec::new();
     for root in roots {
@@ -165,6 +178,84 @@ fn has_vision(path: &Path) -> bool {
     })
 }
 
+/// The manifest at `m` under `root`: the model's `name:tag`, its blob's
+/// SHA-256 and the manifest's layers.
+fn manifest(root: &Path, m: &Path) -> Option<(String, String, Vec<serde_json::Value>)> {
+    let rel = m.strip_prefix(root.join("manifests")).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let [_, ns, name, tag] = &parts[..] else {
+        return None;
+    };
+    let mut json: serde_json::Value = serde_json::from_str(&fs::read_to_string(m).ok()?).ok()?;
+    let serde_json::Value::Array(layers) = json.get_mut("layers")?.take() else {
+        return None;
+    };
+    let digest = layers
+        .iter()
+        .find(|l| layer_is(l, "application/vnd.ollama.image.model"))?
+        .get("digest")?
+        .as_str()?;
+    let hex = digest.strip_prefix("sha256:")?;
+    if !is_digest(hex) {
+        return None;
+    }
+    let name = if ns == "library" {
+        format!("{name}:{tag}")
+    } else {
+        format!("{ns}/{name}:{tag}")
+    };
+    Some((name, hex.to_ascii_lowercase(), layers))
+}
+
+fn layer_is(layer: &serde_json::Value, kind: &str) -> bool {
+    layer.get("mediaType").and_then(|t| t.as_str()) == Some(kind)
+}
+
+fn is_digest(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The SHA-256 in an Ollama blob's path (`…/blobs/sha256-<64 hex>`).
+fn blob_digest(path: &Path) -> Option<&str> {
+    if path.parent()?.file_name()? != "blobs" {
+        return None;
+    }
+    path.file_name()?
+        .to_str()?
+        .strip_prefix("sha256-")
+        .filter(|hex| is_digest(hex))
+}
+
+/// `path` is named like an Ollama blob, whether or not it is there.
+pub fn ollama_blob_path(path: &Path) -> bool {
+    blob_digest(path).is_some()
+}
+
+/// `path` is an Ollama blob that holds a GGUF model.
+pub fn is_ollama_model(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    ollama_blob_path(path)
+        && fs::File::open(path).is_ok_and(|mut f| f.read_exact(&mut magic).is_ok())
+        && &magic == b"GGUF"
+}
+
+/// The `name:tag` Ollama knows the blob at `path` by.
+pub fn ollama_name(path: &Path) -> Option<String> {
+    let hex = blob_digest(path)?.to_ascii_lowercase();
+    let root = path.parent()?.parent()?;
+    let mut manifests = Vec::new();
+    walk_all(&root.join("manifests"), 0, &mut manifests);
+    manifests
+        .iter()
+        .filter_map(|m| manifest(root, m))
+        .find(|(_, digest, _)| *digest == hex)
+        .map(|(name, ..)| name)
+}
+
 /// Ollama models: each manifest under `manifests/<registry>/<namespace>/<name>/<tag>`
 /// points at its weights blob (`application/vnd.ollama.image.model`).
 pub fn scan_ollama(root: &Path) -> Vec<FoundModel> {
@@ -173,42 +264,14 @@ pub fn scan_ollama(root: &Path) -> Vec<FoundModel> {
     manifests
         .into_iter()
         .filter_map(|m| {
-            let rel = m.strip_prefix(root.join("manifests")).ok()?;
-            let parts: Vec<String> = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect();
-            let [_, ns, name, tag] = &parts[..] else {
-                return None;
-            };
-            let json: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(&m).ok()?).ok()?;
-            let layers = json.get("layers")?.as_array()?;
-            let digest = layers
-                .iter()
-                .find(|l| {
-                    l.get("mediaType").and_then(|t| t.as_str())
-                        == Some("application/vnd.ollama.image.model")
-                })?
-                .get("digest")?
-                .as_str()?;
-            let hex = digest.strip_prefix("sha256:")?;
-            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            let hex = hex.to_ascii_lowercase();
+            let (name, hex, layers) = manifest(root, &m)?;
             let path = root.join("blobs").join(format!("sha256-{hex}"));
             let bytes = fs::metadata(&path).ok()?.len();
-            let name = if ns == "library" {
-                format!("{name}:{tag}")
-            } else {
-                format!("{ns}/{name}:{tag}")
-            };
             let blocked = crate::gguf_scan::scan_file(&path).err();
-            let vision = layers.iter().any(|l| {
-                l.get("mediaType").and_then(|t| t.as_str())
-                    == Some("application/vnd.ollama.image.projector")
-            }) || has_vision(&path);
+            let vision = layers
+                .iter()
+                .any(|l| layer_is(l, "application/vnd.ollama.image.projector"))
+                || has_vision(&path);
             Some(FoundModel {
                 name,
                 path,
@@ -496,5 +559,54 @@ mod tests {
             Some("Blocked: 28 bytes sit after the last tensor.")
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_split_model_is_listed_once_with_its_whole_size() {
+        let dir = tmp("split");
+        put(&dir.join("big-00001-of-00002.gguf"), &[0; 30]);
+        put(&dir.join("big-00002-of-00002.gguf"), &[0; 12]);
+        put(&dir.join("small.gguf"), &[0; 5]);
+        let got: Vec<(String, u64)> = scan_folders(std::slice::from_ref(&dir), Source::Folder)
+            .into_iter()
+            .map(|m| (m.name, m.bytes))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("big-00001-of-00002.gguf".to_string(), 42),
+                ("small.gguf".to_string(), 5)
+            ]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_ollama_blob_is_a_model_known_by_its_name() {
+        let root = tmp("blob");
+        let hex = "d".repeat(64);
+        let blob = root.join(format!("blobs/sha256-{hex}"));
+        put(&blob, &tiny_gguf("llama"));
+        put(
+            &root.join("manifests/registry.ollama.ai/library/llama3/8b"),
+            format!(
+                r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{hex}"}}]}}"#
+            )
+            .as_bytes(),
+        );
+        assert!(is_ollama_model(&blob));
+        assert_eq!(ollama_name(&blob).as_deref(), Some("llama3:8b"));
+        let added = added_file(&blob).unwrap();
+        assert_eq!(added.name, "llama3:8b");
+        assert_eq!(added.source, Source::Ollama);
+
+        let text = root.join(format!("blobs/sha256-{}", "e".repeat(64)));
+        put(&text, b"not a model");
+        assert!(!is_ollama_model(&text));
+        assert_eq!(ollama_name(&text), None);
+        let elsewhere = root.join(format!("other/sha256-{hex}"));
+        put(&elsewhere, &tiny_gguf("llama"));
+        assert!(!is_ollama_model(&elsewhere));
+        let _ = fs::remove_dir_all(root);
     }
 }
