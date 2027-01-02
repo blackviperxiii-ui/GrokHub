@@ -358,6 +358,250 @@ describe("PlateQueue", () => {
     expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
   });
 
+  it("keeps observing telemetry, records print completion, and fires cool-down alerts when queueListSlicedFiles rejects", async () => {
+    const user = userEvent.setup();
+    const initialQueue = makeQueue({
+      phase: "printing",
+      statusLine: "Printing lid. Next up: base.",
+      awaitingCooldown: false,
+      bedCooled: false,
+      cooledAtTempC: null,
+      items: [{ ...ITEM_1, state: "printing" }, ITEM_2],
+      nextItemId: "p2",
+    });
+    let currentQueue = initialQueue;
+    let finishedRecorded = false;
+    const cooldownAlerts: Array<{ printer: string; itemId: string; bedTempC: number }> = [];
+
+    vi.mocked(queueApi.queueList).mockResolvedValue({
+      cooldown: { enabled: true, thresholdC: 30 },
+      queues: [initialQueue],
+    });
+    vi.mocked(queueApi.queueListSlicedFiles).mockRejectedValue(new Error("models unavailable"));
+    vi.mocked(queueApi.queueObserve).mockImplementation(async (printer, sample) => {
+      if (sample.state === "complete" && currentQueue.items[0]?.state === "printing") {
+        finishedRecorded = true;
+        currentQueue = makeQueue({
+          phase: "finished_cooling",
+          statusLine: "Print finished — waiting for bed to cool to 30 °C.",
+          bedTempC: sample.bedTempC,
+          awaitingCooldown: true,
+          bedCooled: false,
+          cooledAtTempC: null,
+          items: [
+            { ...ITEM_1, state: "done" },
+            { ...ITEM_2, state: "waiting_for_you" },
+          ],
+          nextItemId: "p2",
+        });
+      } else if (
+        sample.state === "idle" &&
+        currentQueue.awaitingCooldown &&
+        sample.bedTempC !== null &&
+        sample.bedTempC <= 30
+      ) {
+        cooldownAlerts.push({ printer, itemId: "p2", bedTempC: sample.bedTempC });
+        currentQueue = makeQueue({
+          phase: "ready_for_next_plate",
+          statusLine: "Bed cooled to 29 °C, ready for the next plate",
+          bedTempC: sample.bedTempC,
+          awaitingCooldown: false,
+          bedCooled: true,
+          cooledAtTempC: sample.bedTempC,
+          items: [
+            { ...ITEM_1, state: "done" },
+            { ...ITEM_2, state: "waiting_for_you" },
+          ],
+          nextItemId: "p2",
+        });
+      }
+      return currentQueue;
+    });
+
+    const { rerender } = render(
+      <PlateQueue
+        printer="Workshop"
+        telemetry={{
+          ...IDLE_TELEMETRY,
+          state: "printing",
+          file: "lid.gcode.3mf",
+          bed: { now: 60, target: 60 },
+        }}
+        onOpenSlicer={() => {}}
+      />,
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't load the print queue.");
+    expect(alert).toHaveTextContent("models unavailable");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+    expect(screen.queryByText(/Queue is empty/i)).toBeNull();
+
+    await waitFor(() =>
+      expect(queueApi.queueObserve).toHaveBeenCalledWith("Workshop", {
+        reachable: true,
+        state: "printing",
+        bedTempC: 60,
+        file: "lid.gcode.3mf",
+        message: null,
+      }),
+    );
+
+    rerender(
+      <PlateQueue
+        printer="Workshop"
+        telemetry={{
+          ...IDLE_TELEMETRY,
+          state: "complete",
+          file: "lid.gcode.3mf",
+          bed: { now: 55, target: 0 },
+        }}
+        onOpenSlicer={() => {}}
+      />,
+    );
+
+    await waitFor(() => expect(queueApi.queueObserve).toHaveBeenCalledTimes(2));
+    expect(finishedRecorded).toBe(true);
+    expect(cooldownAlerts).toHaveLength(0);
+
+    rerender(
+      <PlateQueue
+        printer="Workshop"
+        telemetry={{
+          ...IDLE_TELEMETRY,
+          state: "idle",
+          file: null,
+          bed: { now: 29, target: 0 },
+        }}
+        onOpenSlicer={() => {}}
+      />,
+    );
+
+    await waitFor(() => expect(queueApi.queueObserve).toHaveBeenCalledTimes(3));
+    expect(cooldownAlerts).toEqual([{ printer: "Workshop", itemId: "p2", bedTempC: 29 }]);
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't load the print queue.");
+    expect(screen.getByRole("alert")).toHaveTextContent("models unavailable");
+
+    vi.mocked(queueApi.queueList).mockResolvedValueOnce({
+      cooldown: { enabled: true, thresholdC: 30 },
+      queues: [currentQueue],
+    });
+    vi.mocked(queueApi.queueListSlicedFiles).mockResolvedValueOnce([
+      { name: "tray.gcode.3mf", format: "3mf", modified: 10 },
+    ]);
+
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Bed cooled to 29 °C, ready for the next plate")).toBeVisible();
+    expect(screen.getByText("Done")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("tracks telemetry transitions and renders the picker normally when all loads succeed", async () => {
+    const initialQueue = makeQueue({
+      phase: "printing",
+      statusLine: "Printing lid. Next up: base.",
+      awaitingCooldown: false,
+      bedCooled: false,
+      cooledAtTempC: null,
+      items: [{ ...ITEM_1, state: "printing" }, ITEM_2],
+      nextItemId: "p2",
+    });
+    let currentQueue = initialQueue;
+
+    vi.mocked(queueApi.queueList).mockResolvedValue({
+      cooldown: { enabled: true, thresholdC: 30 },
+      queues: [initialQueue],
+    });
+    vi.mocked(queueApi.queueListSlicedFiles).mockResolvedValue([
+      { name: "tray.gcode.3mf", format: "3mf", modified: 10 },
+    ]);
+    vi.mocked(queueApi.queueObserve).mockImplementation(async (_printer, sample) => {
+      if (sample.state === "complete" && currentQueue.items[0]?.state === "printing") {
+        currentQueue = makeQueue({
+          phase: "finished_cooling",
+          statusLine: "Print finished — waiting for bed to cool to 30 °C.",
+          bedTempC: sample.bedTempC,
+          awaitingCooldown: true,
+          bedCooled: false,
+          cooledAtTempC: null,
+          items: [
+            { ...ITEM_1, state: "done" },
+            { ...ITEM_2, state: "waiting_for_you" },
+          ],
+          nextItemId: "p2",
+        });
+      } else if (
+        sample.state === "idle" &&
+        currentQueue.awaitingCooldown &&
+        sample.bedTempC !== null &&
+        sample.bedTempC <= 30
+      ) {
+        currentQueue = makeQueue({
+          phase: "ready_for_next_plate",
+          statusLine: "Bed cooled to 29 °C, ready for the next plate",
+          bedTempC: sample.bedTempC,
+          awaitingCooldown: false,
+          bedCooled: true,
+          cooledAtTempC: sample.bedTempC,
+          items: [
+            { ...ITEM_1, state: "done" },
+            { ...ITEM_2, state: "waiting_for_you" },
+          ],
+          nextItemId: "p2",
+        });
+      }
+      return currentQueue;
+    });
+
+    const { rerender } = render(
+      <PlateQueue
+        printer="Workshop"
+        telemetry={{
+          ...IDLE_TELEMETRY,
+          state: "printing",
+          file: "lid.gcode.3mf",
+          bed: { now: 60, target: 60 },
+        }}
+        onOpenSlicer={() => {}}
+      />,
+    );
+
+    expect(await screen.findByRole("option", { name: "tray.gcode.3mf" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    await waitFor(() => expect(queueApi.queueObserve).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <PlateQueue
+        printer="Workshop"
+        telemetry={{
+          ...IDLE_TELEMETRY,
+          state: "complete",
+          file: "lid.gcode.3mf",
+          bed: { now: 55, target: 0 },
+        }}
+        onOpenSlicer={() => {}}
+      />,
+    );
+    await waitFor(() => expect(queueApi.queueObserve).toHaveBeenCalledTimes(2));
+
+    rerender(
+      <PlateQueue
+        printer="Workshop"
+        telemetry={{
+          ...IDLE_TELEMETRY,
+          state: "idle",
+          file: null,
+          bed: { now: 29, target: 0 },
+        }}
+        onOpenSlicer={() => {}}
+      />,
+    );
+    await waitFor(() => expect(queueApi.queueObserve).toHaveBeenCalledTimes(3));
+    expect(await screen.findByText("Done")).toBeVisible();
+    expect(screen.getByText("Bed cooled to 29 °C, ready for the next plate")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("shows real load errors in a paired browser and stays silent only for unpaired NOT_PAIRED", async () => {
     vi.mocked(transport.inShell).mockReturnValue(false);
     vi.mocked(transport.paired).mockReturnValue(true);

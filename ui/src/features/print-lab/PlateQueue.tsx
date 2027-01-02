@@ -41,6 +41,7 @@ interface LoadState {
   status: LoadStatus;
   forPrinter: string;
   errorDetail: string | null;
+  queueReady: boolean;
 }
 
 type RowAction = "review" | "move-up" | "move-down" | "skip" | "remove";
@@ -136,6 +137,7 @@ export function PlateQueue({
     status: "loading",
     forPrinter: printer,
     errorDetail: null,
+    queueReady: false,
   }));
   const [reloadNonce, setReloadNonce] = useState(0);
   const [cooldown, setCooldown] = useState<CooldownPrefs>({ enabled: false, thresholdC: null });
@@ -164,20 +166,103 @@ export function PlateQueue({
 
   const effectiveStatus: LoadStatus =
     loadState.forPrinter === printer ? loadState.status : "loading";
+  const canObserve = loadState.forPrinter === printer && loadState.queueReady;
 
   useEffect(() => {
     let live = true;
     const seq = ++loadSeqRef.current;
     const targetPrinter = printer;
-    void Promise.all([queueList(), queueListSlicedFiles()]).then(
-      ([snapshot, models]) => {
-        if (!live || seq !== loadSeqRef.current) return;
-        if (lastLoadedPrinterRef.current !== null && lastLoadedPrinterRef.current !== targetPrinter) {
-          setUndoItem(null);
-          setCard(null);
-          setActionError(null);
+    let queueSettled = false;
+    let queueOk = false;
+    let queueErr: unknown = null;
+    let modelsSettled = false;
+    let modelsOk = false;
+    let modelsErr: unknown = null;
+    let printerResetDone = false;
+
+    const resetIfPrinterChanged = () => {
+      if (printerResetDone) return;
+      printerResetDone = true;
+      if (lastLoadedPrinterRef.current !== null && lastLoadedPrinterRef.current !== targetPrinter) {
+        setUndoItem(null);
+        setCard(null);
+        setActionError(null);
+      }
+      lastLoadedPrinterRef.current = targetPrinter;
+    };
+
+    const reconcileLoadState = () => {
+      if (queueSettled && !queueOk) {
+        if (isUnpairedBrowserError(queueErr)) {
+          setQueue(emptyQueue(targetPrinter));
+          setFiles([]);
+          setPickedFile("");
+          setLoadState({
+            status: "unavailable",
+            forPrinter: targetPrinter,
+            errorDetail: null,
+            queueReady: false,
+          });
+        } else {
+          setLoadState({
+            status: "error",
+            forPrinter: targetPrinter,
+            errorDetail: errorText(queueErr),
+            queueReady: false,
+          });
         }
-        lastLoadedPrinterRef.current = targetPrinter;
+        return;
+      }
+      if (!queueSettled) return;
+      if (!modelsSettled) {
+        setLoadState((prev) =>
+          prev.forPrinter === targetPrinter && (prev.status === "ready" || prev.status === "error")
+            ? prev.queueReady
+              ? prev
+              : { ...prev, queueReady: true }
+            : {
+                status: "loading",
+                forPrinter: targetPrinter,
+                errorDetail: null,
+                queueReady: true,
+              },
+        );
+        return;
+      }
+      if (modelsOk) {
+        setLoadState({
+          status: "ready",
+          forPrinter: targetPrinter,
+          errorDetail: null,
+          queueReady: true,
+        });
+        return;
+      }
+      if (isUnpairedBrowserError(modelsErr)) {
+        setFiles([]);
+        setPickedFile("");
+        setLoadState({
+          status: "unavailable",
+          forPrinter: targetPrinter,
+          errorDetail: null,
+          queueReady: false,
+        });
+      } else {
+        setLoadState({
+          status: "error",
+          forPrinter: targetPrinter,
+          errorDetail: errorText(modelsErr),
+          queueReady: true,
+        });
+      }
+    };
+
+    void queueList().then(
+      (snapshot) => {
+        if (!live || seq !== loadSeqRef.current) return;
+        resetIfPrinterChanged();
+        queueSettled = true;
+        queueOk = true;
         const found = snapshot.queues.find(
           (q) => q.printer.toLowerCase() === targetPrinter.toLowerCase(),
         );
@@ -188,33 +273,39 @@ export function PlateQueue({
             ? String(Math.round(snapshot.cooldown.thresholdC))
             : "",
         );
-        const sliced = readyToPrint(models);
-        setFiles(sliced);
-        setPickedFile((prev) => (prev && sliced.includes(prev) ? prev : (sliced[0] ?? "")));
-        setLoadState({ status: "ready", forPrinter: targetPrinter, errorDetail: null });
+        reconcileLoadState();
       },
       (err) => {
         if (!live || seq !== loadSeqRef.current) return;
-        if (lastLoadedPrinterRef.current !== null && lastLoadedPrinterRef.current !== targetPrinter) {
-          setUndoItem(null);
-          setCard(null);
-          setActionError(null);
-        }
-        lastLoadedPrinterRef.current = targetPrinter;
-        if (isUnpairedBrowserError(err)) {
-          setQueue(emptyQueue(targetPrinter));
-          setFiles([]);
-          setPickedFile("");
-          setLoadState({ status: "unavailable", forPrinter: targetPrinter, errorDetail: null });
-        } else {
-          setLoadState({
-            status: "error",
-            forPrinter: targetPrinter,
-            errorDetail: errorText(err),
-          });
-        }
+        resetIfPrinterChanged();
+        queueSettled = true;
+        queueOk = false;
+        queueErr = err;
+        reconcileLoadState();
       },
     );
+
+    void queueListSlicedFiles().then(
+      (models) => {
+        if (!live || seq !== loadSeqRef.current) return;
+        if (queueSettled && !queueOk) return;
+        modelsSettled = true;
+        modelsOk = true;
+        const sliced = readyToPrint(models);
+        setFiles(sliced);
+        setPickedFile((prev) => (prev && sliced.includes(prev) ? prev : (sliced[0] ?? "")));
+        reconcileLoadState();
+      },
+      (err) => {
+        if (!live || seq !== loadSeqRef.current) return;
+        if (queueSettled && !queueOk) return;
+        modelsSettled = true;
+        modelsOk = false;
+        modelsErr = err;
+        reconcileLoadState();
+      },
+    );
+
     return () => {
       live = false;
     };
@@ -227,7 +318,7 @@ export function PlateQueue({
   const teleMessage = telemetry?.message ?? null;
 
   useEffect(() => {
-    if (effectiveStatus !== "ready" || reachable === null) return;
+    if (!canObserve || reachable === null) return;
     const key = JSON.stringify([printer, reachable, teleState, bedNow, teleFile, teleMessage]);
     if (lastObservedKeyRef.current === key) return;
     lastObservedKeyRef.current = key;
@@ -249,7 +340,7 @@ export function PlateQueue({
     return () => {
       live = false;
     };
-  }, [effectiveStatus, printer, reachable, teleState, bedNow, teleFile, teleMessage]);
+  }, [canObserve, printer, reachable, teleState, bedNow, teleFile, teleMessage]);
 
   const openCard = card;
   useEffect(() => {
@@ -306,7 +397,12 @@ export function PlateQueue({
   const printerBusy = isPrinterBusy(telemetry?.state);
 
   function handleRetry() {
-    setLoadState({ status: "loading", forPrinter: printer, errorDetail: null });
+    setLoadState((prev) => ({
+      status: "loading",
+      forPrinter: printer,
+      errorDetail: null,
+      queueReady: prev.forPrinter === printer ? prev.queueReady : false,
+    }));
     setActionError(null);
     setReloadNonce((n) => n + 1);
   }
