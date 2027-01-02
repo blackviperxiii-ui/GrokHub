@@ -312,7 +312,19 @@ impl HttpLocalRuntime {
         } else {
             Some(chosen.rung.to_string())
         };
+        // The same order `profile` reads the ids in.
+        let loaded = (caps.model_path.is_none() && self.busy.is_some())
+            .then(super::local_sidecar::loaded)
+            .flatten()
+            .map(|l| l.model.to_string_lossy().into_owned());
+        let ids = match (&caps.model_path, &loaded) {
+            (Some(_), _) => vec![self.model.as_str()],
+            (None, Some(path)) => vec![path.as_str()],
+            (None, None) => vec![self.model.as_str(), req.model.as_str()],
+        };
+        let shape = lp::Shape::of(caps, profile, &ids);
         Execution {
+            shape,
             control,
             sampling,
             retry_sampling,
@@ -1170,7 +1182,7 @@ impl LocalRuntime for HttpLocalRuntime {
         if let Some(sampling) = &run.sampling {
             super::local_repeat::apply_family_sampling(&mut body, sampling);
         }
-        let prepared = lp::prepare(
+        let prepared = lp::prepare_shaped(
             &mut body,
             &caps,
             lp::RequestInfo {
@@ -1180,6 +1192,7 @@ impl LocalRuntime for HttpLocalRuntime {
                 effort: run.prepare_effort.as_deref(),
                 format: req.text_format,
             },
+            &run.shape,
         )?;
         let mut prepared = prepared;
         prepared.saved = saved;
@@ -1226,9 +1239,15 @@ impl LocalRuntime for HttpLocalRuntime {
         let sent = self
             .send_and_read_tools(&mut body, budget, &stop, cancel, on_event)
             .map(|turn| settle(turn, &req.tools));
+        let mut kept = None;
         let why = match sent {
             Ok((turn, Settled::None | Settled::Recovered(_))) => {
-                return Ok(self.keep_thinking(turn))
+                let dropped = local_prompt_state().and_then(|s| s.prepared.dropped_argument(&turn));
+                if dropped.is_none() || cancel.is_cancelled() {
+                    return Ok(self.keep_thinking(turn));
+                }
+                kept = Some(turn);
+                dropped
             }
             Ok((_, Settled::Malformed(why))) => Some(why),
             Err(err) => {
@@ -1244,7 +1263,35 @@ impl LocalRuntime for HttpLocalRuntime {
         };
         let mut retry_body =
             super::local_harmony::retry_body_for_parse_failure(&body, why.as_deref());
-        let retried = self.send_and_read_tools(&mut retry_body, budget, &stop, cancel, on_event)?;
+        if let Some(mut state) = local_prompt_state() {
+            state
+                .prepared
+                .fit_retry(&body, &mut retry_body, &state.caps);
+            store_local_prompt(state);
+        }
+        let retried = self.send_and_read_tools(&mut retry_body, budget, &stop, cancel, on_event);
+        // A call that only lacked an argument still beats no answer: the tool
+        // says what is missing.
+        if let Some(kept) = kept {
+            let better = match retried {
+                Ok(turn) => match settle(turn, &req.tools) {
+                    (turn, Settled::None | Settled::Recovered(_))
+                        if !turn.calls.is_empty() || !turn.text.trim().is_empty() =>
+                    {
+                        turn
+                    }
+                    _ => kept,
+                },
+                Err(err)
+                    if cancel.is_cancelled() || super::local_sidecar::cut_reason().is_some() =>
+                {
+                    return Err(err)
+                }
+                Err(_) => kept,
+            };
+            return Ok(self.keep_thinking(better));
+        }
+        let retried = retried?;
         // Markup that still can't be read is an error, so it never reaches the
         // chat as the model's words.
         match settle(retried, &req.tools) {
@@ -1273,6 +1320,7 @@ const WRITING_TOOLS: &[&str] = &[
 
 /// How one local request is run.
 struct Execution {
+    shape: lp::Shape,
     control: super::local_effort::Control,
     sampling: Option<nyx_core::local_facts::routing::Sampling>,
     retry_sampling: Option<nyx_core::local_facts::routing::Sampling>,
@@ -1286,7 +1334,7 @@ struct Execution {
 fn settle(mut turn: TurnOutput, tools: &[Value]) -> (TurnOutput, Settled) {
     let reader = local_prompt_state().map(|state| Reader {
         family: state.prepared.known,
-        json_only: state.prepared.mode == lp::Mode::FallbackTools,
+        json_only: state.prepared.mode != lp::Mode::Native,
     });
     let settled = settle_turn(&mut turn, tools, reader.unwrap_or_default());
     (turn, settled)
@@ -1294,7 +1342,7 @@ fn settle(mut turn: TurnOutput, tools: &[Value]) -> (TurnOutput, Settled) {
 
 impl HttpLocalRuntime {
     /// Puts this step's thinking in the history, for this model alone, so the
-    /// next step can send it back ([`lp::prepare`]).
+    /// next step can send it back ([`lp::prepare_shaped`]).
     fn keep_thinking(&self, mut turn: TurnOutput) -> TurnOutput {
         turn.reasoning_items = Some(turn.reasoning.trim())
             .filter(|text| !text.is_empty())
@@ -1396,8 +1444,20 @@ impl HttpLocalRuntime {
                 let real_ctx = parsed_ctx
                     .or_else(|| self.context_tokens())
                     .unwrap_or(4_096);
-                let trimmed = (budget > 0 && compact_old_tool_results(body, budget / 2))
-                    || trim_body_for_ctx(body, real_ctx);
+                let fit = |body: &mut Value, aside: u64| {
+                    (budget > 0 && compact_old_tool_results(body, budget / 2))
+                        || trim_body_for_ctx(body, real_ctx.saturating_sub(aside))
+                };
+                let trimmed = match local_prompt_state() {
+                    Some(state) => {
+                        let aside = state.prepared.joined_context.as_deref();
+                        let aside = aside.map_or(0, |c| (c.len() as u64).div_ceil(4));
+                        state
+                            .prepared
+                            .without_context(body, |body| fit(body, aside))
+                    }
+                    None => fit(body, 0),
+                };
                 if trimmed && let Some(state) = local_prompt_state() {
                     crate::prompt::local::update_tool_results(body, &state.prepared);
                 }

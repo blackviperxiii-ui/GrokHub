@@ -1,0 +1,18 @@
+<|im_start|>system
+Be brief.<|im_end|>
+<|im_start|>user
+Read main.rs<|im_end|>
+<|im_start|>assistant
+
+<tool_call>
+<function=read_file>
+<parameter=path>
+main.rs
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+fn main() {}
+</tool_response><|im_end|>
+<|im_start|>assistant

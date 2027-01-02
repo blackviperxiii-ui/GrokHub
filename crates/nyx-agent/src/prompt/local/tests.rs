@@ -83,6 +83,36 @@ fn tool_history_matches_golden_template_for_each_family() {
             include_str!("../fixtures/muse.txt"),
         ),
         (
+            "<|im_start|><function=",
+            Family::QwenXml,
+            include_str!("../fixtures/qwen_xml.txt"),
+        ),
+        (
+            "<|im_start|>truncate_history_thinking",
+            Family::Nemotron,
+            include_str!("../fixtures/qwen_xml.txt"),
+        ),
+        (
+            "<|im_start|>tool_call_format",
+            Family::Nanbeige,
+            include_str!("../fixtures/qwen_xml.txt"),
+        ),
+        (
+            "<|im_start|>tool\\n",
+            Family::Qwen4,
+            include_str!("../fixtures/qwen4.txt"),
+        ),
+        (
+            "<|im_start|>keep_cots",
+            Family::Hermes,
+            include_str!("../fixtures/qwen.txt"),
+        ),
+        (
+            "<|start_header_id|>keep_cots",
+            Family::HermesSeed,
+            include_str!("../fixtures/hermes_seed.txt"),
+        ),
+        (
             "[SYSTEM_PROMPT]",
             Family::Mistral,
             include_str!("../fixtures/mistral.txt"),
@@ -1196,4 +1226,333 @@ fn a_follow_up_keeps_the_level_of_its_ask() {
     ];
     let body = body_for("qwen3-4b-q4_k_m", 65_536, SWITCHED, &req);
     assert_eq!(body["reasoning_budget_tokens"], 4096);
+}
+
+const CONTEXT: &str = "<turn-context>\nCurrent time: 10:00\n</turn-context>";
+
+fn edit_tools() -> Vec<Value> {
+    vec![
+        json!({"type": "function", "name": "edit_file", "description": "Edit a file.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}, "line": {"type": "integer"}
+        }, "required": ["path", "content", "line"]}}),
+    ]
+}
+
+/// A request one tool step into its turn.
+fn tool_step(model: &str) -> ResponsesRequest {
+    let mut req = chat(STANDARD_ASK);
+    req.tools = edit_tools();
+    req.input
+        .insert(0, said("system", &format!("Be brief.\n\n{CONTEXT}")));
+    let thought = json!([{"type": "reasoning.text", "text": "Read it first."}]);
+    req.input
+        .extend(InputItem::provider_reasoning(&thought, model));
+    req.input.push(InputItem::FunctionCall {
+        call_id: "c1".into(),
+        name: "edit_file".into(),
+        arguments: r#"{"path":"a.rs","content":"x","line":1}"#.into(),
+    });
+    req.input.push(InputItem::FunctionCallOutput {
+        call_id: "c1".into(),
+        output: "ok".into(),
+    });
+    req
+}
+
+fn fixture() -> Value {
+    serde_json::from_str(include_str!("../fixtures/families.json")).unwrap()
+}
+
+fn edited(turn: &TurnOutput) -> Vec<Value> {
+    turn.calls
+        .iter()
+        .map(|c| {
+            assert_eq!(c.name, "edit_file");
+            serde_json::from_str(&c.arguments).unwrap()
+        })
+        .collect()
+}
+
+fn both_edits() -> Vec<Value> {
+    vec![
+        json!({"path": "a.rs", "content": "fn main() {\n    println!(\"hi\");\n}", "line": 7}),
+        json!({"path": "b.rs", "content": "x", "line": 2}),
+    ]
+}
+
+#[test]
+fn every_catalog_family_replays_its_fixture() {
+    let fixture = fixture();
+    let facts = nyx_core::local_facts::routing::current();
+    for (key, _) in facts.profiles() {
+        assert!(
+            fixture["profiles"].get(key).is_some(),
+            "no fixture for {key}"
+        );
+    }
+    let mut seen_models = 0;
+    for model in nyx_core::local_setup::local_models()
+        .iter()
+        .filter(|m| m.is_chat())
+    {
+        let key = facts
+            .model(model.id)
+            .and_then(|m| m.profile.as_deref())
+            .unwrap();
+        let case = &fixture["profiles"][key];
+        let template = case["template"].as_str().unwrap();
+        let family = Family::known(template, "local").unwrap();
+        assert_eq!(
+            format!("{family:?}"),
+            case["family"].as_str().unwrap(),
+            "{key}"
+        );
+        assert_eq!(Family::known("", model.id), Some(family), "{}", model.id);
+
+        let weak = model.id == "qwen2.5-coder-3b-instruct-q4_k_m";
+        let constrained = weak || case["mode"] == "constrained";
+        let reply = if constrained {
+            "constrained"
+        } else {
+            case["reply"].as_str().unwrap()
+        };
+        let reply = fixture["replies"][reply].as_str().unwrap();
+        let (out, seen) = run_model(
+            model.id,
+            &tool_step(model.id),
+            vec![
+                engine(16_384, template),
+                stream_reply(vec![json!({"content": reply})]),
+            ],
+        );
+        let turn = out[0].as_ref().unwrap_or_else(|e| panic!("{key}: {e}"));
+        assert_eq!(edited(turn), both_edits(), "{key}");
+        assert_eq!(turn.text, "", "{key}");
+
+        let body = &seen[1].1;
+        let messages = body["messages"].as_array().unwrap();
+        let system = messages[0]["content"].as_str().unwrap();
+        let lead = match case["vendor"].as_str() {
+            Some(vendor) => format!("{vendor}\n\nBe brief."),
+            None => "Be brief.".to_string(),
+        };
+        if constrained {
+            assert!(body.get("tools").is_none(), "{key}");
+            assert!(
+                system.starts_with(&format!("{lead}\n\nAvailable tools:")),
+                "{system}"
+            );
+            assert_eq!(
+                body["response_format"]["json_schema"]["schema"]["anyOf"][0]["properties"]["calls"]
+                    ["items"]["anyOf"][0]["properties"]["name"]["enum"],
+                json!(["edit_file"])
+            );
+        } else {
+            assert_eq!(system, lead, "{key}");
+            assert_eq!(body["tools"][0]["function"]["name"], "edit_file", "{key}");
+        }
+        if case["context"] == "joined" {
+            assert_eq!(messages.len(), 4, "{key}");
+            assert_eq!(messages[3]["content"], format!("ok\n\n{CONTEXT}"), "{key}");
+        } else {
+            assert_eq!(messages.len(), 5, "{key}");
+            assert_eq!(messages[4]["content"], CONTEXT, "{key}");
+        }
+        let kept: serde_json::Map<String, Value> = body["chat_template_kwargs"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| !matches!(k.as_str(), "enable_thinking" | "thinking"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(
+            Value::Object(kept),
+            case.get("keep").cloned().unwrap_or(json!({})),
+            "{key}"
+        );
+        let step = &messages[2];
+        match case["thinking"].as_str().unwrap() {
+            "field" => assert_eq!(step["reasoning_content"], "Read it first.", "{key}"),
+            "inline" => {
+                assert_eq!(
+                    step["content"], "<think>\nRead it first.\n</think>\n\n",
+                    "{key}"
+                );
+                assert!(step.get("reasoning_content").is_none());
+            }
+            _ => assert!(step.get("reasoning_content").is_none(), "{key}"),
+        }
+        let name = if case["named"] == true {
+            json!("edit_file")
+        } else {
+            Value::Null
+        };
+        assert_eq!(messages[3]["name"], name, "{key}");
+        seen_models += 1;
+    }
+    assert!(seen_models >= 20, "{seen_models}");
+}
+
+#[test]
+fn hermes_without_thinking_leaves_the_thinking_prompt_out() {
+    let fixture = fixture();
+    let template = fixture["profiles"]["hermes4"]["template"].as_str().unwrap();
+    let model = "nous-hermes4-14b-abliterated-q4_k_m";
+    let mut req = tool_step(model);
+    req.effort = Some("none".into());
+    let body = body_for(model, 16_384, template, &req);
+    assert_eq!(body["messages"][0]["content"], "Be brief.");
+    assert_eq!(
+        body["chat_template_kwargs"],
+        json!({"thinking": false, "keep_cots": true})
+    );
+
+    let caps = Caps::from_props(&json!({"chat_template": template}), model);
+    let mut body = json!({"messages": [{"role": "system", "content": "Think in <think> tags.\n\nBe brief."}, {"role": "user", "content": "hi"}]});
+    disable_thinking(&mut body, &caps);
+    assert_eq!(body["messages"][0]["content"], "Be brief.");
+}
+
+#[test]
+fn a_call_in_another_familys_syntax_is_recovered() {
+    let fixture = fixture();
+    let replies = &fixture["replies"];
+    for (key, other) in [
+        ("qwen3", "gemma"),
+        ("qwen3", "mistral"),
+        ("qwen3", "muse"),
+        ("gemma4", "mistral"),
+        ("devstral", "gemma"),
+        ("muse-glimmer", "xml"),
+    ] {
+        let template = fixture["profiles"][key]["template"].as_str().unwrap();
+        let (out, _) = run_model(
+            "local",
+            &tool_step("local"),
+            vec![
+                engine(16_384, template),
+                stream_reply(vec![json!({"content": replies[other]})]),
+            ],
+        );
+        assert_eq!(
+            edited(out[0].as_ref().unwrap()),
+            both_edits(),
+            "{key} {other}"
+        );
+    }
+}
+
+#[test]
+fn a_broken_gemma_call_is_retried_constrained() {
+    let fixture = fixture();
+    let template = fixture["profiles"]["gemma4"]["template"].as_str().unwrap();
+    let model = "gemma-4-e4b-it-abliterated-q4_k";
+    let good = || stream_reply(vec![json!({"content": fixture["replies"]["constrained"]})]);
+    let dropped = || {
+        stream_reply(vec![
+            json!({"tool_calls": [{"index": 0, "id": "n1", "type": "function",
+        "function": {"name": "edit_file", "arguments": "{\"path\":\"a.rs\"}"}}]}),
+        ])
+    };
+    let broken = stream_reply(vec![
+        json!({"content": "<|tool_call>call:edit_file{path:<|\"|>a."}),
+    ]);
+    let failed = json_reply(
+        500,
+        json!({"error": {"message": "Invalid diff: now finding less tool calls!"}}),
+    );
+    for first in [broken, failed, dropped()] {
+        let (out, seen) = run_model(
+            model,
+            &tool_step(model),
+            vec![engine(16_384, template), first, good()],
+        );
+        assert_eq!(edited(out[0].as_ref().unwrap()), both_edits());
+        assert!(seen[1].1.get("tools").is_some());
+        let retry = &seen[2].1;
+        assert!(retry.get("tools").is_none());
+        assert_eq!(
+            retry["response_format"]["json_schema"]["name"],
+            "tool_calls"
+        );
+        let messages = retry["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert!(messages[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("could not be parsed"));
+    }
+    // When the retry fails too, the first call goes on to the tool.
+    let (out, _) = run_model(
+        model,
+        &tool_step(model),
+        vec![
+            engine(16_384, template),
+            dropped(),
+            json_reply(400, json!({"error": "no"})),
+        ],
+    );
+    assert_eq!(edited(out[0].as_ref().unwrap()), [json!({"path": "a.rs"})]);
+}
+
+#[test]
+fn constrained_calls_follow_the_recorded_standing() {
+    let caps = Caps::from_props(
+        &json!({"chat_template": "<|im_start|>", "build_info": "b13695-abc"}),
+        "local",
+    );
+    assert_eq!(caps.build, Some(13_695));
+    for (id, want) in [
+        ("qwen4-35b-a3b-uncensored-q4_k_m", Constrain::Always),
+        ("local:qwen2.5-coder-3b-instruct-q4_k_m", Constrain::Always),
+        ("gemma-4-e2b-it-abliterated-q4_k", Constrain::OnFailure),
+        ("qwen3-4b-q4_k_m", Constrain::Never),
+        ("unlisted", Constrain::Never),
+    ] {
+        assert_eq!(Shape::of(&caps, None, &[id]).constrain, want, "{id}");
+    }
+    let held = Caps::from_props(&json!({"chat_template": "<|im_start|>tool\\n"}), "local");
+    assert_eq!(
+        Shape::of(&held, None, &["local:small"]).constrain,
+        Constrain::Always
+    );
+    let shape = Shape {
+        profile: None,
+        constrain: Constrain::Always,
+    };
+    let mut body = json!({"messages": history(), "tools": tools(), "tool_choice": "required"});
+    let mut prepared = prepare_shaped(&mut body, &caps, info(), &shape).unwrap();
+    let schema = &body["response_format"]["json_schema"]["schema"];
+    assert_eq!(schema["required"], json!(["calls"]));
+    assert_eq!(schema["properties"]["calls"]["minItems"], 1);
+    let raw = raw_completion(&body, &mut prepared).unwrap();
+    assert_eq!(&raw["json_schema"], schema);
+    let mut turn = TurnOutput {
+        text: r#"{"reply":"Done."}"#.into(),
+        ..TurnOutput::default()
+    };
+    decode_fallback(&mut turn, &prepared);
+    assert_eq!(turn.text, "Done.");
+}
+
+#[test]
+fn joined_context_stays_out_of_saved_tool_results() {
+    let caps = Caps::from_props(
+        &json!({"chat_template": "<|im_start|>{{ last_query_index }}"}),
+        "local",
+    );
+    let mut messages = history();
+    messages[0]["content"] = json!(format!("Be brief.\n\n{CONTEXT}"));
+    let mut body = json!({"messages": messages});
+    let saved = restore_tool_results(&mut body, "joined-test", "one");
+    let mut prepared = prepare(&mut body, &caps, info()).unwrap();
+    prepared.saved = saved;
+    prepared.original = messages.clone();
+    prepared.without_context(&mut body, |b| b["messages"][3]["content"] = json!("fn"));
+    assert_eq!(body["messages"][3]["content"], format!("fn\n\n{CONTEXT}"));
+    update_tool_results(&body, &prepared);
+    let mut next = json!({"messages": messages});
+    restore_tool_results(&mut next, "joined-test", "one");
+    assert_eq!(next["messages"][3]["content"], "fn");
 }

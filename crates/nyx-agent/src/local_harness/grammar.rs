@@ -31,6 +31,45 @@ pub(crate) fn sanitize_arguments(schema: &Value) -> Value {
     out
 }
 
+/// The most calls one constrained reply may hold.
+const MAX_CALLS: u64 = 8;
+
+/// The shape of a constrained reply: `{"calls": […]}` with one or more of
+/// `branches`, or `{"reply": …}` unless a call is `required`.
+pub(crate) fn calls_schema(branches: &[Value], required: bool) -> Value {
+    let calls = json!({
+        "type": "object",
+        "properties": {"calls": {
+            "type": "array",
+            "items": {"anyOf": branches},
+            "minItems": 1,
+            "maxItems": MAX_CALLS
+        }},
+        "required": ["calls"],
+        "additionalProperties": false
+    });
+    if required {
+        return calls;
+    }
+    json!({"anyOf": [calls, {
+        "type": "object",
+        "properties": {"reply": {"type": "string"}},
+        "required": ["reply"],
+        "additionalProperties": false
+    }]})
+}
+
+/// The first required argument of `schema` that `arguments` lacks.
+pub(crate) fn missing_argument(schema: &Value, arguments: &str) -> Option<String> {
+    let required = schema["required"].as_array()?;
+    let given: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    required
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|name| schema["properties"].get(*name).is_some() && given.get(*name).is_none())
+        .map(str::to_string)
+}
+
 fn resolve<'a>(root: &'a Value, ptr: &str) -> Option<&'a Value> {
     let rest = ptr.strip_prefix('#')?;
     if rest.is_empty() {

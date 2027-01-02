@@ -14,6 +14,8 @@ use crate::lru_map::LruMap;
 
 mod family;
 pub(crate) use family::{CallSyntax, Family};
+mod shape;
+pub(crate) use shape::{Constrain, Shape};
 
 const CACHE_CAP: usize = 256;
 
@@ -223,6 +225,7 @@ fn execute<'a>(nodes: &'a [Node], scope: &mut Scope<'a>, out: &mut String) -> Re
                         "xml" => text = family::xml_attribute(&text),
                         "gemma" => text = family::gemma_arguments(value),
                         "atem" => text = family::atem_parameters(value),
+                        "params" => text = family::xml_parameters(value),
                         other => return Err(format!("unsupported template filter: {other}")),
                     }
                 }
@@ -430,6 +433,8 @@ pub(crate) struct Caps {
     pub(crate) n_ctx: Option<u64>,
     /// The model file the server loaded.
     pub(crate) model_path: Option<String>,
+    /// The llama.cpp build the server runs.
+    pub(crate) build: Option<u32>,
 }
 
 impl Caps {
@@ -461,6 +466,11 @@ impl Caps {
                 .and_then(Value::as_str)
                 .filter(|p| !p.trim().is_empty())
                 .map(str::to_string),
+            build: v
+                .get("build_info")
+                .and_then(Value::as_str)
+                .and_then(|b| b.split('-').next())
+                .and_then(nyx_core::runtime_download::engine_build),
         }
     }
 }
@@ -506,6 +516,8 @@ pub(crate) fn startup_caps(base: &str, token: &str, model: &str) -> Option<Caps>
 pub(crate) enum Mode {
     Native,
     FallbackTools,
+    /// Native calls are unreliable here, so calls come as a JSON list.
+    Constrained,
 }
 
 #[derive(Debug, Clone)]
@@ -524,6 +536,11 @@ pub(crate) struct Prepared {
     pub(crate) server: String,
     pub(crate) conversation: String,
     pub(crate) moved_context: bool,
+    /// The turn context joined to the last message.
+    pub(crate) joined_context: Option<String>,
+    /// The turn context stays beside the last message, and so do later notes.
+    pub(crate) joins: bool,
+    pub(crate) constrain: Constrain,
     pub(crate) saved: SavedResults,
     pub(crate) original: Vec<Value>,
 }
@@ -533,6 +550,8 @@ struct CompiledTools {
     tools: Vec<Value>,
     optional: Value,
     required: Value,
+    listed: Value,
+    listed_required: Value,
 }
 
 static TOOL_CACHE: LazyLock<Mutex<LruMap<Arc<CompiledTools>>>> =
@@ -588,6 +607,13 @@ fn compiled_tools(tools: &[Value]) -> Arc<CompiledTools> {
         }));
     }
     let required = response_schema("tool_call", json!({"anyOf": branches.clone()}));
+    let calls = |required| {
+        response_schema(
+            "tool_calls",
+            crate::local_harness::grammar::calls_schema(&branches, required),
+        )
+    };
+    let (listed, listed_required) = (calls(false), calls(true));
     branches.push(json!({
         "type": "object",
         "properties": {"reply": {"type": "string"}},
@@ -598,6 +624,8 @@ fn compiled_tools(tools: &[Value]) -> Arc<CompiledTools> {
         tools: normalized,
         optional: response_schema("tool_or_reply", json!({"anyOf": branches})),
         required,
+        listed,
+        listed_required,
     });
     cache.insert(&key, compiled.clone());
     compiled
@@ -703,33 +731,147 @@ pub(crate) fn compact_context(text: &str, stable: &str) -> String {
     out.join("\n\n")
 }
 
-/// Keep the system prefix stable by placing generated per-turn context after
-/// the latest message, including the latest completed tool result.
-fn move_dynamic_context(messages: &mut Vec<Value>) -> bool {
-    let Some(first) = messages.first() else {
-        return false;
-    };
+/// Keep the system prefix stable by taking generated per-turn context out of
+/// it, to go after the latest message, including the latest tool result.
+fn take_dynamic_context(messages: &mut [Value]) -> Option<String> {
+    let first = messages.first()?;
     if first["role"] != "system" || messages.len() < 2 {
-        return false;
+        return None;
     }
-    let Some(system) = first["content"].as_str() else {
-        return false;
-    };
-    let Some((prefix, tail)) = crate::local_harness::prefix::parts(system) else {
-        return false;
-    };
+    let system = first["content"].as_str()?;
+    let (prefix, tail) = crate::local_harness::prefix::parts(system)?;
     let compacted = compact_context(&tail, &prefix);
     messages[0]["content"] = json!(prefix);
-    if compacted.is_empty() {
-        return false;
+    (!compacted.is_empty()).then(|| format!("<turn-context>\n{compacted}\n</turn-context>"))
+}
+
+/// Add a note for the model after the last message.
+fn add_note(messages: &mut Vec<Value>, note: &str, joins: bool) {
+    if joins && shape::join_last(messages, note) {
+        return;
     }
-    // A separate final message leaves every earlier message unchanged when
-    // the next tool result is appended.
-    messages.push(json!({
-        "role": "user",
-        "content": format!("<turn-context>\n{compacted}\n</turn-context>")
-    }));
-    true
+    match messages.last_mut() {
+        Some(last) if last["role"] == "user" && last["content"].is_string() => {
+            let old = last["content"].as_str().unwrap_or("");
+            last["content"] = json!(format!("{old}\n\n{note}"));
+        }
+        _ => messages.push(json!({"role": "user", "content": note})),
+    }
+}
+
+fn can_constrain(tools: &[Value]) -> bool {
+    !crate::route::local_harmony::offered_tool_names(tools).is_empty()
+}
+
+/// Ask for this request's tool calls as one constrained JSON object.
+fn constrain_calls(body: &mut Value, tools: &[Value], required: bool, system_role: bool) {
+    let compiled = compiled_tools(tools);
+    let instruction = format!(
+        "Available tools:\n{}\nTo call tools, reply with a JSON object {{\"calls\": [{{\"name\": tool name, \"arguments\": {{...}}}}]}}. Put one call in the list unless the request needs several at once.{}",
+        Value::Array(compiled.tools.clone()),
+        if required {
+            ""
+        } else {
+            " To answer without a tool, reply with {\"reply\": your answer}."
+        }
+    );
+    if let Some(o) = body.as_object_mut() {
+        o.remove("tools");
+        o.remove("tool_choice");
+        o.remove("parallel_tool_calls");
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        add_instruction(messages, &instruction, system_role);
+    }
+    body["response_format"] = if required {
+        compiled.listed_required.clone()
+    } else {
+        compiled.listed.clone()
+    };
+}
+
+fn add_instruction(messages: &mut Vec<Value>, instruction: &str, system_role: bool) {
+    if system_role {
+        add_system(messages, instruction);
+        return;
+    }
+    match messages.first_mut() {
+        Some(m) if m["role"] == "user" && m["content"].is_string() => {
+            let old = m["content"].as_str().unwrap_or("");
+            m["content"] = json!(format!("{instruction}\n\n{old}"));
+        }
+        _ => messages.insert(0, json!({"role": "user", "content": instruction})),
+    }
+}
+
+impl Prepared {
+    fn constrains_retry(&self) -> bool {
+        self.constrain == Constrain::OnFailure
+            && self.mode == Mode::Native
+            && !self.raw
+            && can_constrain(&self.tools)
+    }
+
+    /// Why a native call of a model known to drop arguments can't be trusted.
+    pub(crate) fn dropped_argument(&self, turn: &TurnOutput) -> Option<String> {
+        if !self.constrains_retry() || turn.truncated {
+            return None;
+        }
+        turn.calls.iter().find_map(|call| {
+            let tool = self
+                .tools
+                .iter()
+                .map(|t| t.get("function").unwrap_or(t))
+                .find(|t| t["name"] == call.name.as_str())?;
+            let missing = crate::local_harness::grammar::missing_argument(
+                &tool["parameters"],
+                &call.arguments,
+            )?;
+            Some(format!("{} is missing its {missing} argument", call.name))
+        })
+    }
+
+    /// Fit the retry after a broken call to this model. `sent` is the body
+    /// that failed and `retry` the one about to go.
+    pub(crate) fn fit_retry(&mut self, sent: &Value, retry: &mut Value, caps: &Caps) {
+        let count = |b: &Value| b["messages"].as_array().map_or(0, Vec::len);
+        if self.joins
+            && count(retry) == count(sent) + 1
+            && let Some(messages) = retry.get_mut("messages").and_then(Value::as_array_mut)
+            && let Some(note) = messages.pop()
+        {
+            add_note(messages, note["content"].as_str().unwrap_or(""), true);
+        }
+        if self.constrains_retry() {
+            constrain_calls(
+                retry,
+                &self.tools,
+                self.require_tool,
+                caps.system_role != Some(false),
+            );
+            self.mode = Mode::Constrained;
+        }
+    }
+
+    /// Run `change` on `body` with the joined turn context set aside.
+    pub(crate) fn without_context<T>(
+        &self,
+        body: &mut Value,
+        change: impl FnOnce(&mut Value) -> T,
+    ) -> T {
+        let taken = self.joined_context.as_deref().filter(|text| {
+            body.get_mut("messages")
+                .and_then(Value::as_array_mut)
+                .is_some_and(|m| shape::split_last(m, text))
+        });
+        let out = change(body);
+        if let Some(text) = taken
+            && let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut)
+        {
+            add_note(messages, text, true);
+        }
+        out
+    }
 }
 
 /// Convert tool history into ordinary messages for templates that omit tool roles.
@@ -762,7 +904,7 @@ fn flatten_tool_history(messages: &mut [Value]) {
     }
 }
 
-fn normalize_messages(messages: &mut Vec<Value>, caps: &Caps) {
+fn normalize_messages(messages: &mut Vec<Value>, caps: &Caps, named: bool) {
     let mut names: HashMap<String, String> = HashMap::new();
     for (i, message) in messages.iter_mut().enumerate() {
         for call in message
@@ -796,7 +938,7 @@ fn normalize_messages(messages: &mut Vec<Value>, caps: &Caps) {
             }
         }
         if message["role"] == "tool"
-            && caps.tool_calls == Some(false)
+            && (named || caps.tool_calls == Some(false))
             && message.get("name").is_none()
             && let Some(name) = message["tool_call_id"]
                 .as_str()
@@ -838,7 +980,9 @@ fn keeps_thinking(template: &str) -> bool {
 /// before the last question goes, as the templates drop it too.
 fn echo_thinking(body: &mut Value, caps: &Caps, family: Option<Family>) {
     let template = caps.template.as_deref().unwrap_or("");
+    // A Mistral template without a thinking block refuses thinking.
     let reads = caps.llama
+        && (family != Some(Family::Mistral) || template.contains("[THINK]"))
         && ["reasoning", "thinking"]
             .iter()
             .any(|w| template.contains(w));
@@ -875,6 +1019,10 @@ fn echo_thinking(body: &mut Value, caps: &Caps, family: Option<Family>) {
                 message["content"] = json!("");
             }
         }
+        if family.is_some_and(Family::inline_thinking) {
+            shape::inline_thinking(message, &thinking);
+            continue;
+        }
         message["reasoning_content"] = json!(thinking);
     }
 }
@@ -887,10 +1035,21 @@ pub(crate) struct RequestInfo<'a> {
     pub(crate) format: Option<TextFormat>,
 }
 
+#[cfg(test)]
 pub(crate) fn prepare(
     body: &mut Value,
     caps: &Caps,
     info: RequestInfo<'_>,
+) -> Result<Prepared, String> {
+    prepare_shaped(body, caps, info, &Shape::default())
+}
+
+/// Fit `body` to the model, with what its profile and standing ask.
+pub(crate) fn prepare_shaped(
+    body: &mut Value,
+    caps: &Caps,
+    info: RequestInfo<'_>,
+    shape: &Shape,
 ) -> Result<Prepared, String> {
     let known = caps.family.or_else(|| Family::known("", info.model));
     echo_thinking(body, caps, known);
@@ -898,13 +1057,25 @@ pub(crate) fn prepare(
     let require_tool = body["tool_choice"] == "required";
     let mut mode = Mode::Native;
     let mut moved_context = false;
+    let mut joined_context = None;
+    let template = caps.template.as_deref().unwrap_or("");
+    let joins = caps.llama && shape.joins_context(template, known);
     let thinking_limit = thinking_limit(info.effort);
 
     if caps.llama {
         body["cache_prompt"] = json!(true);
         if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-            moved_context = move_dynamic_context(messages);
-            normalize_messages(messages, caps);
+            if let Some(context) = take_dynamic_context(messages) {
+                if joins && shape::join_last(messages, &context) {
+                    joined_context = Some(context);
+                } else {
+                    // A separate final message leaves every earlier message
+                    // unchanged when the next tool result is appended.
+                    messages.push(json!({"role": "user", "content": context}));
+                    moved_context = true;
+                }
+            }
+            normalize_messages(messages, caps, shape.names_results());
             if caps.tool_calls == Some(false) || caps.native_tools == Some(false) {
                 flatten_tool_history(messages);
             }
@@ -920,12 +1091,16 @@ pub(crate) fn prepare(
         body["reasoning_budget_tokens"] = json!(thinking_limit);
         // The turn context goes in as a last user message, and without this
         // the template takes it for a new question and drops the thinking.
-        let template = caps.template.as_deref().unwrap_or("");
-        if template.contains("preserve_thinking") && !keeps_thinking(template) {
+        if let Some((flag, value)) = shape.keep_flag(template) {
             if !body["chat_template_kwargs"].is_object() {
                 body["chat_template_kwargs"] = json!({});
             }
-            body["chat_template_kwargs"]["preserve_thinking"] = json!(true);
+            body["chat_template_kwargs"][flag] = json!(value);
+        }
+        if let Some(vendor) = shape.vendor_prompt(template, body)
+            && let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut)
+        {
+            shape::lead_with(messages, &vendor);
         }
 
         if !tools.is_empty() && body["tool_choice"] != "none" {
@@ -948,19 +1123,7 @@ pub(crate) fn prepare(
                     o.remove("tool_choice");
                 }
                 if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-                    if caps.system_role == Some(false) {
-                        match messages.first_mut() {
-                            Some(m) if m["role"] == "user" && m["content"].is_string() => {
-                                let old = m["content"].as_str().unwrap_or("");
-                                m["content"] = json!(format!("{instruction}\n\n{old}"));
-                            }
-                            _ => {
-                                messages.insert(0, json!({"role": "user", "content": instruction}))
-                            }
-                        }
-                    } else {
-                        add_system(messages, &instruction);
-                    }
+                    add_instruction(messages, &instruction, caps.system_role != Some(false));
                 }
                 let tool_names: Vec<&str> = compiled
                     .tools
@@ -981,6 +1144,9 @@ pub(crate) fn prepare(
                         compiled.optional.clone()
                     };
                 }
+            } else if shape.constrain == Constrain::Always && can_constrain(&tools) {
+                mode = Mode::Constrained;
+                constrain_calls(body, &tools, require_tool, caps.system_role != Some(false));
             } else {
                 body["tools"] = Value::Array(compiled.tools.clone());
             }
@@ -1017,6 +1183,9 @@ pub(crate) fn prepare(
         server: info.server,
         conversation: info.conversation.to_string(),
         moved_context,
+        joined_context,
+        joins,
+        constrain: shape.constrain,
         saved: SavedResults::default(),
         original: Vec::new(),
     };
@@ -1126,7 +1295,7 @@ pub(crate) fn raw_completion(body: &Value, prepared: &mut Prepared) -> Result<Va
 }
 
 pub(crate) fn decode_fallback(turn: &mut TurnOutput, prepared: &Prepared) {
-    if prepared.mode != Mode::FallbackTools || !turn.calls.is_empty() || turn.truncated {
+    if prepared.mode == Mode::Native || !turn.calls.is_empty() || turn.truncated {
         return;
     }
     let (thinking, answer) = crate::route::local_calls::split_json_reply(&turn.text);
@@ -1140,17 +1309,30 @@ pub(crate) fn decode_fallback(turn: &mut TurnOutput, prepared: &Prepared) {
         turn.text = reply.to_string();
         return;
     }
-    let Some(name) = value.get("name").and_then(Value::as_str) else {
-        return;
+    let listed = match value.get("calls").and_then(Value::as_array) {
+        Some(calls) if prepared.mode == Mode::Constrained => calls.as_slice(),
+        _ => std::slice::from_ref(&value),
     };
-    let offered = prepared.tools.iter().any(|t| {
-        t.get("function")
-            .unwrap_or(t)
+    let offered = |value: &Value| {
+        value
             .get("name")
             .and_then(Value::as_str)
-            == Some(name)
-    });
-    if offered && value["arguments"].is_object() {
+            .is_some_and(|name| {
+                value["arguments"].is_object()
+                    && prepared.tools.iter().any(|t| {
+                        t.get("function")
+                            .unwrap_or(t)
+                            .get("name")
+                            .and_then(Value::as_str)
+                            == Some(name)
+                    })
+            })
+    };
+    if !listed.iter().all(offered) {
+        return;
+    }
+    for value in listed {
+        let name = value["name"].as_str().unwrap_or("");
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1173,7 +1355,13 @@ pub(crate) fn decode_fallback(turn: &mut TurnOutput, prepared: &Prepared) {
 /// Remember further shortening after the server reports a context overflow.
 pub(crate) fn update_tool_results(body: &Value, prepared: &Prepared) {
     if body["messages"].as_array().map(Vec::len) == Some(prepared.original.len()) {
-        save_tool_results(body, &prepared.original, &prepared.saved);
+        if prepared.joined_context.is_some() {
+            prepared.without_context(&mut body.clone(), |body| {
+                save_tool_results(body, &prepared.original, &prepared.saved)
+            });
+        } else {
+            save_tool_results(body, &prepared.original, &prepared.saved);
+        }
     }
 }
 
@@ -1411,13 +1599,14 @@ pub(crate) fn disable_thinking(body: &mut Value, caps: &Caps) {
     }
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
         let note = "Stop deliberating and give the answer or call the needed tool now.";
-        match messages.last_mut() {
-            Some(last) if last["role"] == "user" && last["content"].is_string() => {
-                let old = last["content"].as_str().unwrap_or("");
-                last["content"] = json!(format!("{old}\n\n{note}"));
-            }
-            _ => messages.push(json!({"role": "user", "content": note})),
+        let template = caps.template.as_deref().unwrap_or("");
+        if caps.thinking_switch == Some("thinking")
+            && let Some(vendor) = shape::thinking_prompt(template)
+        {
+            shape::drop_lead(messages, &vendor);
         }
+        let joins = caps.llama && Shape::default().joins_context(template, caps.family);
+        add_note(messages, note, joins);
     }
 }
 

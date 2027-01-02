@@ -240,6 +240,10 @@ impl RouterPreset {
         if has("--flash-attn") && launch.flash_attn {
             put_extra(&mut small, "flash-attn", "on");
         }
+        if let Some(family) = super::local_flags::family_profile(model) {
+            let flags = super::local_flags::family_flags(&family, &options, ctx, false, false);
+            put_family(&mut small, &flags, help);
+        }
         self.models.push(small);
         self.small_room = Some(room);
         let embed = u32::from(self.embed_room.is_ok());
@@ -559,6 +563,24 @@ fn chat_launch_flags(chat: &mut PresetModel, l: &LaunchArgs, help: &str) {
         && has("--device")
     {
         put_extra(chat, "device", device);
+    }
+    put_family(chat, &l.run.family, help);
+}
+
+/// The model family's own launch flags, as preset keys.
+fn put_family(model: &mut PresetModel, flags: &[(&'static str, Option<String>)], help: &str) {
+    if flags.is_empty() {
+        return;
+    }
+    let options = super::local_flags::parse_options(help);
+    for (flag, value) in flags {
+        if options.contains(*flag) {
+            put_extra(
+                model,
+                flag.trim_start_matches('-'),
+                value.as_deref().unwrap_or("true"),
+            );
+        }
     }
 }
 
@@ -1021,6 +1043,37 @@ mod tests {
         assert!(small_ini.contains("ctx-size = 8192\n"), "{ini}");
         assert!(small_ini.contains("n-gpu-layers = 17\n"), "{ini}");
         assert_eq!(p.small_slot().map(|s| s.kind), Some(Kind::Worker));
+        assert!(!ini.contains("temp = "), "{ini}");
+
+        // Each model keeps its own family's flags.
+        let known = dir.join("Qwen3-4B-Q4_K_M.gguf");
+        model_fixture(&known, 120);
+        l.run.family = vec![
+            ("--temp", Some("0.6".into())),
+            ("--reasoning-preserve", None),
+            (
+                "--chat-template-kwargs",
+                Some(r#"{"keep_cots":true}"#.into()),
+            ),
+            ("--not-in-this-engine", Some("1".into())),
+        ];
+        let mut p = RouterPreset::from_sidecar_plan(&chat, Some(&l), Some(&dir));
+        let room = Slice {
+            kind: Kind::Worker,
+            mem: Mem::ram(200),
+        };
+        p.add_small(&known, None, (8_192, 17), room, &l, help);
+        let ini = p.render_ini();
+        let (chat_ini, small_ini) = ini.split_once("[small]\n").unwrap();
+        assert!(chat_ini.contains("temp = 0.6\n"), "{ini}");
+        assert!(chat_ini.contains("reasoning-preserve = true\n"), "{ini}");
+        assert!(
+            chat_ini.contains("chat-template-kwargs = {\"keep_cots\":true}\n"),
+            "{ini}"
+        );
+        assert!(!ini.contains("not-in-this-engine"), "{ini}");
+        assert!(small_ini.contains("top-k = 20\n"), "{ini}");
+        assert!(!small_ini.contains("keep_cots"), "{ini}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
