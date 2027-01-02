@@ -6155,7 +6155,7 @@ describe("Chat planStore sync, literal Steered text, and mid-run UX", () => {
     const DONE = "✓ Plan done · 2/2";
     const STOPPED = "Plan stopped · 1/2";
     const SAVE_ERROR = "Couldn't save. Try again.";
-    const startWidth = window.innerWidth;
+    const startWidth = Object.getOwnPropertyDescriptor(window, "innerWidth");
     let revision = 0;
 
     const steps = (first: string, second: string): TodoWire[] => [
@@ -6191,7 +6191,7 @@ describe("Chat planStore sync, literal Steered text, and mid-run UX", () => {
 
     function resize(width: number) {
       act(() => {
-        window.innerWidth = width;
+        Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: width });
         window.dispatchEvent(new Event("resize"));
       });
     }
@@ -6252,7 +6252,8 @@ describe("Chat planStore sync, literal Steered text, and mid-run UX", () => {
 
     afterEach(() => {
       nyxLook.mockReset().mockResolvedValue(null);
-      window.innerWidth = startWidth;
+      if (startWidth) Object.defineProperty(window, "innerWidth", startWidth);
+      else Reflect.deleteProperty(window, "innerWidth");
       vi.unstubAllGlobals();
       Reflect.deleteProperty(navigator, "clipboard");
     });
