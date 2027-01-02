@@ -45,6 +45,22 @@ pub fn set_quiet_probe(probe: QuietProbe) {
     *QUIET_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe);
 }
 
+/// Reads the seconds since the last keyboard or mouse input, where this PC
+/// can tell.
+type IdleProbe = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+static IDLE_PROBE: Mutex<Option<IdleProbe>> = Mutex::new(None);
+
+/// A shell's idle reader, read on the slow tick.
+pub fn set_idle_probe(probe: IdleProbe) {
+    *IDLE_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe);
+}
+
+fn idle_secs() -> Option<u64> {
+    let probe = IDLE_PROBE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    probe.and_then(|p| p())
+}
+
 fn quiet_hours_now() -> bool {
     let probe = QUIET_PROBE
         .lock()
@@ -65,6 +81,9 @@ pub struct Sampler {
     rules: Rules,
     tick: u32,
     game: GameRun,
+    /// What the last slow tick told the unattended tests.
+    #[cfg(test)]
+    last_quiet: nyx_core::local_draft::Quiet,
 }
 
 /// One game's course for the guarded reload.
@@ -196,8 +215,13 @@ impl Sampler {
         local_sidecar::tick_idle_unload();
         if slow {
             local_sidecar::tick_prewarm(config_dir);
-            local_spec::tick_auto_test(config_dir, &quiet(s, want.is_none()));
-            super::hardware_profiler::tick(config_dir, &quiet(s, want.is_none()));
+            let q = quiet(s, want.is_none_or(|w| w.level >= Level::Normal));
+            #[cfg(test)]
+            {
+                self.last_quiet = q;
+            }
+            local_spec::tick_auto_test(config_dir, &q);
+            super::hardware_profiler::tick(config_dir, &q);
         }
     }
 }
@@ -289,16 +313,20 @@ impl Sampler {
 }
 
 /// What the unattended draft speed test reads from one sample: `calm` when
-/// the governor wants nothing slowed.
+/// the governor wants nothing slowed. The model kept warm by default may be
+/// stopped for a test; one that covers for the cloud may not.
 pub fn quiet(s: &Signals, calm: bool) -> nyx_core::local_draft::Quiet {
     nyx_core::local_draft::Quiet {
-        calm: calm && local_gov::level() == Level::Normal && !super::contention::holds_back(),
+        calm: calm
+            && local_gov::level() >= Level::Normal
+            && !super::contention::holds_back()
+            && !super::local_resident::held(),
         on_battery: s.power.as_ref().is_some_and(|p| p.battery && !p.on_ac),
         game: s.game == Some(true) || s.fullscreen == Some(true),
         user_idle_secs: s.idle_secs,
-        model_idle_secs: local_sidecar::secs_since_use(),
+        model_idle_secs: local_sidecar::secs_since_request(),
         in_flight: local_sidecar::in_flight(),
-        warm_wanted: local::warm_wanted(),
+        warm_wanted: local::needed(),
     }
 }
 
@@ -310,7 +338,8 @@ fn now_ms() -> u64 {
 }
 
 /// The signals [`start`]'s readers give: `game` every sample, the rest
-/// (power, heat, free RAM against `total_mb`) as last read on the slow tick.
+/// (power, heat, idle time, free RAM against `total_mb`) as last read on the
+/// slow tick.
 pub fn signals(
     game: Option<bool>,
     slow: &SlowRead,
@@ -319,6 +348,7 @@ pub fn signals(
 ) -> Signals {
     Signals {
         game,
+        idle_secs: slow.idle_secs,
         power: slow.power,
         thermal: slow.thermal,
         memory: match (slow.free_ram_mb, total_mb) {
@@ -336,6 +366,7 @@ pub struct SlowRead {
     pub power: Option<nyx_core::local_profile::PowerInfo>,
     pub thermal: Thermal,
     pub free_ram_mb: Option<u64>,
+    pub idle_secs: Option<u64>,
 }
 
 fn read_slow() -> SlowRead {
@@ -347,6 +378,7 @@ fn read_slow() -> SlowRead {
         power: crate::device::power_quick(),
         thermal,
         free_ram_mb: crate::device::free_ram_now(),
+        idle_secs: idle_secs(),
     }
 }
 
