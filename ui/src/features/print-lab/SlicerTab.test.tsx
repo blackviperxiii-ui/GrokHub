@@ -825,7 +825,7 @@ describe("SlicePlate skipped 3MF fallback", () => {
         };
         const recoveryView = render(<Harness initialPlate={unreadablePlate} />);
         const sliceAsSaved = await screen.findByRole("button", { name: "Slice as saved" });
-        expect(reports.at(-1)?.kind).toBe("blocked");
+        await waitFor(() => expect(reports.at(-1)?.kind).toBe("blocked"));
         await user.click(sliceAsSaved);
         await waitFor(() => expect(reports.at(-1)).toEqual({ kind: "as-saved" }));
         recoveryView.unmount();
