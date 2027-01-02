@@ -928,6 +928,7 @@ mod tests {
             install: "/home/user/Games/wow".into(),
             prefix: None,
             seed: 1,
+            is_wow: true,
         }];
         let wow_obj = "Level a World of Warcraft alt";
         assert_eq!(filter_battlenet(&bnet, "onObjective", "", wow_obj).len(), 1);

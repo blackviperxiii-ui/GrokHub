@@ -1,0 +1,5 @@
+- The message toolbar in chat wraps in a narrow column, so every reaction and the More emojis button stay reachable.
+- Downloading an image opens the Save dialog in the Images folder of your files folder.
+- Side answers over 64 KB say that only the start is shown and can be expanded, and long side answers scroll without pushing the message box away.
+- HTML chat exports keep messages longer than 64 KB whole.
+- The layout sweep, the spacing check and the stalled-router test pass again.

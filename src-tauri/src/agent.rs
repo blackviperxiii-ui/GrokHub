@@ -181,6 +181,23 @@ fn volatile_tail(config_dir: &std::path::Path, conversation_id: &str) -> String 
     parts.join("\n\n")
 }
 
+/// The goal pinned with `/goal` for this chat's next turn. A scratch chat
+/// and a paired browser's chat get none.
+fn chat_goal(config_dir: &std::path::Path, conversation_id: &str) -> String {
+    use nyx_agent::web_origin::{of_in, RunOrigin};
+    if nyx_agent::scratch::is_scratch(conversation_id) {
+        return String::new();
+    }
+    let goal = crate::slash_ops::goal_for_chat(config_dir);
+    if goal.is_empty()
+        || of_in(config_dir, Some(conversation_id)) == RunOrigin::Browser
+        || nyx_core::adult_guard::hold_raw(&goal).is_some()
+    {
+        return String::new();
+    }
+    goal
+}
+
 /// The folder the agent works in: the one picked in Settings, or the
 /// cabin's default session folder (created on disk if missing).
 pub fn workspace_for(picked: &str) -> PathBuf {
@@ -1787,6 +1804,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             &conversation_id,
             chips_on,
         );
+        // Outside `system`: the engine keeps that for the whole chat, and a
+        // reply that quotes the goal is no echo of the rules.
+        nyx_agent::prefix_cache::set_goal(&conversation_id, &chat_goal(&config_dir, &resume));
         // Show thinking is on until Settings turns it off. Code always streams
         // its thoughts. The router asks a model for its thinking to match.
         // The index is this turn's own rules, so an echoed sentence
@@ -4789,6 +4809,79 @@ mod tests {
         );
         assert!(!turn_starts(id), "the mark is spent");
         turn_ends(id);
+    }
+
+    #[test]
+    fn a_pinned_goal_reaches_the_next_turn_and_leaves_when_cleared() {
+        let (workspace, config) = (temp_dir("goal-ws"), temp_dir("goal-cfg"));
+        let id = "shell-goal-pin";
+        let client = Arc::new(Gated {
+            requests: Mutex::new(Vec::new()),
+            go: Mutex::new(None),
+        });
+        let goal = |arg: &str| {
+            crate::slash_ops::run(
+                crate::slash::Op::Goal(arg.into()),
+                &crate::slash_ops::Ctx {
+                    config_dir: &config,
+                    conversation_id: Some(id),
+                    bound: &workspace.display().to_string(),
+                    owned: None,
+                    code_session: false,
+                },
+            )
+            .expect("goal");
+        };
+        let ask = |session: &Session, text: &str| {
+            let done = session.prompt(
+                text,
+                vec![],
+                chat_route(&client, &workspace),
+                Box::new(|_| {}),
+            );
+            assert_eq!(done, Ok("end_turn".to_string()));
+            let requests = client.requests.lock().expect("requests");
+            requests
+                .last()
+                .expect("request")
+                .input
+                .iter()
+                .filter_map(|item| match item {
+                    InputItem::Message { content, .. } => Some(texts(content)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let session = Session::spawn_with(id, config.clone(), fake_desktop);
+        assert!(!ask(&session, "hello there").contains("GOAL PIN"));
+        goal("finish the harbor\n\nchart");
+        let pinned = ask(&session, "what should I do next?");
+        assert_eq!(
+            pinned.matches("GOAL PIN: finish the harbor chart").count(),
+            1,
+            "{pinned}"
+        );
+        // A compaction saves the system prompt with the goal in it.
+        {
+            let _config = nyx_agent::perm::ConfigGuard::set(&config);
+            let kept = client.requests.lock().expect("requests")[1].input.clone();
+            let usage = nyx_agent::Usage::default();
+            nyx_agent::record_compaction(id, "/work", "grok-4.7", &kept, &usage, "").unwrap();
+        }
+        goal("paint the lighthouse");
+        let changed = ask(&session, "and after that?");
+        assert!(
+            changed.contains("GOAL PIN: paint the lighthouse"),
+            "{changed}"
+        );
+        assert!(!changed.contains("finish the harbor"), "{changed}");
+        let scratch = Session::spawn_with("shell-scratch-goal", config.clone(), fake_desktop);
+        assert!(!ask(&scratch, "hello there").contains("GOAL PIN"));
+        goal("clear");
+        assert!(!ask(&session, "anything else?").contains("GOAL PIN"));
+        let reopened = Session::spawn_with(id, config.clone(), fake_desktop);
+        assert!(!ask(&reopened, "one more thing").contains("GOAL PIN"));
     }
 
     /// A report that comes while a turn runs waits for the turn to be saved,
