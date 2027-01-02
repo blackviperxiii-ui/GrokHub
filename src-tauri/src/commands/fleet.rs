@@ -649,8 +649,10 @@ pub(crate) async fn confirm_share_pair(
     off_main(move || share.confirm_pending_pair(&session_id, accept)).await?
 }
 
-#[cfg(all(test, desktop))]
+#[cfg(test)]
 mod tests {
+    #![cfg(desktop)]
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
