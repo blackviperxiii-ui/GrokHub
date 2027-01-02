@@ -65,8 +65,25 @@
   }
 }
 
+/* Wide screens: the preview grows with the viewport and hugs the frame. */
 @media (min-width: 2400px) {
+  .qr-pair-tools:has(.qr-pair-video)::before {
+    content: "";
+    flex-basis: 100%;
+    order: 1;
+    margin-top: calc(-1 * var(--space-8));
+  }
+
   .qr-pair-tools .qr-pair-video {
-    max-height: clamp(320px, 34vh, 520px);
+    order: 2;
+    flex: 0 1 auto;
+    width: auto;
+    height: clamp(320px, 40vh, 640px);
+    max-height: clamp(320px, 40vh, 640px);
+  }
+
+  .qr-pair-block .sync-qr-svg {
+    width: 216px;
+    height: 216px;
   }
 }
