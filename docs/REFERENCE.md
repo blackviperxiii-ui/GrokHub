@@ -216,7 +216,7 @@ A press that is refused shows the reason on its row and changes nothing. One mer
 - It doesn't push without an `origin` remote, or to a host other than GitHub unless that is turned on. A pull request opens on GitHub only.
 - The agent never merges a pull request, and never merges into a protected branch. That stays your call.
 
-**Settings → Code** holds the PR base, the protected branches, the other-hosts switch (`codeShip` in `shell.json`) and the board watcher.
+**Settings → Code** holds the PR base, the protected branches, the other-hosts switch (`codeShip` in `shell.json`) and the board watcher. The watcher queues each card it claims once on the Workboard, where it runs in a chat in the card's project. Halt holds both the claiming and the run.
 
 **Good to know.** The app's own push does not run the repo's git hooks, so a `pre-push` hook is passed over. A rejected push is reported and never retried. Test output shows a secret value saved for the project as `[redacted]`, along with key-shaped tokens. Activity (`code-activity.jsonl` in the config folder) keeps one line per commit, push, pull request, new branch and blocked attempt; test runs are not in it.
 
