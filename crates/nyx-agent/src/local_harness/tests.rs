@@ -599,12 +599,14 @@ fn fcall(id: &str, name: &str, args: Value) -> TurnOutput {
     }
 }
 
+type Probe = Box<dyn FnOnce(&ResponsesRequest) + Send>;
+
 /// A model that answers each request from a script and keeps what it got.
 struct Scripted {
     script: Mutex<Vec<TurnOutput>>,
     sent: Mutex<Vec<ResponsesRequest>>,
     /// Runs on the first request, inside the turn.
-    probe: Mutex<Option<Box<dyn FnOnce(&ResponsesRequest) + Send>>>,
+    probe: Mutex<Option<Probe>>,
 }
 
 impl Scripted {
