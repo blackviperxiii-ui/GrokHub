@@ -37,6 +37,7 @@ use crate::tools::file_ops::Leaves;
 pub use crate::file_checkpoint::before_write;
 
 pub(crate) mod code_done;
+pub(crate) mod credit;
 
 /// Task tool calls between mid-run checkpoints.
 pub const CHECKPOINT_EVERY: usize = 8;
@@ -523,11 +524,12 @@ enum Kind {
 /// comment and a here-document's body are data, so a word in them is never
 /// read as a command: `git commit -m "fix test"` runs no test.
 fn shell_steps(cmd: &str) -> Vec<Step> {
-    shell_steps_in(cmd, false)
+    shell_steps_in(cmd, false, None)
 }
 
-/// [`shell_steps`]; in a `project` chat, git bookkeeping is no change to check.
-fn shell_steps_in(cmd: &str, project: bool) -> Vec<Step> {
+/// [`shell_steps`]; in a `project` chat, bookkeeping and scratch writes
+/// ([`credit`]) are no change to check.
+fn shell_steps_in(cmd: &str, project: bool, root: Option<&std::path::Path>) -> Vec<Step> {
     let code = crate::shell_redirect::code(cmd);
     let lower = code.to_ascii_lowercase();
     let ws = words(&lower);
@@ -545,13 +547,17 @@ fn shell_steps_in(cmd: &str, project: bool) -> Vec<Step> {
     }
     let system = ws
         .iter()
-        .any(|w| SYSTEM_WORDS.contains(w) || system_path(w))
+        .any(|w| (SYSTEM_WORDS.contains(w) && !(project && *w == "chmod")) || system_path(w))
         || writes.iter().any(|(_, file)| system_path(file));
     let mut kinds: Vec<(usize, Kind, String)> = Vec::new();
     let mut before = Kind::Setup;
     for (at, piped) in commands(&code) {
         let mut read = command_kind(&cmd[at.clone()], &code[at.clone()]);
-        if project && read.kind == Kind::Change && code_done::bookkeeping(&read) {
+        if project
+            && read.kind == Kind::Change
+            && (credit::bookkeeping(&read, &cmd[at.clone()])
+                || credit::writes_scratch(&read, &cmd[at.clone()], root))
+        {
             read.kind = Kind::Setup;
         }
         // `echo hi > out.txt` writes its output, so nobody sees it, and
@@ -577,6 +583,7 @@ fn shell_steps_in(cmd: &str, project: bool) -> Vec<Step> {
     kinds.extend(
         writes
             .iter()
+            .filter(|(_, file)| !(project && credit::scratch(file, root)))
             .map(|(at, _)| (*at, Kind::Change, String::new())),
     );
     kinds.sort_by_key(|(at, _, _)| *at);
@@ -940,6 +947,8 @@ pub struct Fresh {
     conversation: String,
     /// The turn ends on evidence alone ([`code_done`]).
     on_evidence: bool,
+    /// The run follows [`credit`]'s rules.
+    credits: bool,
 }
 
 /// How long one backup covers a chat: Windows makes at most one restore
@@ -973,17 +982,29 @@ impl Fresh {
             backed_up: backed_up_lately(conversation),
             conversation: conversation.to_string(),
             on_evidence: code_done::on_evidence(conversation),
+            credits: credit::applies(conversation),
             ..Self::default()
         }
     }
 
     /// Note one tool call that ran without failing.
     pub fn note(&mut self, name: &str, args: &Value) {
-        let steps = match args.get("command").and_then(Value::as_str) {
-            Some(cmd) if self.on_evidence && name == "run_terminal_command" => {
-                shell_steps_in(cmd.trim(), true)
+        let steps = if self.credits {
+            let root = credit::root_of(&self.conversation);
+            match args.get("command").and_then(Value::as_str) {
+                Some(cmd) if name == "run_terminal_command" => {
+                    shell_steps_in(cmd.trim(), true, root.as_deref())
+                }
+                _ => {
+                    let mut steps = classify(name, args);
+                    steps.retain(|s| {
+                        !matches!(s, Step::Change { what, .. } if credit::scratch(what, root.as_deref()))
+                    });
+                    steps
+                }
             }
-            _ => classify(name, args),
+        } else {
+            classify(name, args)
         };
         for step in steps {
             match step {
@@ -2373,5 +2394,7 @@ mod tests {
 
 #[cfg(test)]
 mod code_done_tests;
+#[cfg(test)]
+mod credit_tests;
 #[cfg(test)]
 pub(crate) mod project_turn_tests;

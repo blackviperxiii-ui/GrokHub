@@ -1098,6 +1098,29 @@ fn record_user_confirmation(session: &str, step_id: &str) {
         .record_user_confirmation(step_id);
 }
 
+/// Record a passing check the app ran, or a helper's acceptance command,
+/// as the same evidence a test command of the model's own leaves.
+pub(crate) fn record_check(session: &str, tool: &str, command: &str) {
+    if session.is_empty() || self_update::active(session) {
+        return;
+    }
+    let mut map = run_evidence_map()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let ev = map.entry(session.to_string()).or_default();
+    ev.next_seq = ev.next_seq.saturating_add(1);
+    ev.records.push(EvidenceRecord {
+        seq: ev.next_seq,
+        step_id: None,
+        tool: tool.to_string(),
+        target: command.trim().to_string(),
+        kind: EvidenceKind::TestBuild,
+        ok: true,
+        meaningful: true,
+        consumed_by: None,
+    });
+}
+
 /// Record helper completion evidence for a verified work-order row.
 pub(crate) fn record_helper_completion(session: &str, step_id: &str, worker: &str) {
     if session.is_empty() {

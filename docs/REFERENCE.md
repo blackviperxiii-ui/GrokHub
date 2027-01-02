@@ -183,6 +183,8 @@ The names are `cargo`, `clippy`, `npm`, `tsc`, `eslint`, `pytest`, `ruff`, `go`,
 
 Todos closed together in a project chat take their evidence in the order the work happened, so an edit and the passing tests after it close both. `todo_write` offers the kind `connector` there, and the older `update` counts as a file edit unless the step names an outside service.
 
+In a project chat, a passing automatic check or a helper's passing acceptance command counts as verification. `git add`, `git commit`, `git switch`, `chmod` and writes to log or temp files need no follow-up check, and source files changed by a shell command are verified automatically.
+
 **What Ship checks.** The card lists what is in the way of a commit. The main ones:
 
 - A reply is running, helper work is open, or the project is in the middle of a merge.
