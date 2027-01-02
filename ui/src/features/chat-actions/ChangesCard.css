@@ -76,7 +76,8 @@
   scroll-margin: var(--space-8);
 }
 
-.changes-steps > li:focus {
+.changes-steps > li:focus,
+.changes-jump-target button:focus {
   outline: 2px solid var(--red);
   outline-offset: 2px;
 }

@@ -179,7 +179,7 @@ function withReason(what: string, err: unknown): string {
 
 function LoadFailed({ message, onRetry, ref }: { message: string; onRetry: () => void; ref?: Ref<HTMLDivElement> }) {
   return (
-    <div ref={ref} className="changes-failed">
+    <div ref={ref} className={ref ? "changes-failed changes-jump-target" : "changes-failed"}>
       <p className="card-detail-line plain" role="alert">
         {message}
       </p>
