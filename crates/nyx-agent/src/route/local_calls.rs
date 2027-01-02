@@ -80,6 +80,57 @@ pub(crate) struct Reader {
 /// Moves inline thinking into `turn.reasoning` and written tool calls into
 /// `turn.calls`, and leaves only the words in `turn.text`.
 pub(crate) fn settle_turn(turn: &mut TurnOutput, tools: &[Value], reader: Reader) -> Settled {
+    settle_with(turn, tools, reader, false)
+}
+
+/// [`settle_turn`], mending calls whose JSON or tool name is slightly off.
+pub(crate) fn settle_mending(turn: &mut TurnOutput, tools: &[Value], reader: Reader) -> Settled {
+    settle_with(turn, tools, reader, true)
+}
+
+/// Whether `mark` stands in `text` outside code.
+pub(crate) fn marks(text: &str, mark: &str) -> bool {
+    find_mark(text, mark).is_some()
+}
+
+fn mended(calls: Vec<Written>, offered: &[&str]) -> Vec<Written> {
+    use crate::local_harness::repair;
+    let mut out = Vec::with_capacity(calls.len());
+    for mut call in calls {
+        if call.name.is_empty() {
+            let found: Option<Vec<Written>> = repair::mend_calls(&call.raw).and_then(|found| {
+                found
+                    .into_iter()
+                    .map(|(name, args)| {
+                        Some(Written::new(repair::mend_name(&name, offered)?, &args))
+                    })
+                    .collect()
+            });
+            match found {
+                Some(found) => out.extend(found),
+                None => out.push(call),
+            }
+            continue;
+        }
+        if offered_name(&call.name, offered).is_none()
+            && let Some(name) = repair::mend_name(&call.name, offered)
+        {
+            call.name = name.to_string();
+        }
+        if call
+            .arguments
+            .as_ref()
+            .is_err_and(|e| e.starts_with("not "))
+            && let Some(fields) = repair::mend_arguments(&call.raw)
+        {
+            call.arguments = Ok(Value::Object(fields).to_string());
+        }
+        out.push(call);
+    }
+    out
+}
+
+fn settle_with(turn: &mut TurnOutput, tools: &[Value], reader: Reader, mend: bool) -> Settled {
     let offered = offered_tool_names(tools);
     let mut parsed = parse_reply(&turn.text, reader, &offered);
     if turn.calls.is_empty() && !offered.is_empty() && !reader.json_only {
@@ -120,6 +171,9 @@ pub(crate) fn settle_turn(turn: &mut TurnOutput, tools: &[Value], reader: Reader
         }
         add_thought(turn, &parsed.thought);
         return Settled::None;
+    }
+    if mend {
+        parsed.calls = mended(parsed.calls, &offered);
     }
     let settled = take_calls(&parsed.calls, tools);
     if let Ok(Some(calls)) = settled {

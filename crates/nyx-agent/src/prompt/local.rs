@@ -830,6 +830,22 @@ impl Prepared {
         })
     }
 
+    /// Ask for `body`'s calls as constrained JSON, whatever the model. False
+    /// when `body` already does or can't.
+    pub(crate) fn constrain_now(&mut self, body: &mut Value, caps: &Caps) -> bool {
+        if self.mode != Mode::Native || self.raw || !caps.llama || !can_constrain(&self.tools) {
+            return false;
+        }
+        constrain_calls(
+            body,
+            &self.tools,
+            self.require_tool,
+            caps.system_role != Some(false),
+        );
+        self.mode = Mode::Constrained;
+        true
+    }
+
     /// Fit the retry after a broken call to this model. `sent` is the body
     /// that failed and `retry` the one about to go.
     pub(crate) fn fit_retry(&mut self, sent: &Value, retry: &mut Value, caps: &Caps) {

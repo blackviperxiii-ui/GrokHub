@@ -1,15 +1,21 @@
 //! Per-model, per-edit-format attempt and failure tracking (local only, never uploaded).
 //!
-//! When a model repeatedly fails hashline edits, the harness switches that model
-//! to plain `search_replace` exact text. Repeated unrecovered failures still
-//! feed into the 2-strike escalation ladder with the last edit format and error.
+//! Each model starts in the format its capability record names. When a model
+//! repeatedly fails hashline edits, the harness switches that model to plain
+//! `search_replace` exact text, and a model whose plain edits keep failing
+//! moves to hashline. Repeated unrecovered failures still feed into the
+//! 2-strike escalation ladder with the last edit format and error.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
+use nyx_core::local_facts::routing::EditStyle;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::route::local_ladder::records;
 
 const FILE_NAME: &str = "edit_format_stats.json";
 const ERROR_CLIP: usize = 300;
@@ -143,6 +149,73 @@ fn normalize_model_id(model_id: &str) -> String {
         .to_string()
 }
 
+/// One model, however it was named: catalog id, added file id or file stem.
+#[derive(Debug, Clone)]
+struct Known {
+    key: String,
+    /// The format its capability record starts it in.
+    start: EditFormat,
+}
+
+/// How long a model's identity and starting format are remembered.
+const REMEMBER: Duration = Duration::from_secs(300);
+
+type Seen = HashMap<(PathBuf, String), (Instant, Known)>;
+static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Default::default);
+
+fn known(config_dir: &Path, model_id: &str) -> Known {
+    let bare = normalize_model_id(model_id);
+    let slot = (config_dir.to_path_buf(), bare.clone());
+    let lock = || SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, hit)) = lock().get(&slot)
+        && at.elapsed() < REMEMBER
+    {
+        return hit.clone();
+    }
+    let found = identify(config_dir, &bare);
+    let mut seen = lock();
+    if seen.len() > 64 {
+        seen.clear();
+    }
+    seen.insert(slot, (Instant::now(), found.clone()));
+    found
+}
+
+fn identify(config_dir: &Path, bare: &str) -> Known {
+    let unknown = || Known {
+        key: bare.to_string(),
+        start: EditFormat::Hashline,
+    };
+    if bare.is_empty() {
+        return unknown();
+    }
+    let file = if bare.ends_with(".gguf") {
+        bare.to_string()
+    } else {
+        format!("{bare}.gguf")
+    };
+    let catalog = nyx_core::local_setup::model_by_id(bare)
+        .or_else(|| crate::route::local_swap::catalog_for(Path::new(&file)));
+    let id = match catalog {
+        Some(m) => m.id.to_string(),
+        None => records::resolve(config_dir, bare)
+            .or_else(|| records::resolve(config_dir, &file))
+            .map_or_else(|| bare.to_string(), |r| r.id),
+    };
+    let Some(record) = records::record_for(config_dir, &id) else {
+        return unknown();
+    };
+    Known {
+        key: normalize_model_id(&id),
+        start: match record.execution.edit_format {
+            EditStyle::Hashline => EditFormat::Hashline,
+            EditStyle::SearchReplace => EditFormat::SearchReplace,
+            EditStyle::ApplyPatch => EditFormat::ApplyPatch,
+            EditStyle::Write => EditFormat::Write,
+        },
+    }
+}
+
 fn clip_error(err: &str) -> String {
     let trimmed = err.trim();
     if trimmed.chars().count() <= ERROR_CLIP {
@@ -168,6 +241,22 @@ fn should_prefer_search_replace(by_format: &BTreeMap<EditFormat, FormatStats>) -
     }
 }
 
+/// Whether a model that starts in `start` now edits by plain text.
+fn chooses_search_replace(
+    start: EditFormat,
+    by_format: &BTreeMap<EditFormat, FormatStats>,
+) -> bool {
+    if start == EditFormat::Hashline {
+        return should_prefer_search_replace(by_format);
+    }
+    let Some(plain) = by_format.get(&EditFormat::SearchReplace) else {
+        return true;
+    };
+    let plain_bad = plain.consecutive_failures >= 3
+        || (plain.attempts >= 4 && plain.failures.saturating_mul(2) > plain.attempts);
+    !plain_bad || should_prefer_search_replace(by_format)
+}
+
 /// Record one edit attempt for `(model_id, format)` strictly on local disk.
 pub fn record(
     config_dir: &Path,
@@ -176,7 +265,7 @@ pub fn record(
     ok: bool,
     error: Option<&str>,
 ) -> EditFormatDecision {
-    let key = normalize_model_id(model_id);
+    let Known { key, start } = known(config_dir, model_id);
     if key.is_empty() {
         return EditFormatDecision {
             switched_to_search_replace: false,
@@ -188,7 +277,7 @@ pub fn record(
         .entry(config_dir.to_path_buf())
         .or_insert_with(|| load_table(config_dir));
     let by_format = table.models.entry(key).or_default();
-    let was_preferring_sr = should_prefer_search_replace(by_format);
+    let was_preferring_sr = chooses_search_replace(start, by_format);
 
     let entry = by_format.entry(format).or_default();
     entry.attempts = entry.attempts.saturating_add(1);
@@ -202,7 +291,7 @@ pub fn record(
         }
     }
     let failure_rate = entry.failure_rate();
-    let now_preferring_sr = should_prefer_search_replace(by_format);
+    let now_preferring_sr = chooses_search_replace(start, by_format);
     let snapshot = table.clone();
     drop(tables);
     save_table(config_dir, &snapshot);
@@ -213,26 +302,35 @@ pub fn record(
     }
 }
 
-/// True when the harness should switch `model_id` from hashline to plain `search_replace`.
-pub fn prefer_search_replace(config_dir: &Path, model_id: &str) -> bool {
-    let key = normalize_model_id(model_id);
+/// The format `model_id` edits in: the one its capability record names, until
+/// its own results here say the other works better.
+pub fn chosen(config_dir: &Path, model_id: &str) -> EditFormat {
+    let Known { key, start } = known(config_dir, model_id);
     if key.is_empty() {
-        return false;
+        return start;
     }
     let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
     let table = tables
         .entry(config_dir.to_path_buf())
         .or_insert_with(|| load_table(config_dir));
-    table
-        .models
-        .get(&key)
-        .is_some_and(should_prefer_search_replace)
+    let none = BTreeMap::new();
+    let by_format = table.models.get(&key).unwrap_or(&none);
+    match (chooses_search_replace(start, by_format), start) {
+        (false, _) => EditFormat::Hashline,
+        (true, EditFormat::Hashline) => EditFormat::SearchReplace,
+        (true, other) => other,
+    }
+}
+
+/// True when `model_id` edits by plain `search_replace` text, without anchors.
+pub fn prefer_search_replace(config_dir: &Path, model_id: &str) -> bool {
+    chosen(config_dir, model_id) != EditFormat::Hashline
 }
 
 /// Read persisted statistics for one `(model_id, format)` pair.
 #[cfg(test)]
 pub fn stats(config_dir: &Path, model_id: &str, format: EditFormat) -> FormatStats {
-    let key = normalize_model_id(model_id);
+    let key = known(config_dir, model_id).key;
     let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
     let table = tables
         .entry(config_dir.to_path_buf())
@@ -294,6 +392,48 @@ mod tests {
         assert_eq!(st.last_error.as_deref(), Some("stale tag 2"));
         assert!(path_for(&dir).exists());
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_model_starts_in_its_records_format_under_any_name() {
+        let dir = crate::harness::test_dir("edit-format-choice");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let coder = "devstral-small2-24b-q4_k_m";
+        let coder_file = "Devstral-Small-2-24B-Instruct-2512-Q4_K_M";
+        let small = "qwen3-4b-q4_k_m";
+
+        assert_eq!(chosen(&dir, coder), EditFormat::Hashline);
+        assert_eq!(chosen(&dir, coder_file), EditFormat::Hashline);
+        assert_eq!(chosen(&dir, small), EditFormat::SearchReplace);
+        assert!(prefer_search_replace(&dir, "Qwen3-4B-Q4_K_M"));
+        assert_eq!(chosen(&dir, "unlisted-model"), EditFormat::Hashline);
+
+        // Recorded by id, read back by file name.
+        record(&dir, coder, EditFormat::Hashline, false, Some("stale"));
+        let d = record(&dir, coder, EditFormat::Hashline, false, Some("stale"));
+        assert!(d.switched_to_search_replace);
+        assert!(prefer_search_replace(&dir, coder_file));
+
+        // Plain edits that keep failing move a model to anchors.
+        for _ in 0..2 {
+            record(
+                &dir,
+                small,
+                EditFormat::SearchReplace,
+                false,
+                Some("no match"),
+            );
+        }
+        assert_eq!(chosen(&dir, small), EditFormat::SearchReplace);
+        record(
+            &dir,
+            small,
+            EditFormat::SearchReplace,
+            false,
+            Some("no match"),
+        );
+        assert_eq!(chosen(&dir, small), EditFormat::Hashline);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

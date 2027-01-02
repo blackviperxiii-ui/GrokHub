@@ -539,6 +539,103 @@ fn two_bad_calls_on_the_device_finish_the_turn_on_a_frontier_model() {
     assert_eq!(escalate::frontier_turn(&cabin.session), None);
 }
 
+/// A device whose tool calls go to a scripted llama-server.
+struct ScriptedRt(super::local_http::HttpLocalRuntime);
+
+impl LocalRuntime for ScriptedRt {
+    fn classify(&self, _t: &str, l: &[&str]) -> Result<Value, String> {
+        Ok(json!({ "label": l[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _t: &str, _m: u32) -> Result<Value, String> {
+        Ok(json!({ "summary": "x" }))
+    }
+    fn difficulty(&self, _t: &str) -> Result<Value, String> {
+        Ok(json!({ "d": 0.2 }))
+    }
+    fn chat_tools(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+    ) -> Result<TurnOutput, String> {
+        self.0.chat_tools(req, cancel)
+    }
+}
+
+fn scripted_turn(
+    name: &str,
+    script: Vec<crate::local_harness::repair::tests::Scripted>,
+) -> (Vec<InputItem>, Vec<Value>, usize) {
+    let cabin = Cabin::new(name, true, plan(HardwareTier::Tier2));
+    std::fs::write(cabin.dir.join("notes-for-the-parser.txt"), "alpha\nbeta\n").unwrap();
+    let engine = crate::local_harness::repair::tests::FakeEngine::start(script);
+    let rt = super::local_http::HttpLocalRuntime::new(&engine.base, "t");
+    let _on = ForceOn::with(Some(Arc::new(ScriptedRt(rt))));
+    let cloud = Frontier::default();
+    let mut history = Vec::new();
+    let out = run_turn(&cabin, &cloud, &mut history);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let online = cloud.seen.lock().unwrap().len();
+    (history, engine.seen(), online)
+}
+
+fn outputs(history: &[InputItem]) -> Vec<&str> {
+    history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::FunctionCallOutput { output, .. } => Some(output.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn repaired_device_calls_finish_the_turn_without_the_cloud() {
+    use crate::local_harness::repair::tests::{calls, cut_call, says};
+    let file = "notes-for-the-parser.txt";
+    let (history, seen, online) = scripted_turn(
+        "stages-repair",
+        vec![
+            calls("read_file", &format!("{{'target_file': '{file}',}}")),
+            calls(
+                "read_file",
+                &format!(r#"{{"file_path":"{file}","limit":1}}"#),
+            ),
+            calls(
+                "read_file",
+                &format!(r#"{{"target_file":"{file}","offset":"2"}}"#),
+            ),
+            cut_call(
+                "read_file",
+                r#"{"offset":2,"limit":1,"target_file":"notes-for"#,
+            ),
+            says(r#"-the-parser.txt"}}]}"#),
+            says("The helper is in notes-for-the-parser.txt."),
+        ],
+    );
+    assert_eq!(online, 0);
+    assert_eq!(seen.len(), 6);
+    let out = outputs(&history);
+    assert_eq!(out.len(), 4, "{out:?}");
+    for (text, want) in out.iter().zip(["beta", "alpha", "beta", "beta"]) {
+        assert!(text.contains(want), "{out:?}");
+    }
+    assert_eq!(escalation_notes(&history), Vec::<String>::new());
+}
+
+#[test]
+fn strikes_count_once_repair_has_failed() {
+    use crate::local_harness::repair::tests::{calls, says};
+    let bad = || calls("read_file", r#"{"limit":1}"#);
+    let listed = || says(r#"{"calls":[{"name":"read_file","arguments":{"limit":1}}]}"#);
+    let (_, seen, online) = scripted_turn(
+        "stages-repair-spent",
+        vec![bad(), bad(), listed(), bad(), bad(), listed()],
+    );
+    // Two steps, each with its two repair generations.
+    assert_eq!(seen.len(), 6);
+    assert_eq!(online, 1);
+}
+
 #[test]
 fn two_bad_calls_with_no_cloud_model_end_the_turn_as_before() {
     let cabin = Cabin::new("stages-strikes-alone", false, plan(HardwareTier::Tier2));
