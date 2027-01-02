@@ -406,12 +406,14 @@ impl ClaudePlanEngine {
                 continue;
             }
             let events = stream.line(&line);
+            let closing = *stream.outcome() != Outcome::Running;
             if let Some(h) = stream.take_fresh_headroom() {
                 // Stamped as it comes, so a chat that ends later with an
                 // older reading doesn't replace a newer one from another.
                 self.headroom = Some((h, unix_now()));
             }
-            for event in events {
+            for mut event in events {
+                gated.keep_reason(&mut event, closing);
                 said_error |= matches!(event, AcpEvent::Err(_));
                 if let AcpEvent::Usage(used) = &event {
                     usage = Some(used.clone());
@@ -675,6 +677,26 @@ impl ClaudePlanEngine {
 struct Gated {
     backed_up: bool,
     refused: Vec<InputItem>,
+    /// Why each failed call failed, by call id.
+    reasons: Vec<(String, String)>,
+}
+
+impl Gated {
+    /// The turn's last line marks every refused call "Not allowed in this
+    /// chat." A row that already said why keeps that reason.
+    fn keep_reason(&mut self, event: &mut AcpEvent, closing: bool) {
+        let AcpEvent::Tool(row) = event else { return };
+        if row.status != "failed" {
+            return;
+        }
+        if closing {
+            if let Some((_, why)) = self.reasons.iter().find(|(id, _)| *id == row.id) {
+                row.detail.clone_from(why);
+            }
+        } else if !row.detail.trim().is_empty() {
+            self.reasons.push((row.id.clone(), row.detail.clone()));
+        }
+    }
 }
 
 /// Most characters of one recapped message, and of the whole recap.
@@ -1481,11 +1503,15 @@ mod tests {
         }
 
         fn cli_asking(dir: &Path, ask: &str) -> PathBuf {
+            cli_asking_then(dir, ask, &[OK])
+        }
+
+        fn cli_asking_then(dir: &Path, ask: &str, done: &[&str]) -> PathBuf {
             let body = format!(
                 "read -r prompt\nprintf '%s\\n' \"$prompt\" > \"{d}/stdin\"\n{ask}read -r answer\nprintf '%s\\n' \"$answer\" > \"{d}/answer\"\n{done}",
                 d = dir.display(),
                 ask = lines_of(&[&init(SID), ask]),
-                done = lines_of(&[OK]),
+                done = lines_of(done),
             );
             use std::os::unix::fs::PermissionsExt;
             let cli = dir.join("claude");
@@ -1546,6 +1572,43 @@ mod tests {
             );
             run(&mut e, "push the branch");
             assert_eq!(answer_of(&dir)["response"]["response"]["behavior"], "allow");
+        }
+
+        #[test]
+        fn a_refused_call_keeps_its_reason_on_its_row() {
+            let (dir, cfg, work) = folders("reason");
+            let _config = crate::perm::ConfigGuard::set(&cfg);
+            let ask = format!(
+                "{}\n{}",
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"git push origin feature"}}]}}"#,
+                command_ask("git push origin feature")
+            );
+            let cli = cli_asking_then(
+                &dir,
+                &ask,
+                &[
+                    r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"hard-class ship: not asked for","is_error":true}]}}"#,
+                    r#"{"type":"result","subtype":"success","is_error":false,"usage":{},"permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_1"},{"tool_name":"Bash","tool_use_id":"toolu_2"}]}"#,
+                ],
+            );
+            let mut e = no_cards(&cli, &work);
+            e.session = SID.into();
+            let rows: Vec<(String, String)> = run(&mut e, "fix the failing test")
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    AcpEvent::Tool(row) if row.status == "failed" => Some((row.id, row.detail)),
+                    _ => None,
+                })
+                .collect();
+            let row = |id: &str, why: &str| (id.to_string(), why.to_string());
+            assert_eq!(
+                rows,
+                [
+                    row("toolu_1", "hard-class ship: not asked for"),
+                    row("toolu_1", "hard-class ship: not asked for"),
+                    row("toolu_2", "Not allowed in this chat."),
+                ]
+            );
         }
 
         #[test]

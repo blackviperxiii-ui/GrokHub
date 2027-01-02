@@ -67,7 +67,7 @@ the same `AcpEvent`s the chat already shows:
 | `stream_event` thinking delta | Thought |
 | `assistant` `tool_use` block | Tool row, in progress, with a short summary of its input |
 | `user` `tool_result` block | Same row, done or failed, output clipped as for native tools |
-| `permission_denied` | Same row, failed, "Not allowed" |
+| `permission_denied` | Same row, failed, with the reason it gave or else "Not allowed" |
 | `assistant.error` | Error. `authentication_failed` reads "Sign in to Claude Code: run `claude auth login`" |
 | `result` | Usage, then the turn ends |
 | Exit with no `result` | Error, then the turn ends |
