@@ -29,12 +29,36 @@ impl Drop for SituationalTurnGuard {
 }
 
 /// Casual chat in a Claude-plan conversation uses the native engine this turn.
-fn casual_plan_turn(text: &str) -> bool {
-    let ask = nyx_agent::route::ask::read(
+/// The words that move the chat onto the plan, attachments, project chats
+/// and follow-ups to Claude's work stay on the plan.
+fn casual_plan_turn(text: &str, cx: &crate::claude_chat::TurnContext) -> bool {
+    use nyx_agent::route::{action_intent, ask};
+    if crate::claude_chat::steer(text) == Some(true)
+        || cx.attached
+        || cx.image
+        || cx.project
+        || (cx.after_plan && crate::claude_chat::follows_up(text))
+    {
+        return false;
+    }
+    let prior_user = action_intent::prior_refs(&cx.prior_user);
+    // The kind of the turn before, read through the few before it, so a
+    // chain of follow-ups keeps the kind of the work it began with.
+    let mut prior = None;
+    for at in prior_user.len().saturating_sub(6)..prior_user.len() {
+        let before = ask::AskContext {
+            prior,
+            prior_user: &prior_user[..at],
+            ..Default::default()
+        };
+        prior = Some(ask::read(prior_user[at], &before).kind);
+    }
+    let ask = ask::read(
         text,
-        &nyx_agent::route::ask::AskContext {
-            // No chat history in scope here; empty matches AskContext::default().
-            prior_user: &[],
+        &ask::AskContext {
+            needs_image: cx.image,
+            prior,
+            prior_user: &prior_user,
             ..Default::default()
         },
     );
@@ -1773,7 +1797,17 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         }
         // Casual chat in a Claude-plan conversation answers on this computer.
         // The saved plan choice stays for the next non-casual turn.
-        let plan_cli = if casual_plan_turn(&text) {
+        let casual = crate::claude_chat::is_on(&config_dir, &conversation_id)
+            && casual_plan_turn(
+                &text,
+                &crate::claude_chat::TurnContext {
+                    attached: !attachments.is_empty(),
+                    image: !message.images.is_empty(),
+                    project: code_session,
+                    ..crate::claude_chat::TurnContext::read(&config_dir, &conversation_id)
+                },
+            );
+        let plan_cli = if casual {
             None
         } else {
             match crate::claude_chat::turn_cli(&config_dir, &conversation_id, &route.workspace) {
@@ -1806,7 +1840,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         );
         // Outside `system`: the engine keeps that for the whole chat, and a
         // reply that quotes the goal is no echo of the rules.
-        nyx_agent::prefix_cache::set_goal(&conversation_id, &chat_goal(&config_dir, &resume));
+        let goal = chat_goal(&config_dir, &resume);
+        nyx_agent::prefix_cache::set_goal(&conversation_id, &goal);
         // Show thinking is on until Settings turns it off. Code always streams
         // its thoughts. The router asks a model for its thinking to match.
         // The index is this turn's own rules, so an echoed sentence
@@ -1861,7 +1896,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             plan.set_cli(cli);
             // Read-only for a side answer, as the native gate is. It shows
             // no card: each call Claude Code asks about is answered at once
-            // by the hard rails, so nothing waits on a person.
+            // by the native gate, so nothing waits on a person.
             plan.set_read_only(route.session == SessionMode::Btw);
             // The store decides which session goes on: the one kept for this
             // folder (also after a restart), or a new one when the chat was
@@ -1874,6 +1909,12 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 None => {}
             }
             plan.set_workspace(route.workspace.clone());
+            plan.set_goal(&goal);
+            plan.set_missed(crate::claude_chat::missed(
+                &config_dir,
+                &conversation_id,
+                &route.workspace,
+            ));
             plan_ran = true;
             plan
         } else {
@@ -2338,6 +2379,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         };
         // Kept so the chat goes on with the same session after a restart.
         if let Some(plan) = plan.as_mut().filter(|_| on_plan) {
+            let seen = plan.take_seen();
             if let Some(session) = plan.session() {
                 let _ = crate::claude_chat::remember_session(
                     &config_dir,
@@ -2345,6 +2387,14 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     session,
                     plan.workspace(),
                 );
+                if let Some(seen) = seen {
+                    let _ = crate::claude_chat::remember_seen(
+                        &config_dir,
+                        &conversation_id,
+                        session,
+                        seen,
+                    );
+                }
             }
             // How much of the plan's limit is used, for Settings.
             if let Some((reading, seen_at)) = plan.take_headroom() {
@@ -2361,14 +2411,93 @@ mod tests {
 
     #[test]
     fn casual_chat_in_a_claude_plan_stays_on_the_native_engine() {
-        assert!(casual_plan_turn("hi"));
-        assert!(casual_plan_turn("what is a monad?"));
+        use crate::claude_chat::TurnContext;
+        let idle = TurnContext::default();
+        assert!(casual_plan_turn("hi", &idle));
+        assert!(casual_plan_turn("what is a monad?", &idle));
         assert!(!casual_plan_turn(
-            "should I sell my stocks to pay off the mortgage?"
+            "should I sell my stocks to pay off the mortgage?",
+            &idle
         ));
         assert!(!casual_plan_turn(
-            "Refactor the payment service and the ledger across every crate in the repo"
+            "Refactor the payment service and the ledger across every crate in the repo",
+            &idle
         ));
+        let chatty = TurnContext {
+            prior_user: vec!["hello".into()],
+            ..TurnContext::default()
+        };
+        assert!(casual_plan_turn("hi", &chatty));
+        assert!(casual_plan_turn("sure", &chatty));
+    }
+
+    #[test]
+    fn follow_ups_and_the_switch_phrase_stay_on_the_claude_plan() {
+        use crate::claude_chat::TurnContext;
+        let idle = TurnContext::default();
+        for phrase in [
+            "from now on, use Claude",
+            "From now on use Claude",
+            "use my Claude plan",
+            "switch this chat to Claude",
+            "run this chat on Claude",
+        ] {
+            assert!(!casual_plan_turn(phrase, &idle), "{phrase}");
+        }
+        let attached = TurnContext {
+            attached: true,
+            ..TurnContext::default()
+        };
+        let project = TurnContext {
+            project: true,
+            ..TurnContext::default()
+        };
+        assert!(!casual_plan_turn("what is this?", &attached));
+        assert!(!casual_plan_turn("hi", &project));
+
+        for work in [
+            "Debug why src/parser.rs panics with an index out of bounds error in parse_header()",
+            "my app keeps crashing on startup, can you debug it",
+        ] {
+            let after = TurnContext {
+                prior_user: vec![work.into()],
+                after_plan: true,
+                ..TurnContext::default()
+            };
+            for reply in [
+                "go ahead",
+                "yes, do it",
+                "continue",
+                "keep going",
+                "option 2",
+                "try again",
+                "undo that",
+                "apply it",
+                "why did you do that?",
+                "yes",
+                "sure",
+                "let's do it",
+                "is it fixed?",
+                "no",
+            ] {
+                assert!(!casual_plan_turn(reply, &after), "{reply} after {work}");
+            }
+            // Small talk after the work is still answered natively.
+            assert!(casual_plan_turn("thanks", &after));
+            assert!(casual_plan_turn("what is a monad?", &after));
+        }
+        // The chat's earlier words carry a follow-up the list doesn't name.
+        let chain = TurnContext {
+            prior_user: vec![
+                "Debug why src/parser.rs panics with an index out of bounds error in parse_header()"
+                    .into(),
+                "is that safe?".into(),
+            ],
+            after_plan: true,
+            ..TurnContext::default()
+        };
+        assert!(casual_plan_turn("is that safe?", &idle));
+        assert!(!casual_plan_turn("is that safe?", &chain));
     }
 
     #[test]

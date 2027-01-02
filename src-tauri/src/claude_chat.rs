@@ -55,6 +55,193 @@ pub struct SeenHeadroom {
 pub struct SavedSession {
     pub id: String,
     pub cwd: PathBuf,
+    /// How many of the chat's saved messages the session has seen. `None`
+    /// for a session saved before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<usize>,
+}
+
+/// What decides, besides its words, whether a turn of a chat on the plan
+/// stays there.
+#[derive(Debug, Clone, Default)]
+pub struct TurnContext {
+    /// Earlier user messages of the chat, oldest first.
+    pub prior_user: Vec<String>,
+    /// Claude answered the chat's last turn.
+    pub after_plan: bool,
+    /// The turn carries a file or a picture.
+    pub attached: bool,
+    /// The turn carries a picture.
+    pub image: bool,
+    /// The chat works on a project.
+    pub project: bool,
+}
+
+impl TurnContext {
+    /// The chat's history as saved, so it holds after a restart too.
+    pub fn read(dir: &Path, id: &str) -> Self {
+        let Ok(info) = nyx_agent::load_session(id) else {
+            return Self::default();
+        };
+        let input = info.input();
+        let said = nyx_agent::message_pairs(&info).len();
+        let after_plan = read(dir)
+            .sessions
+            .get(id)
+            .is_some_and(|saved| match saved.seen {
+                Some(seen) => seen > 0 && seen == said,
+                None => info.model == claude_plan::engine::MODEL,
+            });
+        Self {
+            prior_user: nyx_agent::route::action_intent::prior_user_texts(&input, input.len()),
+            after_plan,
+            ..Self::default()
+        }
+    }
+}
+
+/// A short reply that agrees to, picks from or goes on with what the last
+/// turn said: "yes", "option 2", "undo that".
+pub fn follows_up(text: &str) -> bool {
+    const AGREE: &[&str] = &[
+        "yes",
+        "yep",
+        "yeah",
+        "yup",
+        "yea",
+        "ya",
+        "y",
+        "sure",
+        "ok",
+        "okay",
+        "k",
+        "alright",
+        "absolutely",
+        "definitely",
+        "certainly",
+        "correct",
+        "confirm",
+        "confirmed",
+        "approve",
+        "approved",
+        "affirmative",
+        "agreed",
+        "lgtm",
+        "proceed",
+        "continue",
+        "resume",
+        "retry",
+        "redo",
+        "undo",
+        "revert",
+        "rollback",
+        "apply",
+        "implement",
+        "both",
+        "neither",
+        "next",
+        "why",
+        "again",
+        "explain",
+        "no",
+        "nope",
+    ];
+    const LEAD: &[&str] = &["please", "pls", "oh", "well", "and", "then", "now", "just"];
+    const PHRASES: &[&str] = &[
+        "go ahead",
+        "is it fixed",
+        "is it done",
+        "did it work",
+        "what happened",
+        "what now",
+        "what else",
+        "whats next",
+        "go on",
+        "go for it",
+        "go with",
+        "go back",
+        "keep going",
+        "carry on",
+        "do it",
+        "do that",
+        "do this",
+        "do so",
+        "do the",
+        "do both",
+        "lets do",
+        "lets go",
+        "make it",
+        "make that",
+        "make the change",
+        "sounds good",
+        "sounds great",
+        "sounds right",
+        "that works",
+        "works for me",
+        "looks good",
+        "of course",
+        "try again",
+        "try it",
+        "try that",
+        "try the",
+        "one more",
+        "roll back",
+        "run it",
+        "run that",
+        "fix it",
+        "fix that",
+        "ship it",
+        "push it",
+        "commit it",
+        "send it",
+        "delete it",
+        "remove it",
+        "use it",
+        "use that",
+        "use the",
+        "start it",
+        "get it done",
+        "have at it",
+        "what about",
+        "how about",
+        "same for",
+        "same thing",
+        "the first",
+        "the second",
+        "the third",
+        "the last",
+        "the other",
+        "first one",
+        "second one",
+        "third one",
+        "that one",
+        "this one",
+        "all right",
+    ];
+    const PICKS: &[&str] = &["option", "choice", "number", "approach", "step"];
+    let lower = text.to_lowercase().replace(['\'', '\u{2019}'], "");
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 8 {
+        return false;
+    }
+    let from = words
+        .iter()
+        .position(|w| !LEAD.contains(w))
+        .unwrap_or(words.len());
+    let rest = &words[from..];
+    let Some(first) = rest.first() else {
+        // "please" alone agrees too.
+        return words.iter().any(|w| matches!(*w, "please" | "pls"));
+    };
+    let numbered = |w: &str| w.len() <= 2 && w.chars().all(|c| c.is_ascii_digit());
+    let joined = format!("{} ", rest.join(" "));
+    AGREE.contains(first)
+        || PHRASES.iter().any(|p| joined.starts_with(&format!("{p} ")))
+        || (rest.len() == 1 && numbered(first))
+        || (PICKS.contains(first) && rest.get(1).is_some_and(|w| numbered(w) || w.len() == 1))
 }
 
 /// One writer at a time, so two quick switches don't drop one.
@@ -174,12 +361,47 @@ pub fn remember_session(dir: &Path, id: &str, session: &str, cwd: &Path) -> Resu
                 SavedSession {
                     id: session.to_string(),
                     cwd: cwd.to_path_buf(),
+                    seen: None,
                 },
             );
         }
         Ok(())
     })
     .map(|_| ())
+}
+
+/// Keeps how many of the chat's saved messages `session` has seen.
+pub fn remember_seen(dir: &Path, id: &str, session: &str, seen: usize) -> Result<(), String> {
+    change(dir, |chats| {
+        if let Some(saved) = chats.sessions.get_mut(id).filter(|s| s.id == session) {
+            saved.seen = Some(seen);
+        }
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+/// The chat's saved messages that the session its next turn in `cwd` runs
+/// on hasn't seen: those answered elsewhere since its last turn, or all of
+/// them when that turn starts a new session.
+pub fn missed(dir: &Path, id: &str, cwd: &Path) -> Vec<(String, String)> {
+    let from = match read(dir).sessions.get(id).filter(|s| s.cwd == cwd) {
+        Some(saved) => match saved.seen {
+            Some(seen) => seen,
+            None => return Vec::new(),
+        },
+        None => 0,
+    };
+    let Ok(info) = nyx_agent::load_session(id) else {
+        return Vec::new();
+    };
+    let said = nyx_agent::message_pairs(&info);
+    // Fewer messages than seen: a compaction folded them into a summary.
+    let from = if from > said.len() { 0 } else { from };
+    said.into_iter()
+        .skip(from)
+        .map(|(role, text)| (role, nyx_core::redact_secret_words(&text)))
+        .collect()
 }
 
 /// Keeps a turn's limit reading for Settings, while chats are allowed.
@@ -334,6 +556,63 @@ mod tests {
         remember_session(&dir, "chat-a", "sid-2", app).unwrap();
         set_allowed(&dir, false).unwrap();
         assert_eq!(read(&dir).sessions, BTreeMap::new());
+    }
+
+    #[test]
+    fn messages_answered_elsewhere_are_missed_until_a_plan_turn_saw_them() {
+        let dir = scratch("missed");
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
+        let app = Path::new("/home/user/my-app");
+        let id = "shell-missed";
+        let say = |ask: &str, reply: &str| {
+            let item = |role: &str, text: &str| nyx_agent::InputItem::Message {
+                role: role.into(),
+                content: vec![nyx_agent::ContentPart::InputText(text.into())],
+            };
+            nyx_agent::record_turn(
+                id,
+                "/home/user/my-app",
+                "grok",
+                &[item("user", ask), item("assistant", reply)],
+                &nyx_agent::Usage::default(),
+                "",
+                ask,
+            )
+            .unwrap();
+        };
+        let pair = |role: &str, text: &str| (role.to_string(), text.to_string());
+        set_allowed(&dir, true).unwrap();
+        set_chat(&dir, id, true).unwrap();
+        assert!(missed(&dir, id, app).is_empty());
+
+        say("hi", "hello");
+        assert_eq!(
+            missed(&dir, id, app),
+            vec![pair("user", "hi"), pair("assistant", "hello")],
+            "a new session has seen nothing"
+        );
+        assert!(!TurnContext::read(&dir, id).after_plan);
+
+        say("fix the parser", "fixed");
+        remember_session(&dir, id, "sid-1", app).unwrap();
+        assert!(
+            missed(&dir, id, app).is_empty(),
+            "an older save says nothing"
+        );
+        remember_seen(&dir, id, "sid-1", 4).unwrap();
+        remember_session(&dir, id, "sid-1", app).unwrap();
+        assert!(missed(&dir, id, app).is_empty());
+        let cx = TurnContext::read(&dir, id);
+        assert!(cx.after_plan);
+        assert_eq!(cx.prior_user, ["hi", "fix the parser"]);
+
+        say("thanks", "anytime");
+        assert_eq!(
+            missed(&dir, id, app),
+            vec![pair("user", "thanks"), pair("assistant", "anytime")]
+        );
+        assert!(!TurnContext::read(&dir, id).after_plan);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

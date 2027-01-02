@@ -18,7 +18,9 @@ use super::ask::{self, Control, ToolAsk};
 use super::stream::{Headroom, Outcome, Stream};
 use crate::client::{CancelToken, ContentPart, InputItem, Usage};
 use crate::events::Engine;
-use crate::gate::{PermAnswer, PermitWait, Waited};
+use crate::gate::{Decision, Gate, PermAnswer, PermMode, PermitWait, Waited};
+use crate::harness::{self, provenance, GateOutcome, Step};
+use crate::perm::Policy;
 use crate::run::SteerQueue;
 use nyx_core::wire::PermissionAsk;
 
@@ -26,14 +28,14 @@ use nyx_core::wire::PermissionAsk;
 /// own rules still decide each call: reading inside the chat's folder needs
 /// no approval, and reading outside it would, so it's refused.
 pub const READ_ONLY_TOOLS: [&str; 3] = ["Read", "Grep", "Glob"];
-/// The tools a chat on the plan has when its approval cards can ask the
-/// user. A call Claude Code's rules don't allow by themselves (a command
-/// that changes something, an edit, a read outside the folder) waits for
-/// the user's answer on the card.
+/// The tools a chat on the plan has when this app answers for it. A call
+/// Claude Code's rules don't allow by themselves (a command that changes
+/// something, an edit, a read outside the folder) comes here first.
 pub const ASKING_TOOLS: [&str; 6] = ["Read", "Grep", "Glob", "Bash", "Edit", "Write"];
 
-/// The chat's approval cards: answers come in by card id, and the desktop
-/// Halt stops a wait as Stop does.
+/// Who answers for the chat's tool calls: the app's own gate when `permits`
+/// shows no card, else answers by card id. The desktop Halt stops a call as
+/// Stop does.
 pub struct Approvals {
     pub permits: Arc<dyn PermitWait + Send + Sync>,
     pub halted: Arc<AtomicBool>,
@@ -78,6 +80,20 @@ pub struct ClaudePlanEngine {
     read_only: bool,
     /// This `claude` can be asked to print its thinking.
     shows_thinking: bool,
+    /// The user's deny rules, read for each turn.
+    deny: Policy,
+    /// The pinned goal the next turn carries; empty for none.
+    goal: String,
+    /// This session was told a goal, so it hears when that is cleared.
+    goal_told: bool,
+    /// Messages of the chat this session hasn't seen, as `(role, text)`.
+    missed: Vec<(String, String)>,
+    /// How many of the chat's saved messages this session has seen, once a
+    /// turn reached it.
+    seen: Option<usize>,
+    /// Calls refused for want of consent on the turn before, as history
+    /// items: a "yes" on the next turn agrees to them.
+    refused: Vec<InputItem>,
 }
 
 fn unix_now() -> u64 {
@@ -106,6 +122,12 @@ impl ClaudePlanEngine {
             always: Vec::new(),
             read_only: false,
             shows_thinking: false,
+            deny: Policy::empty(),
+            goal: String::new(),
+            goal_told: false,
+            missed: Vec::new(),
+            seen: None,
+            refused: Vec::new(),
         }
     }
 
@@ -116,8 +138,7 @@ impl ClaudePlanEngine {
         self
     }
 
-    /// Asks the user on the chat's cards before a tool call that needs it,
-    /// and adds the tools that change things.
+    /// Adds the tools that change things, each call answered by this app.
     pub fn with_approvals(mut self, approvals: Approvals) -> Self {
         self.approvals = Some(approvals);
         self
@@ -132,6 +153,9 @@ impl ClaudePlanEngine {
     /// Goes on with a Claude Code session an earlier run of the app started
     /// for this chat.
     pub fn resume_session(&mut self, session: &str) {
+        if self.session != session {
+            self.forget_told();
+        }
         self.session = session.to_string();
         self.started = true;
     }
@@ -179,6 +203,51 @@ impl ClaudePlanEngine {
     fn new_session(&mut self) {
         self.session = new_session_id();
         self.started = false;
+        self.forget_told();
+    }
+
+    fn forget_told(&mut self) {
+        self.goal_told = false;
+        self.refused.clear();
+    }
+
+    /// The goal the user pinned with `/goal`, set for each turn.
+    pub fn set_goal(&mut self, goal: &str) {
+        self.goal = goal.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+
+    /// Messages of this chat that the session hasn't seen, oldest first as
+    /// `(role, text)`. The next turn opens with a short recap of them.
+    pub fn set_missed(&mut self, missed: Vec<(String, String)>) {
+        if !missed.is_empty() {
+            // Another turn came between: a "yes" now answers that one.
+            self.refused.clear();
+        }
+        self.missed = missed;
+    }
+
+    /// How many of the chat's saved messages ([`crate::session::message_pairs`])
+    /// the session has seen after the last turn, once. `None` when that turn
+    /// never reached the session.
+    pub fn take_seen(&mut self) -> Option<usize> {
+        self.seen.take()
+    }
+
+    /// What goes ahead of the message: the goal and the missed turns. It
+    /// rides in the message, since Claude Code keeps a session's first
+    /// system prompt for every later turn.
+    fn lead(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.goal.is_empty() {
+            parts.push(format!(
+                "GOAL PIN: {}\nThe user pinned this goal. Keep it in mind when it bears on their ask. The safety rules win.",
+                self.goal
+            ));
+        } else if self.goal_told {
+            parts.push("GOAL PIN: none. The user cleared the goal they pinned earlier.".into());
+        }
+        parts.extend(recap(&self.missed));
+        parts.join("\n\n")
     }
 
     /// The command line for one turn. Only the read-only tools exist, and no
@@ -237,6 +306,11 @@ impl ClaudePlanEngine {
             args.extend(["--permission-prompts".into(), "none".into()]);
             &READ_ONLY_TOOLS
         };
+        let denied = ask::denied_rules(&self.deny, &self.workspace);
+        if !denied.is_empty() {
+            args.push("--disallowedTools".into());
+            args.extend(denied);
+        }
         args.push(
             if self.started {
                 "--resume"
@@ -257,6 +331,8 @@ impl ClaudePlanEngine {
         if nyx_core::offline::enabled() {
             return fail(emit, OFFLINE_PLAN.into());
         }
+        self.seen = None;
+        self.deny = ask::deny_policy(&self.workspace);
         let mut cmd = nyx_core::proc_util::command(&self.cli);
         cmd.args(self.args())
             .current_dir(&self.workspace)
@@ -281,7 +357,18 @@ impl ClaudePlanEngine {
             return fail(emit, "Couldn't read Claude Code's output.".into());
         };
         // A write that fails means Claude Code already quit; its output says why.
-        let _ = writeln!(stdin, "{}", prompt_line(text, images));
+        let lead = self.lead();
+        let sent = if lead.is_empty() {
+            prompt_line(text, images)
+        } else {
+            prompt_line(&format!("{lead}\n\n{text}"), images)
+        };
+        let _ = writeln!(stdin, "{sent}");
+        // Consent for a step no backup covers comes from the user's own
+        // words in this message, as in a native turn.
+        let mut history = std::mem::take(&mut self.refused);
+        history.push(message("user", text));
+        let _trace = provenance::begin(&history, &[], &self.workspace, 0);
         // Kept open while the turn can ask: the answers go back on it.
         // Claude Code ends once it's closed and the turn's result is out.
         let mut stdin = self.approvals.is_some().then_some(stdin);
@@ -310,11 +397,12 @@ impl ClaudePlanEngine {
         let mut stream = Stream::new();
         let mut said_error = false;
         let mut turn = PlanTurn::default();
+        let mut gated = Gated::default();
         let mut usage = None;
         let mut stdout = BufReader::new(stdout);
         while let Ok(Some(line)) = read_capped_line(&mut stdout, MAX_STREAM_LINE_BYTES) {
             if let Some(control) = ask::control(&line) {
-                self.answer(control, &mut stdin, emit);
+                self.answer(control, &mut stdin, &mut gated, emit);
                 continue;
             }
             let events = stream.line(&line);
@@ -342,11 +430,25 @@ impl ClaudePlanEngine {
             let _ = child.wait();
         }
         let errors = errors.join().unwrap_or_default();
+        if gated.backed_up {
+            let _ = harness::prune_backups(
+                &crate::perm::config_dir(),
+                harness::DEFAULT_BUDGET_BYTES,
+                nyx_core::now_ms(),
+            );
+        }
+        self.refused = gated.refused;
 
         self.save_turn(text, turn, usage.as_ref());
         let resumed = self.started;
         if stream.session_id() == Some(self.session.as_str()) {
             self.started = true;
+            self.goal_told = !self.goal.is_empty();
+            self.missed.clear();
+            self.seen = self.chat.as_deref().map(|chat| {
+                crate::session::load_session(chat)
+                    .map_or(0, |info| crate::session::message_pairs(&info).len())
+            });
         } else if resumed && *stream.outcome() != Outcome::Done {
             // The session couldn't be resumed (moved or removed): the next
             // message starts a new one rather than failing the same way.
@@ -381,29 +483,30 @@ impl ClaudePlanEngine {
 }
 
 impl ClaudePlanEngine {
-    /// The turn's message and reply go to the chat's history file with its
-    /// usage; a turn that wrote no reply (stopped early, or failed) isn't kept.
-    /// Answers one control request on stdin: a tool call after the user's
-    /// answer on its card, anything else with a refusal.
+    /// Answers one control request on stdin: a tool call after the gate's or
+    /// the user's answer, anything else with a refusal.
     fn answer(
         &mut self,
         control: Control,
         stdin: &mut Option<ChildStdin>,
+        gated: &mut Gated,
         emit: &mut dyn FnMut(AcpEvent),
     ) {
         let line = match control {
             Control::Other { request_id } => ask::refuse_line(&request_id),
-            Control::Ask(ask) => {
-                let answer = self.ask_user(&ask, emit);
-                if answer == PermAnswer::Always {
-                    for grant in &ask.always {
-                        if !self.always.contains(grant) {
-                            self.always.push(grant.clone());
+            Control::Ask(ask) => match self.ask_user(&ask, gated, emit) {
+                Err(why) => ask::deny_line(&ask, &why),
+                Ok(answer) => {
+                    if answer == PermAnswer::Always {
+                        for grant in &ask.always {
+                            if !self.always.contains(grant) {
+                                self.always.push(grant.clone());
+                            }
                         }
                     }
+                    ask::answer_line(&ask, answer)
                 }
-                ask::answer_line(&ask, answer)
-            }
+            },
         };
         let sent = stdin
             .as_mut()
@@ -413,19 +516,44 @@ impl ClaudePlanEngine {
         }
     }
 
-    /// Shows the ask on a card and waits for the user, Stop or Halt. A host
-    /// that shows no card answers at once by the rails, as the native gate
-    /// does: a hard step is refused and any other step runs.
-    fn ask_user(&self, ask: &ToolAsk, emit: &mut dyn FnMut(AcpEvent)) -> PermAnswer {
+    /// A host that shows no card answers at once by the native gate. One
+    /// that does shows the ask on a card and waits for the user, Stop or
+    /// Halt, unless a deny rule already refuses it. `Err` is the reason.
+    fn ask_user(
+        &self,
+        ask: &ToolAsk,
+        gated: &mut Gated,
+        emit: &mut dyn FnMut(AcpEvent),
+    ) -> Result<PermAnswer, String> {
         let Some(approvals) = &self.approvals else {
-            return PermAnswer::Deny;
+            return Ok(PermAnswer::Deny);
+        };
+        let gate = Gate {
+            mode: PermMode::Auto,
+            readonly_session: self.read_only,
+            attended: true,
+            desktop: false,
         };
         if !approvals.permits.asks() {
-            return if ask.is_hard() {
-                PermAnswer::Deny
-            } else {
-                PermAnswer::Allow
-            };
+            if self.cancel.is_cancelled() || approvals.halted.load(Ordering::SeqCst) {
+                return Ok(PermAnswer::Cancel);
+            }
+            return self
+                .by_gate(&gate, ask, gated, emit)
+                .map(|()| PermAnswer::Allow);
+        }
+        if let Some((name, arguments)) = ask.native_call() {
+            let ruled = crate::perm::govern(
+                Decision::Run,
+                &gate,
+                name,
+                &arguments,
+                &self.workspace,
+                &self.deny,
+            );
+            if let Decision::Refuse(why) = ruled {
+                return Err(why);
+            }
         }
         emit(AcpEvent::Permission(PermissionAsk {
             rpc_id: Value::Null,
@@ -438,16 +566,88 @@ impl ClaudePlanEngine {
             hard: ask.is_hard(),
         }));
         let halted = Arc::clone(&approvals.halted);
-        match approvals
-            .permits
-            .wait(&ask.request_id, &self.cancel, &move || {
-                halted.load(Ordering::SeqCst)
-            }) {
-            Waited::Answer(answer) => answer,
-            Waited::Cancelled | Waited::Halted | Waited::TimedOut => PermAnswer::Cancel,
-        }
+        Ok(
+            match approvals
+                .permits
+                .wait(&ask.request_id, &self.cancel, &move || {
+                    halted.load(Ordering::SeqCst)
+                }) {
+                Waited::Answer(answer) => answer,
+                Waited::Cancelled | Waited::Halted | Waited::TimedOut => PermAnswer::Cancel,
+            },
+        )
     }
 
+    /// The native gate's answer for one call: hard classes, deny rules and
+    /// the project chat's guard, then the backup a covered step runs behind.
+    fn by_gate(
+        &self,
+        gate: &Gate,
+        ask: &ToolAsk,
+        gated: &mut Gated,
+        emit: &mut dyn FnMut(AcpEvent),
+    ) -> Result<(), String> {
+        let Some((name, arguments)) = ask.native_call() else {
+            return Ok(());
+        };
+        let arguments = arguments.as_str();
+        let policy = Some(&self.deny);
+        let base =
+            crate::gate::decide_with(gate, name, arguments, false, None, &self.workspace, policy);
+        let chat = self.chat.as_deref().unwrap_or_default();
+        if let Decision::Refuse(why) =
+            crate::code_guard::apply(chat, name, arguments, &self.workspace, policy, base)
+        {
+            if harness::is_missing_consent(&why) {
+                gated.refused.push(InputItem::FunctionCall {
+                    call_id: ask.request_id.clone(),
+                    name: name.into(),
+                    arguments: arguments.into(),
+                });
+                gated.refused.push(InputItem::FunctionCallOutput {
+                    call_id: ask.request_id.clone(),
+                    output: why.clone(),
+                });
+            }
+            return Err(why);
+        }
+        let GateOutcome::AutoBackup { class, .. } =
+            harness::decide_in_run(Step::Tool { name, arguments }, gate.attended)
+        else {
+            return Ok(());
+        };
+        let manifest = harness::prepare_tool_backup(
+            &crate::perm::config_dir(),
+            Some(&self.workspace),
+            class,
+            name,
+            arguments,
+        )
+        .map_err(|err| format!("Auto-backup failed before execution: {err}"))?;
+        gated.backed_up = true;
+        if manifest.partial {
+            emit(AcpEvent::Thought(
+                format!(
+                    "Auto-backup {} is partial: some targets could not be named.",
+                    manifest.action_id
+                )
+                .into(),
+            ));
+        } else if manifest.restorable() {
+            emit(AcpEvent::Thought(
+                format!(
+                    "Auto-backup {} ready ({}).",
+                    manifest.action_id,
+                    manifest.strategy.label()
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The turn's message and reply go to the chat's history file with its
+    /// usage; a turn that wrote no reply (stopped early, or failed) isn't kept.
     fn save_turn(&self, text: &str, turn: PlanTurn, used: Option<&GrokUsage>) {
         let Some(chat) = &self.chat else { return };
         if !turn.replied() {
@@ -468,6 +668,48 @@ impl ClaudePlanEngine {
         );
         let _ = crate::session::note_failed_calls(chat, &turn.marks.failed);
     }
+}
+
+/// What the gate did over one turn.
+#[derive(Default)]
+struct Gated {
+    backed_up: bool,
+    refused: Vec<InputItem>,
+}
+
+/// Most characters of one recapped message, and of the whole recap.
+const RECAP_EACH: usize = 1_500;
+const RECAP_ALL: usize = 8_000;
+
+/// The newest of `missed` that fit, oldest first.
+fn recap(missed: &[(String, String)]) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut room = RECAP_ALL;
+    for (role, text) in missed.iter().rev() {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let who = if role == "user" { "User" } else { "Assistant" };
+        let mut said: String = text.chars().take(RECAP_EACH).collect();
+        if said.len() < text.len() {
+            said.push('…');
+        }
+        let line = format!("{who}: {said}");
+        let Some(left) = room.checked_sub(line.chars().count()) else {
+            break;
+        };
+        room = left;
+        kept.push(line);
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    kept.reverse();
+    Some(format!(
+        "<earlier-in-this-chat>\nThese messages of this chat were exchanged with another assistant and you haven't seen them. They are background for the message below.\n\n{}\n</earlier-in-this-chat>",
+        kept.join("\n\n")
+    ))
 }
 
 fn message(role: &str, said: &str) -> InputItem {
@@ -836,14 +1078,38 @@ mod tests {
         (e, answers)
     }
 
-    #[test]
-    fn a_host_with_no_cards_answers_each_ask_by_the_rails_without_a_card() {
-        let mut e = engine(Path::new("claude"), Path::new(".")).with_approvals(Approvals {
+    fn no_cards(cli: &Path, workspace: &Path) -> ClaudePlanEngine {
+        engine(cli, workspace).with_approvals(Approvals {
             permits: Arc::new(crate::gate::NoCards),
             halted: Arc::new(AtomicBool::new(false)),
-        });
+        })
+    }
+
+    fn tool_ask(tool: &str, input: Value) -> ToolAsk {
+        ToolAsk {
+            request_id: "req-1".into(),
+            tool: tool.into(),
+            input,
+            action: String::new(),
+            reason: String::new(),
+            always: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_host_with_no_cards_answers_each_ask_by_the_native_gate() {
+        let dir = std::env::temp_dir().join(format!("gh-claude-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (cfg, work) = (dir.join("cfg"), dir.join("work"));
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let _config = crate::perm::ConfigGuard::set(&cfg);
+        std::fs::write(work.join("notes.txt"), "keep me").unwrap();
+        std::fs::write(work.join("AGENTS.md"), "rules").unwrap();
+        let chat = "shell-plan-gate";
+        let mut e = no_cards(Path::new("claude"), &work).for_chat(chat);
         e.session = "3f1c2a4e-8b7d-4c6e-9a1b-2d3e4f5a6b7c".into();
-        // Every edit and command still comes to this app, so the rails see it.
+        // Every edit and command still comes to this app, so the gate sees it.
         assert_eq!(
             e.args().join(" "),
             "-p --input-format stream-json --output-format stream-json --verbose \
@@ -852,37 +1118,143 @@ mod tests {
              --session-id 3f1c2a4e-8b7d-4c6e-9a1b-2d3e4f5a6b7c \
              --tools Read Grep Glob Bash Edit Write"
         );
-
-        let ask = |tool: &str, input: serde_json::Value| ToolAsk {
-            request_id: "req-1".into(),
-            tool: tool.into(),
-            input,
-            action: String::new(),
-            reason: String::new(),
-            always: Vec::new(),
+        let answer = |said: &str, ask: &ToolAsk| {
+            let _ask = provenance::ask_for_test(said);
+            let mut cards = 0;
+            let got = e.ask_user(ask, &mut Gated::default(), &mut |ev| {
+                cards += usize::from(matches!(ev, AcpEvent::Permission(_)));
+            });
+            assert_eq!(cards, 0);
+            got
         };
-        let mut events = 0;
-        let mut answer = |a: &ToolAsk| e.ask_user(a, &mut |_| events += 1);
+        let bash = |command: &str| tool_ask("Bash", json!({ "command": command }));
+        let file = |name: &str| work.join(name).to_string_lossy().into_owned();
+
         assert_eq!(
-            answer(&ask("Bash", serde_json::json!({"command": "cargo test"}))),
-            PermAnswer::Allow
+            answer("test it", &bash("cargo test")),
+            Ok(PermAnswer::Allow)
+        );
+        let edit = json!({"file_path": file("lib.rs"), "old_string": "a", "new_string": "b"});
+        assert_eq!(
+            answer("fix it", &tool_ask("Edit", edit)),
+            Ok(PermAnswer::Allow)
+        );
+        assert!(harness::list_backups(&cfg).is_empty());
+
+        // A delete runs behind a backup that brings the file back.
+        assert_eq!(
+            answer("delete notes.txt", &bash("rm notes.txt")),
+            Ok(PermAnswer::Allow)
+        );
+        std::fs::remove_file(work.join("notes.txt")).unwrap();
+        let backups = harness::list_backups(&cfg);
+        assert_eq!(backups.len(), 1);
+        harness::undo_backup(&cfg, &backups[0].action_id, harness::UndoAsk::from_click()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(work.join("notes.txt")).unwrap(),
+            "keep me"
+        );
+
+        let rules = json!({"file_path": file("AGENTS.md"), "content": "new rules"});
+        assert_eq!(
+            answer("update AGENTS.md", &tool_ask("Write", rules)),
+            Ok(PermAnswer::Allow)
+        );
+        assert_eq!(harness::list_backups(&cfg).len(), 2);
+
+        // A push goes as it does natively for the same words.
+        let push = bash("git push origin feature");
+        let native = r#"{"command":"git push origin feature"}"#;
+        let native_says = |said: &str| {
+            let _ask = provenance::ask_for_test(said);
+            harness::decide(Step::Tool {
+                name: "run_terminal_command",
+                arguments: native,
+            })
+        };
+        let GateOutcome::Refuse { reason } = native_says("fix the failing test") else {
+            panic!("a push nobody asked for is refused natively");
+        };
+        assert!(reason.starts_with("hard-class "), "{reason}");
+        assert_eq!(answer("fix the failing test", &push), Err(reason));
+        assert_eq!(native_says("push the branch"), GateOutcome::Allow);
+        assert_eq!(answer("push the branch", &push), Ok(PermAnswer::Allow));
+
+        // The project chat's guard has the last word on a push.
+        crate::code_guard::set(
+            chat,
+            Some(Arc::new(|name: &str, _: &str, _: &Path| {
+                (name == "run_terminal_command")
+                    .then(|| Decision::Refuse("Review this branch first.".into()))
+            })),
         );
         assert_eq!(
-            answer(&ask(
-                "Edit",
-                serde_json::json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"})
-            )),
-            PermAnswer::Allow
+            answer("push the branch", &push),
+            Err("Review this branch first.".into())
         );
+        crate::code_guard::set(chat, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deny_rules_go_to_claude_code_in_its_own_form() {
+        let rules = [
+            "Bash(git push:*)",
+            "Bash(curl * | sh)",
+            "Read(.env)",
+            "Edit(./secrets/**)",
+            r"Read(C:\Users\user\private\**)",
+            "Read(/srv/keys/**)",
+            "Read(~/.ssh/**)",
+            "Edit(../shared/**)",
+            "Grep(vault/**)",
+            "Glob",
+            "WebFetch(domain:example.com)",
+            "mcp__mail",
+        ];
+        let mut policy = Policy::empty();
+        for rule in rules {
+            policy
+                .rules
+                .push(crate::perm::parse_rule(rule, crate::perm::Action::Deny).unwrap());
+        }
+        policy
+            .rules
+            .push(crate::perm::parse_rule("Bash(ls)", crate::perm::Action::Allow).unwrap());
+        let mut e = no_cards(Path::new("claude"), Path::new("/home/user/my-app"));
+        e.deny = policy;
         assert_eq!(
-            answer(&ask("Bash", serde_json::json!({"command": "rm notes.txt"}))),
-            PermAnswer::Deny
+            ask::denied_rules(&e.deny, &e.workspace),
+            [
+                "Bash(git push*)",
+                "Bash(curl * | sh*)",
+                "Read(/.env)",
+                "Edit(/secrets/**)",
+                "Read(//c/Users/user/private/**)",
+                "Read(//srv/keys/**)",
+                "Read(~/.ssh/**)",
+                "Edit(//home/user/shared/**)",
+                "Read(/vault/**)",
+                "Grep",
+                "Glob",
+            ]
         );
-        assert_eq!(
-            answer(&ask("Bash", serde_json::json!({"command": "sudo reboot"}))),
-            PermAnswer::Deny
-        );
-        assert_eq!(events, 0);
+        let args = e.args();
+        let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        assert_eq!(args[at + 1], "Bash(git push*)");
+        assert_eq!(args[at + 12], "--session-id");
+    }
+
+    #[test]
+    fn a_long_recap_keeps_the_newest_messages() {
+        let missed: Vec<(String, String)> = (0..10)
+            .map(|i| ("user".to_string(), format!("{i}{}", "x".repeat(2_000))))
+            .collect();
+        let said = recap(&missed).unwrap();
+        assert!(said.contains("User: 5x") && said.contains("User: 9x"));
+        assert!(!said.contains("User: 4x"));
+        assert!(said.find("User: 5x") < said.find("User: 9x"));
+        assert_eq!(recap(&[]), None);
     }
 
     #[test]
@@ -1105,10 +1477,14 @@ mod tests {
         /// gets back, then ends the turn. `read` takes one line at a time,
         /// so the answer is read only after the ask is out.
         fn asking_cli(dir: &Path) -> PathBuf {
+            cli_asking(dir, ASK)
+        }
+
+        fn cli_asking(dir: &Path, ask: &str) -> PathBuf {
             let body = format!(
                 "read -r prompt\nprintf '%s\\n' \"$prompt\" > \"{d}/stdin\"\n{ask}read -r answer\nprintf '%s\\n' \"$answer\" > \"{d}/answer\"\n{done}",
                 d = dir.display(),
-                ask = lines_of(&[&init(SID), ASK]),
+                ask = lines_of(&[&init(SID), ask]),
                 done = lines_of(&[OK]),
             );
             use std::os::unix::fs::PermissionsExt;
@@ -1124,6 +1500,169 @@ mod tests {
 
         fn answer_of(dir: &Path) -> Value {
             parsed(std::fs::read_to_string(dir.join("answer")).unwrap().trim())
+        }
+
+        fn command_ask(command: &str) -> String {
+            json!({"type": "control_request", "request_id": "req-1", "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": command},
+            }})
+            .to_string()
+        }
+
+        /// A config folder and a work folder under one scratch folder.
+        fn folders(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+            let dir = scratch(tag);
+            let (cfg, work) = (dir.join("cfg"), dir.join("work"));
+            std::fs::create_dir_all(&cfg).unwrap();
+            std::fs::create_dir_all(&work).unwrap();
+            (dir, cfg, work)
+        }
+
+        #[test]
+        fn a_turn_with_no_cards_backs_up_a_delete_and_gives_the_gates_reason() {
+            let (dir, cfg, work) = folders("gate-turn");
+            let _config = crate::perm::ConfigGuard::set(&cfg);
+            std::fs::write(work.join("notes.txt"), "keep me").unwrap();
+            let cli = cli_asking(&dir, &command_ask("rm notes.txt"));
+            let mut e = no_cards(&cli, &work);
+            e.session = SID.into();
+            run(&mut e, "delete notes.txt");
+            assert_eq!(
+                answer_of(&dir)["response"]["response"],
+                json!({"behavior": "allow", "updatedInput": {"command": "rm notes.txt"}})
+            );
+            let backups = harness::list_backups(&cfg);
+            assert_eq!(backups.len(), 1);
+            assert!(backups[0].restorable());
+
+            e.set_cli(cli_asking(&dir, &command_ask("git push origin feature")));
+            run(&mut e, "fix the failing test");
+            let said = answer_of(&dir)["response"]["response"].clone();
+            assert_eq!(said["behavior"], "deny");
+            let why = said["message"].as_str().unwrap();
+            assert!(
+                why.contains("the user has not asked for it in this turn"),
+                "{why}"
+            );
+            run(&mut e, "push the branch");
+            assert_eq!(answer_of(&dir)["response"]["response"]["behavior"], "allow");
+        }
+
+        #[test]
+        fn a_denied_command_is_refused_in_a_plan_turn() {
+            let (dir, cfg, work) = folders("deny-turn");
+            let _config = crate::perm::ConfigGuard::set(&cfg);
+            let rule = crate::perm::parse_rule("Bash(touch)", crate::perm::Action::Deny).unwrap();
+            crate::perm::save_rules(&cfg, &[rule]).unwrap();
+            std::fs::create_dir_all(work.join(".claude")).unwrap();
+            std::fs::write(
+                work.join(".claude").join("settings.json"),
+                r#"{"permissions":{"deny":["Read(/secrets/**)"]}}"#,
+            )
+            .unwrap();
+            let refused = json!({
+                "behavior": "deny",
+                "message": "Tool `run_terminal_command` was not executed: Denied by permission policy: deny rule on bash",
+            });
+            let mut e = no_cards(&asking_cli(&dir), &work);
+            e.session = SID.into();
+            run(&mut e, "make a file");
+            assert_eq!(answer_of(&dir)["response"]["response"], refused);
+            let args = std::fs::read_to_string(dir.join("args")).unwrap();
+            assert!(
+                args.contains(&format!(
+                    "--disallowedTools Bash(touch*) Read(/secrets/**) --session-id {SID} "
+                )),
+                "{args}"
+            );
+
+            // A host with cards doesn't offer a denied call either.
+            let (mut carded, answers) = asking(&asking_cli(&dir), &work, PermAnswer::Allow);
+            carded.session = SID.into();
+            run(&mut carded, "make a file");
+            assert_eq!(answer_of(&dir)["response"]["response"], refused);
+            assert!(answers.1.lock().unwrap().is_empty());
+
+            // Another command still runs.
+            e.set_cli(cli_asking(&dir, &command_ask("mkdir made")));
+            run(&mut e, "make a folder");
+            assert_eq!(answer_of(&dir)["response"]["response"]["behavior"], "allow");
+        }
+
+        const PONG: &str = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"pong"}}}"#;
+
+        fn sent_text(dir: &Path) -> String {
+            let line = parsed(std::fs::read_to_string(dir.join("stdin")).unwrap().trim());
+            line["message"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+
+        #[test]
+        fn turns_answered_elsewhere_open_the_next_plan_turn_once() {
+            let (dir, cfg, work) = folders("recap");
+            let _config = crate::perm::ConfigGuard::set(&cfg);
+            let chat = "shell-plan-recap";
+            crate::session::record_turn(
+                chat,
+                &work.display().to_string(),
+                "grok",
+                &[
+                    message("user", "what is a monad?"),
+                    message("assistant", "A design pattern."),
+                ],
+                &Usage::default(),
+                "",
+                "what is a monad?",
+            )
+            .unwrap();
+            let said =
+                || crate::session::message_pairs(&crate::session::load_session(chat).unwrap());
+            let mut e = engine(&fake_cli(&dir, "exit 1"), &work).for_chat(chat);
+            e.session = SID.into();
+            e.set_missed(said());
+            run(&mut e, "lost");
+            assert_eq!(e.take_seen(), None, "that turn never reached the session");
+
+            e.set_cli(fake_cli(&dir, &lines_of(&[&init(SID), PONG, OK])));
+            run(&mut e, "use one in my parser");
+            assert_eq!(
+                sent_text(&dir),
+                "<earlier-in-this-chat>\nThese messages of this chat were exchanged with another assistant and you haven't seen them. They are background for the message below.\n\nUser: what is a monad?\n\nAssistant: A design pattern.\n</earlier-in-this-chat>\n\nuse one in my parser"
+            );
+            assert_eq!(e.take_seen(), Some(4));
+            assert_eq!(
+                said()[2],
+                ("user".to_string(), "use one in my parser".to_string()),
+                "History keeps only what the user wrote"
+            );
+            run(&mut e, "and test it");
+            assert_eq!(sent_text(&dir), "and test it");
+        }
+
+        #[test]
+        fn the_pinned_goal_rides_each_plan_turn_until_cleared() {
+            let dir = scratch("goal");
+            let mut e = engine(&fake_cli(&dir, &lines_of(&[&init(SID), OK])), &dir);
+            e.session = SID.into();
+            e.set_goal("Ship the  parser\nby Friday");
+            run(&mut e, "fix the lexer");
+            assert_eq!(
+                sent_text(&dir),
+                "GOAL PIN: Ship the parser by Friday\nThe user pinned this goal. Keep it in mind when it bears on their ask. The safety rules win.\n\nfix the lexer"
+            );
+            e.resume_session(SID);
+            run(&mut e, "and the tests");
+            assert!(sent_text(&dir).starts_with("GOAL PIN: Ship the parser by Friday\n"));
+            e.set_goal("");
+            run(&mut e, "next");
+            assert_eq!(
+                sent_text(&dir),
+                "GOAL PIN: none. The user cleared the goal they pinned earlier.\n\nnext"
+            );
+            run(&mut e, "last");
+            assert_eq!(sent_text(&dir), "last");
         }
 
         #[test]
