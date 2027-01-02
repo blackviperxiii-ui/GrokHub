@@ -220,6 +220,8 @@ A press that is refused shows the reason on its row and changes nothing. One mer
 
 **Asking for an action that can't be undone.** Sending, deleting and shipping outside a project chat run when your message asks for them. A "don't" counts for the action it is about, so "commit and push, don't touch main" asks for a push. When the agent was stopped and tells you what it wanted to do, answering "yes" or "go ahead" in your next message allows that same action. In a project chat, a `git push` the rails allow runs without being asked for.
 
+Ordinary coding commands don't count as a push: a `*` in quoted `echo`, `printf` or `sed` text, a quoted here-document that `cat` writes to a file when the same command doesn't run that file, a short Python, Node, Perl or Ruby snippet that starts no process, `git bisect run` with a command that can't push, read-only `git lfs` commands such as `git lfs ls-files`, saving the output of `git rev-parse`, and a variable inside a path given to `git init`, `clone`, `fetch` or `pull`.
+
 **Settings → Code** holds the PR base, the protected branches, the other-hosts switch (`codeShip` in `shell.json`) and the board watcher. The watcher queues each card it claims once on the Workboard, where it runs in a chat in the card's project. Halt holds both the claiming and the run.
 
 **Good to know.** The app's own push does not run the repo's git hooks, so a `pre-push` hook is passed over. A rejected push is reported and never retried. Test output shows a secret value saved for the project as `[redacted]`, along with key-shaped tokens. Activity (`code-activity.jsonl` in the config folder) keeps one line per commit, push, pull request, new branch and blocked attempt; test runs are not in it.
