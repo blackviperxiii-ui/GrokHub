@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use flate2::read::GzDecoder;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::slicer::{SliceRequest, ORCA_VERSION};
-use crate::creality::{Fleet, SelfTest};
+use crate::creality::{Fleet, Link, SelfTest};
 
 pub mod engine_keys;
 mod overrides;
@@ -26,6 +26,7 @@ pub use engine_keys::{
     BAMBU_UNSUPPORTED_KEYS, FORBIDDEN_BAMBU_FAMILY_KEYS,
 };
 pub use overrides::Overrides;
+pub(super) use overrides::PLATES;
 pub use settings::{
     catalog as settings_catalog, ColorChange, SettingGroup, SettingKey, SettingKind, SettingSpec,
     SettingValue, SETTINGS,
@@ -251,6 +252,115 @@ fn plain_name(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Whether two catalog models are one printer. Firmware may not tell that a
+/// CFS-C was added.
+pub fn same_hardware(a: &str, b: &str) -> bool {
+    let base = |model: &str| plain_name(model.trim_end_matches("_CFS-C"));
+    base(a) == base(b)
+}
+
+/// What [`ProfileRegistry::default_machine`] remembers between runs.
+const MEMORY_FILE: &str = "slicer-printer.json";
+/// How long the Slicer tab waits for printers it hasn't heard from.
+const LEARN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Memory {
+    /// The machine the person last switched to.
+    chosen: Option<String>,
+    /// What each saved printer said it is, by its link.
+    reported: BTreeMap<String, String>,
+}
+
+fn link_key(link: &Link) -> String {
+    serde_json::to_string(link).unwrap_or_default()
+}
+
+impl Memory {
+    /// A damaged file only means nothing is remembered.
+    fn load(config_dir: &Path) -> Self {
+        fs::read(config_dir.join(MEMORY_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn change(config_dir: &Path, change: impl FnOnce(&mut Self)) -> Result<(), String> {
+        static WRITING: Mutex<()> = Mutex::new(());
+        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut memory = Self::load(config_dir);
+        change(&mut memory);
+        let bytes = serde_json::to_vec_pretty(&memory).map_err(|e| e.to_string())?;
+        crate::work_file::write_private_atomic(&config_dir.join(MEMORY_FILE), &bytes)
+    }
+}
+
+/// Remember what the printer on `link` says it is. An empty `model` means it
+/// says nothing.
+pub fn remember_model(config_dir: &Path, link: &Link, model: &str) -> Result<(), String> {
+    let key = link_key(link);
+    // Telemetry asks every few seconds.
+    if Memory::load(config_dir)
+        .reported
+        .get(&key)
+        .map(String::as_str)
+        == Some(model)
+    {
+        return Ok(());
+    }
+    Memory::change(config_dir, |memory| {
+        memory.reported.insert(key, model.to_string());
+    })
+}
+
+pub(super) fn remember_choice(config_dir: &Path, machine: &str) -> Result<(), String> {
+    Memory::change(config_dir, |memory| {
+        memory.chosen = Some(machine.to_string());
+    })
+}
+
+/// Ask the saved network printers that haven't said what they are, once per
+/// run and only while no machine was chosen. A slow answer still counts later.
+pub fn learn_models(config_dir: &Path) {
+    static ASKED: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
+    let memory = Memory::load(config_dir);
+    if memory.chosen.is_some() {
+        return;
+    }
+    let (tell, heard) = std::sync::mpsc::channel();
+    let saved = Fleet::load(config_dir)
+        .unwrap_or_default()
+        .known(config_dir);
+    for (_, target) in saved {
+        let key = link_key(&target.link);
+        // Opening USB can restart a board.
+        if !matches!(target.link, Link::Lan { .. })
+            || memory.reported.contains_key(&key)
+            || !ASKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((config_dir.to_path_buf(), key))
+        {
+            continue;
+        }
+        let (dir, tell) = (config_dir.to_path_buf(), tell.clone());
+        std::thread::spawn(move || {
+            if let Ok(print) = crate::creality::probe(&target) {
+                let model = print.model.unwrap_or_default();
+                let _ = remember_model(&dir, &target.link, &model);
+            }
+            let _ = tell.send(());
+        });
+    }
+    drop(tell);
+    let until = std::time::Instant::now() + LEARN_WAIT;
+    while heard
+        .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+        .is_ok()
+    {}
+}
+
 impl ProfileRegistry {
     /// The presets that come with the app, read once.
     pub fn bundled() -> Result<Arc<Self>, String> {
@@ -355,6 +465,9 @@ impl ProfileRegistry {
                 .get_key_value(printer)
                 .map(|(n, _)| n.as_str());
         }
+        if let Some(model) = crate::creality::coded_model(printer) {
+            return self.usual_nozzle(model);
+        }
         let wanted = plain_name(printer);
         let words: Vec<String> = printer
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -372,21 +485,70 @@ impl ProfileRegistry {
         self.usual_nozzle(model)
     }
 
+    /// The catalog model a printer or a sliced file names, such as `F008`,
+    /// `K2Plus` or the hostname `K1C-5C3A`. Only a whole name counts, so `K1`
+    /// is never a K1 Max.
+    pub fn model_of(&self, reported: &str) -> Option<&str> {
+        let reported = reported.trim();
+        let named = |name: &str| {
+            let name = crate::creality::coded_model(name).unwrap_or(name);
+            let wanted = plain_name(name);
+            if wanted.is_empty() {
+                return None;
+            }
+            self.models()
+                .find(|model| plain_name(model) == wanted)
+                .or_else(|| {
+                    self.models().find(|model| {
+                        model
+                            .strip_prefix("Creality ")
+                            .is_some_and(|short| plain_name(short) == wanted)
+                    })
+                })
+        };
+        named(reported).or_else(|| {
+            let (host, serial) = reported.rsplit_once('-')?;
+            let serial = serial.len() == 4 && serial.chars().all(|c| c.is_ascii_hexdigit());
+            serial.then(|| named(host)).flatten()
+        })
+    }
+
     fn usual_nozzle<'a>(&'a self, model: &'a str) -> Option<&'a str> {
         self.machine_variants(model)
             .find(|name| nozzle(&self.machines[*name]) == Some(0.4))
             .or_else(|| self.machine_variants(model).next())
     }
 
-    /// The printer to start with: one the person saved, or else the first one
-    /// Print Lab shows.
+    /// The printer to start with: the one the person last chose, one they
+    /// saved, or else the first one Print Lab shows.
     pub fn default_machine(&self, config_dir: &Path) -> &str {
+        let memory = Memory::load(config_dir);
+        let chosen = memory.chosen.as_deref();
+        if let Some((name, _)) = chosen
+            .and_then(|name| self.machines.get_key_value(name))
+            .filter(|(_, p)| instantiated(p))
+        {
+            return name;
+        }
         let saved = Fleet::load(config_dir)
             .unwrap_or_default()
             .known(config_dir);
         saved
             .iter()
-            .find_map(|(name, _)| self.machine_for(name))
+            .find_map(|(name, target)| {
+                let reported = memory
+                    .reported
+                    .get(&link_key(&target.link))
+                    .and_then(|model| self.model_of(model));
+                let named = self.machine_for(name);
+                let Some(model) = reported else { return named };
+                // The name may say which nozzle or upgrade this one has.
+                let fits = |machine: &&str| {
+                    string(&self.machines[*machine], "printer_model")
+                        .is_some_and(|of| same_hardware(of, model))
+                };
+                named.filter(fits).or_else(|| self.usual_nozzle(model))
+            })
             .unwrap_or(FIRST_MACHINE)
     }
 

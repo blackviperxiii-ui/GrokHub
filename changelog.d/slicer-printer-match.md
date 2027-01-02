@@ -1,0 +1,3 @@
+- Print Lab: slicing works again with the Creality Print 8 that Print Lab installs on Linux and macOS.
+- Print Lab: the Slicer tab recognizes Creality printers by the model they report, starts on that model, and remembers the printer you picked. Starting a print sliced for another model shows a warning on the confirmation.
+- Print Lab: printers without a CFS no longer show CFS controls in the Slicer tab, the plate tools can download OrcaSlicer on macOS, and a bed temperature of 0 slices with Creality Print.
