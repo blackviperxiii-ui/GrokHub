@@ -6521,6 +6521,9 @@ a.feed-title:focus-visible {
 }
 
 .notice-dnd {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex: none;
   min-height: 28px;
   padding: 0 8px;
