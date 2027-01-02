@@ -1878,8 +1878,180 @@ describe("LocalAi", () => {
         expect.objectContaining({
           manual: expect.objectContaining({ ngl: 0 }),
         }),
+        true,
       ),
     );
+  });
+
+  it("moves the bar on background upgrade progress and re-reads the page once it ends", async () => {
+    api.getLocalAi.mockResolvedValue({ ...PROFILES["8 GB GPU"], engine: READY });
+    render(<LocalAi />);
+    await screen.findByText(/llama-server is ready at/);
+    for (let i = 1; i <= 100; i++) {
+      engineEvent({
+        state: "ready",
+        progress: { done: i, total: 200, verifying: false, line: `Downloading engine b13695: ${i} of 200 MB` },
+        error: null,
+        message: null,
+      });
+    }
+    expect(screen.getByRole("progressbar", { name: "Local engine download progress" })).toHaveAttribute(
+      "aria-valuenow",
+      "50",
+    );
+    expect(api.getLocalAi).toHaveBeenCalledTimes(1);
+    engineEvent({ state: "ready", progress: null, error: null, message: "Installed llama.cpp b13695" });
+    await waitFor(() => expect(screen.queryByText(/Downloading engine/)).toBeNull());
+    expect(api.getLocalAi).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers no Keep loaded switch while a model is pinned", async () => {
+    const base = PROFILES["8 GB GPU"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: IDS["Gemma 4 E4B"] }),
+      running: { ...base.running, loaded: true, keptLoaded: true, dynamic: false },
+    });
+    render(<LocalAi />);
+    const rows = await screen.findByLabelText("Running now");
+    expect(within(rows).getByRole("button", { name: "Turn on Dynamic" })).toBeInTheDocument();
+    expect(within(rows).queryByRole("button", { name: "Let it unload" })).toBeNull();
+    expect(within(rows).queryByRole("button", { name: "Keep loaded" })).toBeNull();
+  });
+
+  it("doesn't confirm a Keep loaded change the backend didn't make", async () => {
+    const base = PROFILES["8 GB GPU"];
+    api.getLocalAi.mockResolvedValue(base);
+    api.setLocalKeepLoaded.mockResolvedValue({ ...base });
+    render(<LocalAi />);
+    await userEvent.click(await screen.findByRole("button", { name: "Keep loaded" }));
+    expect(await screen.findByText("Keep loaded didn't change.")).toHaveClass("error");
+    expect(screen.queryByText("Model will stay loaded.")).toBeNull();
+  });
+
+  it.each([false, true])("shows Auto after Turn on Dynamic clears a pin (unsaved edits: %s)", async (edited) => {
+    const base = PROFILES["8 GB GPU"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: IDS["Gemma 4 E4B"] }),
+      running: { ...base.running, dynamic: false },
+    });
+    api.setLocalDynamic.mockResolvedValue({ ...base, config: config() });
+    api.saveLocalAi.mockResolvedValue(base);
+    render(<LocalAi />);
+    await openAdvanced();
+    if (edited) {
+      await userEvent.type(screen.getByLabelText("Context"), "8192");
+      await userEvent.selectOptions(screen.getByLabelText("KV cache"), "q4");
+    }
+    await userEvent.click(screen.getByRole("button", { name: "Turn on Dynamic" }));
+    await screen.findByRole("button", { name: "Turn off Dynamic" });
+    expect(screen.getByRole("combobox", { name: "Local model" })).toHaveValue("");
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenCalledWith(
+      config(edited ? { manual: { ...config().manual, ctx: 8192, kv: "q4" } } : {}),
+    );
+  });
+
+  function crashed(preferredModel: string): LocalAiView {
+    return {
+      ...PROFILES["8 GB GPU"],
+      engine: READY,
+      config: config({ preferredModel }),
+      loadError: "GPU hang",
+      crashAdvice: {
+        kind: "gpuDriverReset",
+        title: "Graphics driver reset while running",
+        detail: "The GPU stopped responding.",
+        actions: [
+          { kind: "lowerContext", label: "Lower context & retry" },
+          { kind: "moreExpertsInRam", label: "Keep more layers in RAM" },
+          { kind: "runOnCpu", label: "Run on CPU" },
+          { kind: "switchToVulkan", label: "Use standard Vulkan engine" },
+          { kind: "retryStart", label: "Try again" },
+        ],
+      },
+    };
+  }
+
+  it.each([
+    [IDS["Gemma 4 E4B"], "Run on CPU", { ngl: 0 }, "Switched to CPU mode (GPU layers set to 0). The model is loaded."],
+    ["", "Run on CPU", { ngl: 0 }, "Switched to CPU mode (GPU layers set to 0). The model is loaded."],
+    ["", "Lower context & retry", { ctx: 8192 }, "Context lowered to 8192. The model is loaded."],
+    ["", "Keep more layers in RAM", { nCpuMoe: 4 }, "Moved 4 MoE layers to RAM. The model is loaded."],
+    ["", "Try again", {}, "The model is loaded."],
+  ])("reloads the model from the crash card (pin '%s', %s)", async (pin, label, over, said) => {
+    const before = crashed(pin);
+    const fixed = config({ preferredModel: pin, manual: { ...config().manual, ...over } });
+    api.getLocalAi.mockResolvedValue(before);
+    api.saveLocalAi.mockResolvedValue({
+      ...before,
+      config: fixed,
+      loadError: null,
+      crashAdvice: null,
+      running: { ...before.running, loaded: true },
+    });
+    render(<LocalAi />);
+    await userEvent.click(await screen.findByRole("button", { name: label }));
+    expect(api.saveLocalAi).toHaveBeenCalledWith(fixed, true);
+    expect(await screen.findByText(said)).toBeInTheDocument();
+    expect(screen.queryByRole("alert", { name: "Graphics driver reset while running" })).toBeNull();
+    expect(api.setLocalPreferred).not.toHaveBeenCalled();
+  });
+
+  it("keeps the crash card and reports the error when the reload fails again", async () => {
+    const before = crashed("");
+    api.getLocalAi.mockResolvedValue(before);
+    api.saveLocalAi.mockResolvedValue({ ...before, loadError: "still failing" });
+    render(<LocalAi />);
+    await userEvent.click(await screen.findByRole("button", { name: "Run on CPU" }));
+    expect(await screen.findByText("still failing")).toHaveClass("error");
+    expect(screen.getByRole("alert", { name: "Graphics driver reset while running" })).toBeInTheDocument();
+  });
+
+  it("asks for the standard engine from the crash card and reloads once it is installed", async () => {
+    const before = crashed("");
+    api.getLocalAi.mockResolvedValue(before);
+    api.startLocalEngineDownload.mockResolvedValue({
+      ...READY,
+      progress: { done: 0, total: 100, verifying: false, line: "Downloading engine b13695: 0 of 100 MB" },
+    });
+    api.saveLocalAi.mockResolvedValue({
+      ...before,
+      loadError: null,
+      crashAdvice: null,
+      running: { ...before.running, loaded: true },
+    });
+    render(<LocalAi />);
+    await userEvent.click(await screen.findByRole("button", { name: "Use standard Vulkan engine" }));
+    expect(api.startLocalEngineDownload).toHaveBeenCalledWith(true);
+    await screen.findByText(/Downloading engine b13695/);
+    expect(api.saveLocalAi).not.toHaveBeenCalled();
+    api.getLocalAi.mockResolvedValue({ ...before, loadError: null, crashAdvice: null });
+    engineEvent({ state: "ready", progress: null, error: null, message: "Installed llama.cpp b13695" });
+    expect(await screen.findByText("The model is loaded.")).toBeInTheDocument();
+    expect(api.saveLocalAi).toHaveBeenCalledWith(config(), true);
+  });
+
+  it.each([
+    ["fails", "download failed"],
+    ["is cancelled", null],
+  ])("doesn't reload when the engine the crash card asked for %s", async (_, error) => {
+    const before = crashed("");
+    api.getLocalAi.mockResolvedValue(before);
+    api.startLocalEngineDownload.mockResolvedValue({
+      ...READY,
+      progress: { done: 0, total: 100, verifying: false, line: "Downloading engine b13695: 0 of 100 MB" },
+    });
+    render(<LocalAi />);
+    await userEvent.click(await screen.findByRole("button", { name: "Use standard Vulkan engine" }));
+    await screen.findByText(/Downloading engine b13695/);
+    engineEvent({ state: "ready", progress: null, error, message: error ?? "Cancelled" });
+    await waitFor(() => expect(api.getLocalAi).toHaveBeenCalledTimes(2));
+    api.getLocalAi.mockResolvedValue({ ...before, loadError: null, crashAdvice: null });
+    engineEvent({ state: "ready", progress: null, error: null, message: "Installed llama.cpp b13695" });
+    await waitFor(() => expect(api.getLocalAi).toHaveBeenCalledTimes(3));
+    expect(api.saveLocalAi).not.toHaveBeenCalled();
   });
 
   it("updates the engine from a model-load crash card and says when it is current", async () => {

@@ -204,6 +204,55 @@ pub fn interrupt_orphans(
     cut
 }
 
+/// The id a card's unattended run holds its
+/// [`RunLock`](crate::scheduler_lease::RunLock) under: its automation's, else
+/// the card's own.
+pub fn run_lock_id(card: &BoardCard) -> String {
+    match card.automation.as_deref() {
+        Some(job) => job.to_string(),
+        None => format!("card:{}", card.id),
+    }
+}
+
+/// [`interrupt_orphans`] across processes of one host: a card whose run lock
+/// some process holds stays in Doing.
+pub fn interrupt_unlocked_orphans(
+    cards: &mut [BoardCard],
+    host: &str,
+    held: &dyn Fn(&str) -> bool,
+    now: u64,
+) -> Vec<String> {
+    let live: Vec<String> = cards
+        .iter()
+        .filter(|c| c.status == BoardStatus::InProgress && held(&run_lock_id(c)))
+        .map(|c| c.id.clone())
+        .collect();
+    interrupt_orphans(cards, host, &live, now)
+}
+
+/// Later, while this process runs: only cards whose run lock is in `dead`
+/// (their process died mid-run) are Interrupted. A card its own chat runs
+/// now is left alone.
+pub fn interrupt_dead_runs(
+    cards: &mut [BoardCard],
+    host: &str,
+    dead: &[String],
+    now: u64,
+) -> Vec<String> {
+    let keep: Vec<String> = cards
+        .iter()
+        .filter(|c| {
+            let in_chat = c
+                .thread_id
+                .as_deref()
+                .is_some_and(|t| c.checkpoint.as_ref().is_some_and(|cp| cp.session == t));
+            in_chat || !dead.contains(&run_lock_id(c))
+        })
+        .map(|c| c.id.clone())
+        .collect();
+    interrupt_orphans(cards, host, &keep, now)
+}
+
 /// Did the route move this run on or off the device since it started?
 /// `started_model` is the checkpoint's model; `on_device` is the route now.
 pub fn model_swapped(started_model: &str, on_device: bool) -> bool {
@@ -875,5 +924,35 @@ mod tests {
             msg,
             "Verification failed after 3 attempts (`cargo test -p app`). Resume it yourself."
         );
+    }
+
+    #[test]
+    fn only_runs_no_process_holds_are_orphans() {
+        let job = |id: &str| {
+            let mut c = doing(HOST_SHELL);
+            c.id = format!("c-{id}");
+            c.automation = Some(id.into());
+            c
+        };
+        let mut chat = job("chat");
+        chat.thread_id = chat.checkpoint.as_ref().map(|cp| cp.session.clone());
+        let mut cards = vec![job("live"), job("dead"), job("other"), chat];
+        assert_eq!(run_lock_id(&cards[0]), "live");
+        let mut bg = doing(HOST_SHELL);
+        bg.id = "b-1".into();
+        assert_eq!(run_lock_id(&bg), "card:b-1");
+
+        let dead = ["dead".to_string(), "chat".to_string()];
+        assert_eq!(
+            interrupt_dead_runs(&mut cards, HOST_SHELL, &dead, NOW),
+            ["c-dead"]
+        );
+        assert_eq!(cards[2].status, BoardStatus::InProgress);
+        assert_eq!(cards[3].status, BoardStatus::InProgress);
+        assert_eq!(
+            interrupt_unlocked_orphans(&mut cards, HOST_SHELL, &|id| id == "live", NOW),
+            ["c-other", "c-chat"]
+        );
+        assert_eq!(cards[0].status, BoardStatus::InProgress);
     }
 }

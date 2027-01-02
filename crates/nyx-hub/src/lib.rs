@@ -58,7 +58,8 @@ pub enum Launch {
     /// `grokhub-hub node pair|offer|run|wake|status|forget`: this device as
     /// a companion of the app on another computer.
     Node,
-    /// `nyx-hub code-task --repo … --branch … --spec …`: headless coding hand-off.
+    /// `nyx-hub code-task`: withdrawn. Still parsed so it exits with an error
+    /// and never falls through to serving the hub.
     CodeTask,
     /// `nyx-hub sync`: sync with paired devices over the encrypted E2EE mesh.
     Sync,
@@ -79,7 +80,6 @@ impl Launch {
                 | Launch::RoutineRun
                 | Launch::RoutineManage
                 | Launch::Node
-                | Launch::CodeTask
                 | Launch::Sync
                 | Launch::Doctor { .. }
         )
@@ -355,7 +355,7 @@ mod tests {
             ])),
             Launch::CodeTask
         );
-        assert!(parse_args(&args(&["nyx-hub", "code-task"])).uses_os_stores());
+        assert!(!parse_args(&args(&["nyx-hub", "code-task"])).uses_os_stores());
         assert_eq!(parse_args(&args(&["nyx-hub", "sync"])), Launch::Sync);
         assert!(Launch::Sync.uses_os_stores());
         // Allow seals its grant with the keyring key, so the CLI needs the

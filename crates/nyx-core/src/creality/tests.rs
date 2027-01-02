@@ -179,6 +179,36 @@ fn a_k2_plus_is_moonraker_with_the_creality_socket_beside_it() {
 }
 
 #[test]
+fn the_code_a_printer_reports_names_its_catalog_model() {
+    let catalog = crate::print3d::ProfileRegistry::bundled().unwrap();
+    let fake = k2("PLA", |_, _| true);
+    let print = probe(&fake.target()).unwrap();
+    assert_eq!(
+        catalog.model_of(print.model.as_deref().unwrap()),
+        Some("Creality K2 Plus")
+    );
+    for (reported, model) in [
+        ("F012", Some("Creality K2 Pro")),
+        ("f021", Some("Creality K2")),
+        ("F005", Some("Creality Ender-3 V3 KE")),
+        ("F018", Some("Creality Hi")),
+        ("CR-K1", Some("Creality K1")),
+        ("CR-K1 Max", Some("Creality K1 Max")),
+        ("K2Plus", Some("Creality K2 Plus")),
+        ("K1C-5C3A", Some("Creality K1C")),
+        ("SPARKX i7", Some("Creality SPARKX i7")),
+        ("F999", None),
+        ("K1 Max in the garage", None),
+        ("", None),
+    ] {
+        assert_eq!(catalog.model_of(reported), model, "{reported}");
+    }
+    for (code, model) in router::MODEL_CODES {
+        assert_eq!(catalog.model_of(code), Some(*model), "{code}");
+    }
+}
+
+#[test]
 fn a_rooted_k1_without_the_socket_is_moonraker_alone() {
     let mut fake = Fake::new();
     fake.ports.moonraker =
@@ -544,6 +574,43 @@ fn the_self_test_is_off_only_for_tpu_or_when_asked() {
         ]
     );
     assert_eq!(fake.count("colorMatch"), 0);
+}
+
+#[test]
+fn gcode_sliced_for_another_model_warns_and_still_starts() {
+    let mut fake = k2("PLA", prints);
+    fake.ports.web = web(&fake, "F012", "AA:BB:CC:00:11:22");
+    let check = |model: &str| {
+        let gcode = format!("T0\n; filament_type = PLA\n; printer_model = {model}\n");
+        let mut job = JobFacts::from_gcode(gcode.as_bytes()).unwrap().unwrap();
+        // The fake printer holds a file of another size.
+        job.bytes = None;
+        let ask = PreflightAsk {
+            job: Some(job),
+            ..ask()
+        };
+        let done = preflight(&fake.target(), ask).unwrap();
+        let warned: Vec<_> = done
+            .checks
+            .into_iter()
+            .filter(|c| c.what == "Printer model")
+            .map(|c| (c.verdict, c.detail))
+            .collect();
+        (warned, done.receipt.expect("the print can still start"))
+    };
+    assert_eq!(check("Creality K2 Pro").0, []);
+    assert_eq!(check("Some Custom Printer").0, []);
+    let (warned, receipt) = check("Creality K2 Plus");
+    assert_eq!(
+        warned,
+        [(
+            Verdict::Confirm,
+            "This file was sliced for a Creality K2 Plus, but this printer is a Creality K2 Pro. It may not print correctly."
+                .to_string()
+        )]
+    );
+    let permit = StartPermit::new(receipt, tapped()).unwrap();
+    assert_eq!(start(permit, PACE, &GO), Ok(Sent { confirmed: true }));
 }
 
 #[test]

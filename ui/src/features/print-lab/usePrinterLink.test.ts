@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
 import type { TelemetryView } from "./api";
-import { LINK_POLL_MS, usePrinterLink } from "./usePrinterLink";
+import { LINK_POLL_MS, loadedSlots, usePrinterLink } from "./usePrinterLink";
 
 vi.mock("./api", async (original) => ({
   ...(await original<typeof api>()),
@@ -61,6 +61,32 @@ afterEach(() => {
 });
 
 describe("usePrinterLink", () => {
+  async function linkFor(reported: string, picked: string) {
+    const slots = [{ boxId: 1, slotId: 0, material: "PETG", color: "#ff0000" }] as api.SlotView[];
+    vi.mocked(api.printLabTelemetry).mockResolvedValue(TELEMETRY({ model: reported, slots }));
+    const { result } = renderHook(() => usePrinterLink(picked));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    return result.current;
+  }
+
+  it("links the catalog model the app resolved from F008 and offers its slots", async () => {
+    const link = await linkFor("Creality K2 Plus", "Creality K2 Plus");
+    expect(link).toMatchObject({ kind: "online", name: "K2 Plus" });
+    expect(loadedSlots(link)).toEqual({ A1: "PETG" });
+  });
+
+  it("keeps a K1, which reports CR-K1, away from the K1 Max", async () => {
+    expect(await linkFor("Creality K1", "Creality K1 Max")).toEqual({ kind: "unmatched" });
+    expect(await linkFor("K1", "Creality K1 Max")).toEqual({ kind: "unmatched" });
+  });
+
+  it("links a K1 to its CFS-C upgrade profile", async () => {
+    expect((await linkFor("Creality K1", "Creality K1_CFS-C")).kind).toBe("online");
+  });
+
   it("pauses polling while hidden and checks at once with a fresh backoff when shown", async () => {
     vi.useFakeTimers();
     vi.mocked(api.printLabTelemetry)

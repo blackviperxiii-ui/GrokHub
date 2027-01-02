@@ -40,7 +40,7 @@ pub fn run_memory_index_bench(root: &Path, notes: usize, rounds: usize) -> Memor
     fs::create_dir_all(cfg.join("memory")).expect("bench config dir");
     fs::create_dir_all(&ws).expect("bench workspace");
     let _guard = ConfigGuard::set(&cfg);
-    fs::write(cfg.join("app.json"), "{}\n").expect("bench app.json");
+    fs::write(cfg.join("app.json"), r#"{"memory_backend":"legacy"}"#).expect("bench app.json");
     let global_n = notes / 3;
     let body = |range: std::ops::Range<usize>| range.map(|i| note(i) + "\n\n").collect::<String>();
     fs::write(crate::memory::global_memory_path(), body(0..global_n)).expect("global notes");

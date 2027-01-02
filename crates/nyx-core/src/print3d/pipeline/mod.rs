@@ -378,6 +378,9 @@ fn slice_on_detailed(
             path
         }
         Output::Gcode { dir: from, project } => {
+            if id == EngineId::CrealityPrint {
+                bambu_family::cool_bed(job.profiles, &from)?;
+            }
             let path = dir.join("packed.gcode.3mf");
             pack::pack(&project, &from, job.profiles, &path)?;
             path
