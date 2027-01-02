@@ -653,6 +653,9 @@ pub fn note_tool_run(name: &str, arguments: &str, failed: bool) {
     if failed {
         note_tool_error();
     }
+    if ToolKind::of(name, arguments) == ToolKind::Check {
+        super::telemetry::note_check(!failed);
+    }
     STAGE.with(|t| t.borrow_mut().note(name, arguments, failed));
 }
 

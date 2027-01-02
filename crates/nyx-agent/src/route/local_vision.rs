@@ -10,7 +10,8 @@
 //! The projector is the catalog's `projector` row for the chat model, its
 //! file beside the model's, at the row's pinned size and SHA-256
 //! ([`verify_projector`]): another model's projector is refused, never
-//! loaded. It loads only for a chat whose newest message
+//! loaded. A model the user added takes the projector beside it that names
+//! it ([`added_projector`]). It loads only for a chat whose newest message
 //! carries a picture ([`PictureGuard`]); an engine that refused it with a
 //! model keeps a lasting record ([`note_refused`]), so it isn't tried again
 //! until the engine changes.
@@ -211,7 +212,7 @@ fn keep_checked(path: &Path, (len, modified): (u64, Option<std::time::SystemTime
 }
 
 /// Tests: count a stand-in projector file as the pinned one.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn trust_projector(path: &Path) {
     keep_checked(path, stamp(path).expect("projector file"), true);
 }
@@ -229,10 +230,117 @@ fn projector_row(model: &Path) -> Option<&'static LocalModel> {
 /// pinned size. Cheap enough for the planner; [`verify_projector`] also
 /// checks the hash, and a file that failed it is refused here from then on.
 pub fn projector_for(model: &Path) -> Result<PathBuf, ProjectorRefusal> {
+    if is_added(model) {
+        return added_projector(model).ok_or(ProjectorRefusal::NotPaired);
+    }
     let v = projector_row(model).ok_or(ProjectorRefusal::NotPaired)?;
     let path = model.with_file_name(v.file);
     check_size(&path, v)?;
     Ok(path)
+}
+
+fn is_added(model: &Path) -> bool {
+    super::local_autoconfig::catalog_model_for(model).is_none()
+}
+
+/// `name` in lower-case letters and digits, without `.gguf`.
+fn squash(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .trim_end_matches(".gguf")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+/// The model a projector file names; empty when it names none.
+fn named_by(file: &str) -> String {
+    let squashed = squash(file).replace("mmproj", "");
+    let base = ["bf16", "f16", "fp16", "f32", "q80"]
+        .iter()
+        .find_map(|q| squashed.strip_suffix(q))
+        .unwrap_or(&squashed);
+    if base == "model" {
+        String::new()
+    } else {
+        base.to_string()
+    }
+}
+
+/// The projector beside a model the user added. One that names the model
+/// wins. One that names no model counts in a folder of that model's own,
+/// as LM Studio keeps them, and never in a folder shared by several. The
+/// file has to be a sound projector GGUF.
+fn added_projector(model: &Path) -> Option<PathBuf> {
+    let name = model.file_name()?.to_str()?;
+    if !name.to_ascii_lowercase().ends_with(".gguf") || !model.is_file() {
+        return None;
+    }
+    let dir = model.parent()?;
+    let mut projectors = Vec::new();
+    let mut models = Vec::new();
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        let low = file.to_ascii_lowercase();
+        if !low.ends_with(".gguf") {
+            continue;
+        }
+        if low.contains("mmproj") {
+            projectors.push((file, e.path()));
+        } else {
+            models.push(squash(&file));
+        }
+    }
+    if projectors.is_empty() {
+        return None;
+    }
+    let me = squash(name);
+    let own_folder = || {
+        let studio = dir
+            .components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some(".lmstudio" | "lm-studio")));
+        let folder = dir.file_name().map(|n| squash(&n.to_string_lossy()));
+        let shared = folder
+            .as_deref()
+            .is_none_or(|f| matches!(f, "models" | "downloads" | "gguf" | "llm" | "llms"));
+        // Several quantizations of one model share most of their name.
+        let stem: String = me.chars().take(me.len().min(12)).collect();
+        studio || (!shared && models.iter().all(|m| m.starts_with(&stem)))
+    };
+    projectors.sort();
+    let mut named: Vec<(usize, PathBuf)> = projectors
+        .into_iter()
+        .filter_map(|(file, path)| {
+            let base = named_by(&file);
+            if base.is_empty() {
+                own_folder().then_some((0, path))
+            } else {
+                me.starts_with(&base).then_some((base.len(), path))
+            }
+        })
+        .collect();
+    named.sort_by_key(|(len, _)| std::cmp::Reverse(*len));
+    named
+        .into_iter()
+        .map(|(_, p)| p)
+        .find(|p| sound_projector(p))
+}
+
+/// `path` is a whole projector GGUF that passes the safety scan. Read once
+/// per file version.
+fn sound_projector(path: &Path) -> bool {
+    use nyx_core::gguf::{parse_header_scan, GgufExpect};
+    let Some(at) = stamp(path) else {
+        return false;
+    };
+    if let Some(ok) = checked(path, at) {
+        return ok;
+    }
+    let ok = std::fs::File::open(path).is_ok_and(|f| {
+        parse_header_scan(&mut std::io::BufReader::new(f), false, GgufExpect::Weights)
+            .is_ok_and(|h| h.arch == "clip")
+    }) && nyx_core::gguf_scan::scan_file_for(path, GgufExpect::Weights).is_ok();
+    keep_checked(path, at, ok);
+    ok
 }
 
 fn check_size(path: &Path, v: &LocalModel) -> Result<(), ProjectorRefusal> {
@@ -249,6 +357,9 @@ fn check_size(path: &Path, v: &LocalModel) -> Result<(), ProjectorRefusal> {
 /// pin. The hash is read once per file per run, before anything loaded is
 /// stopped for the picture.
 pub fn verify_projector(model: &Path) -> Result<PathBuf, ProjectorRefusal> {
+    if is_added(model) {
+        return added_projector(model).ok_or(ProjectorRefusal::NotPaired);
+    }
     let v = projector_row(model).ok_or(ProjectorRefusal::NotPaired)?;
     let path = model.with_file_name(v.file);
     verify_file(&path, v)?;
@@ -720,10 +831,12 @@ fn local_model_vision_installed() -> bool {
     let Some(paths) = super::local_sidecar::resolve_paths(&dir) else {
         return false;
     };
-    projector_for(&paths.model).is_ok()
+    let loads =
+        |model: &Path| super::local_autoconfig::projector_args(&paths.binary, model).is_ok();
+    loads(&paths.model)
         || super::local_sidecar::on_disk(&dir)
             .iter()
-            .any(|(_, model)| projector_for(model).is_ok())
+            .any(|(_, model)| loads(model))
 }
 
 /// Whether model tagging has a configured vision model. Does not start a model

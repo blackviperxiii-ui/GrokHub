@@ -1334,6 +1334,315 @@
           }
         ]
       ]
+    },
+    {
+      "blocks": [
+        {
+          "kind": "para",
+          "text": "Run **`npm install`** and **[docs](https://x.ai)** and **https://x.ai/a**"
+        }
+      ],
+      "input": "Run **`npm install`** and **[docs](https://x.ai)** and **https://x.ai/a**",
+      "spans": [
+        [
+          {
+            "kind": "text",
+            "text": "Run "
+          },
+          {
+            "inner": [
+              {
+                "kind": "code",
+                "text": "npm install"
+              }
+            ],
+            "kind": "bold",
+            "text": "`npm install`"
+          },
+          {
+            "kind": "text",
+            "text": " and "
+          },
+          {
+            "inner": [
+              {
+                "kind": "link",
+                "text": "docs",
+                "url": "https://x.ai"
+              }
+            ],
+            "kind": "bold",
+            "text": "[docs](https://x.ai)"
+          },
+          {
+            "kind": "text",
+            "text": " and "
+          },
+          {
+            "inner": [
+              {
+                "kind": "link",
+                "text": "https://x.ai/a",
+                "url": "https://x.ai/a"
+              }
+            ],
+            "kind": "bold",
+            "text": "https://x.ai/a"
+          }
+        ]
+      ]
+    },
+    {
+      "blocks": [
+        {
+          "kind": "para",
+          "text": "**use `a**b` here** and ~~`c~~d`~~ and *[x](https://x.ai/a*b)*"
+        }
+      ],
+      "input": "**use `a**b` here** and ~~`c~~d`~~ and *[x](https://x.ai/a*b)*",
+      "spans": [
+        [
+          {
+            "inner": [
+              {
+                "kind": "text",
+                "text": "use "
+              },
+              {
+                "kind": "code",
+                "text": "a**b"
+              },
+              {
+                "kind": "text",
+                "text": " here"
+              }
+            ],
+            "kind": "bold",
+            "text": "use `a**b` here"
+          },
+          {
+            "kind": "text",
+            "text": " and "
+          },
+          {
+            "inner": [
+              {
+                "kind": "code",
+                "text": "c~~d"
+              }
+            ],
+            "kind": "strike",
+            "text": "`c~~d`"
+          },
+          {
+            "kind": "text",
+            "text": " and "
+          },
+          {
+            "inner": [
+              {
+                "kind": "link",
+                "text": "x",
+                "url": "https://x.ai/a*b"
+              }
+            ],
+            "kind": "italic",
+            "text": "[x](https://x.ai/a*b)"
+          }
+        ]
+      ]
+    },
+    {
+      "blocks": [
+        {
+          "kind": "para",
+          "text": "***both*** ___both___ **see *this*** *see **this** here* _see __this__ here_"
+        }
+      ],
+      "input": "***both*** ___both___ **see *this*** *see **this** here* _see __this__ here_",
+      "spans": [
+        [
+          {
+            "inner": [
+              {
+                "kind": "italic",
+                "text": "both"
+              }
+            ],
+            "kind": "bold",
+            "text": "*both*"
+          },
+          {
+            "kind": "text",
+            "text": " "
+          },
+          {
+            "inner": [
+              {
+                "kind": "italic",
+                "text": "both"
+              }
+            ],
+            "kind": "bold",
+            "text": "_both_"
+          },
+          {
+            "kind": "text",
+            "text": " "
+          },
+          {
+            "inner": [
+              {
+                "kind": "text",
+                "text": "see "
+              },
+              {
+                "kind": "italic",
+                "text": "this"
+              }
+            ],
+            "kind": "bold",
+            "text": "see *this*"
+          },
+          {
+            "kind": "text",
+            "text": " "
+          },
+          {
+            "inner": [
+              {
+                "kind": "text",
+                "text": "see "
+              },
+              {
+                "kind": "bold",
+                "text": "this"
+              },
+              {
+                "kind": "text",
+                "text": " here"
+              }
+            ],
+            "kind": "italic",
+            "text": "see **this** here"
+          },
+          {
+            "kind": "text",
+            "text": " "
+          },
+          {
+            "inner": [
+              {
+                "kind": "text",
+                "text": "see "
+              },
+              {
+                "kind": "bold",
+                "text": "this"
+              },
+              {
+                "kind": "text",
+                "text": " here"
+              }
+            ],
+            "kind": "italic",
+            "text": "see __this__ here"
+          }
+        ]
+      ]
+    },
+    {
+      "blocks": [
+        {
+          "kind": "para",
+          "text": "[**bold** `code` https://y.z](https://x.ai) https://x.ai/a*b*c `**literal**`"
+        }
+      ],
+      "input": "[**bold** `code` https://y.z](https://x.ai) https://x.ai/a*b*c `**literal**`",
+      "spans": [
+        [
+          {
+            "inner": [
+              {
+                "kind": "bold",
+                "text": "bold"
+              },
+              {
+                "kind": "text",
+                "text": " "
+              },
+              {
+                "kind": "code",
+                "text": "code"
+              },
+              {
+                "kind": "text",
+                "text": " https://y.z"
+              }
+            ],
+            "kind": "link",
+            "text": "**bold** `code` https://y.z",
+            "url": "https://x.ai"
+          },
+          {
+            "kind": "text",
+            "text": " "
+          },
+          {
+            "kind": "link",
+            "text": "https://x.ai/a*b*c",
+            "url": "https://x.ai/a*b*c"
+          },
+          {
+            "kind": "text",
+            "text": " "
+          },
+          {
+            "kind": "code",
+            "text": "**literal**"
+          }
+        ]
+      ]
+    },
+    {
+      "blocks": [
+        {
+          "kind": "para",
+          "text": "**open `tick** and **[x** y](https://x.ai) *a **b"
+        }
+      ],
+      "input": "**open `tick** and **[x** y](https://x.ai) *a **b",
+      "spans": [
+        [
+          {
+            "kind": "bold",
+            "text": "open `tick"
+          },
+          {
+            "kind": "text",
+            "text": " and "
+          },
+          {
+            "inner": [
+              {
+                "kind": "link",
+                "text": "x** y",
+                "url": "https://x.ai"
+              },
+              {
+                "kind": "text",
+                "text": " *a "
+              }
+            ],
+            "kind": "bold",
+            "text": "[x** y](https://x.ai) *a "
+          },
+          {
+            "kind": "text",
+            "text": "b"
+          }
+        ]
+      ]
     }
   ],
   "code": [

@@ -1,6 +1,6 @@
 //! The checks on a session's change before it can be committed, as the Tasks
 //! panel reads them, and the clicks that act on them: Commit and Waive, then
-//! Push and Open PR for the commit made there. The checks and the steps
+//! Push and Open PR for the commit made there or by hand. The checks and the steps
 //! themselves are `nyx_code::commit`'s and `nyx_code::push`'s; this
 //! adds what only the shell knows, which is whether a turn of the session
 //! runs now. While one runs, nothing is committed, waived, pushed or opened,
@@ -288,7 +288,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let cfg = base.join("cfg");
         let chat = format!("ship-gate-push-{}", nyx_core::now_ms());
-        let none = "Commit the change here first: only the commit made here is pushed.";
+        let none = "This folder is not a git repository.";
         crate::helper_asks::turn_started(&chat);
         for action in [Action::Push, Action::Pr] {
             let plan = push_plan(&cfg, &folder, &chat, &CodeShip::default(), action);

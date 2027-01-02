@@ -92,10 +92,25 @@ pub fn read_lease(config_dir: &Path) -> Option<SchedulerLease> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
+/// One writer of the lease at a time, across processes, until dropped. A
+/// folder that can't hold locks still works, just unserialised.
+fn lock_lease(config_dir: &Path) -> Option<File> {
+    let dir = config_dir.join(RUN_LOCKS_DIR);
+    std::fs::create_dir_all(&dir).ok()?;
+    // Run locks are named in hex, so this name is never a job's.
+    let file = open_lock(&dir.join("lease")).ok()?;
+    file.lock().ok().map(|()| file)
+}
+
 /// Writes through a temp file named for this process and a rename, so a
 /// reader never sees half a lease.
 pub fn write_lease(config_dir: &Path, lease: &SchedulerLease) -> Result<(), String> {
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
+    let _held = lock_lease(config_dir);
+    write_held(config_dir, lease)
+}
+
+fn write_held(config_dir: &Path, lease: &SchedulerLease) -> Result<(), String> {
     let raw = serde_json::to_string(lease).map_err(|e| e.to_string())?;
     let tmp = config_dir.join(format!("{LEASE_FILE}.{}.tmp", lease.pid));
     std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
@@ -136,9 +151,16 @@ pub fn keep_fresh(config_dir: &Path, owner: LeaseOwner, every: Duration) -> Rene
         .name("scheduler-lease".into())
         .spawn(move || {
             while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
-                if read_lease(&dir).is_some_and(|l| l.owner == owner && l.pid == pid) {
+                // Held from the check to the write, so a takeover in between
+                // isn't overwritten.
+                let mine = || read_lease(&dir).is_some_and(|l| l.owner == owner && l.pid == pid);
+                if !mine() {
+                    continue;
+                }
+                let _held = lock_lease(&dir);
+                if mine() {
                     let beat_ms = crate::now_ms();
-                    let _ = write_lease(
+                    let _ = write_held(
                         &dir,
                         &SchedulerLease {
                             owner,
@@ -413,6 +435,44 @@ mod tests {
         drop(renewal);
         assert_eq!(read_lease(&dir), Some(theirs));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_takeover_during_a_renewal_keeps_the_lease() {
+        let dir = temp_dir("takeover");
+        let pid = std::process::id();
+        let mine = lease(LeaseOwner::Headless, pid, 1_000);
+        write_lease(&dir, &mine).expect("write");
+        std::fs::create_dir_all(dir.join(RUN_LOCKS_DIR)).expect("locks");
+        let held = open_lock(&dir.join(RUN_LOCKS_DIR).join("lease")).expect("lock file");
+        held.lock().expect("lock");
+
+        // Another writer is mid-change: the renewal and a second writer wait.
+        let renewal = keep_fresh(&dir, LeaseOwner::Headless, Duration::from_millis(5));
+        let other = temp_dir("takeover-other");
+        std::fs::create_dir_all(other.join(RUN_LOCKS_DIR)).expect("locks");
+        let held_other = open_lock(&other.join(RUN_LOCKS_DIR).join("lease")).expect("lock");
+        held_other.lock().expect("lock");
+        let theirs = lease(LeaseOwner::Shell, pid + 1, 5);
+        let writer = std::thread::spawn({
+            let other = other.clone();
+            move || write_lease(&other, &theirs)
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(read_lease(&dir), Some(mine));
+        assert_eq!(read_lease(&other), None);
+
+        std::fs::write(lease_path(&dir), serde_json::to_vec(&theirs).expect("json"))
+            .expect("takeover");
+        drop(held);
+        drop(held_other);
+        writer.join().expect("join").expect("write");
+        std::thread::sleep(Duration::from_millis(50));
+        drop(renewal);
+        assert_eq!(read_lease(&dir), Some(theirs));
+        assert_eq!(read_lease(&other), Some(theirs));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     #[test]

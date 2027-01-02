@@ -1,6 +1,6 @@
 //! When a turn should answer in chat without an execution checklist.
 
-use super::brief::{words, Brief, Intent};
+use super::brief::{Brief, Intent, whole_phrase, words};
 
 /// Drop the Nyx goal appendix so playbook / checklist decisions read the ask only.
 pub fn ask_without_goal_appendix(text: &str) -> &str {
@@ -18,35 +18,171 @@ pub fn is_nyx_goal_follow_up(text: &str) -> bool {
         || t.starts_with("Help me pick a night this week to work on my goal:")
 }
 
+/// Arranging a time for something: "schedule a raid night", "pick a day",
+/// "set a reminder", "can we play on Friday?". A weekday, "tonight" or
+/// "calendar" alone is not enough, and neither is work on a calendar.
 fn is_scheduling_ask(text: &str) -> bool {
-    let t = text.trim().to_lowercase();
+    let t = text.trim().to_lowercase().replace('\u{2019}', "'");
     let ws = words(&t);
-    const SCHEDULE: &[&str] = &[
-        "schedule",
-        "scheduling",
-        "reschedule",
-        "calendar",
-        "reminder",
+    let has = |list: &[&str]| ws.iter().any(|w| list.contains(w));
+    // Making, changing or running something, or a job on a timer.
+    const WORK: &[&str] = &[
+        "build",
+        "create",
+        "implement",
+        "write",
+        "code",
+        "script",
+        "component",
+        "widget",
+        "feature",
+        "app",
+        "page",
+        "ui",
+        "api",
+        "function",
+        "button",
+        "install",
+        "uninstall",
+        "update",
+        "upgrade",
+        "download",
+        "delete",
+        "remove",
+        "clean",
+        "organize",
+        "organise",
+        "backup",
+        "backups",
+        "scan",
+        "job",
+        "jobs",
+        "cron",
+        "task",
+        "tasks",
+        "automation",
+        "automate",
+        "workflow",
+        "routine",
+        "deploy",
+        "deployment",
+        "release",
+        "report",
+        "generate",
+        "export",
+        "import",
+        "sync",
+        "convert",
+        "run",
+        "restart",
+        "reboot",
+        "shutdown",
+        "post",
+        "publish",
+        "send",
+        "email",
+        "file",
+        "files",
+        "folder",
+        "fix",
+    ];
+    if has(WORK) {
+        return false;
+    }
+    const PHRASES: &[&str] = &[
+        "pick a night",
+        "pick a day",
+        "pick a time",
+        "pick a date",
+        "find a time",
+        "find a night",
+        "find a day",
+        "set a time",
+        "what night",
+        "which night",
+        "what day should",
+        "which day should",
+        "best time to",
+        "when should we",
+        "when can we",
+        "when should i",
+        "game night",
+        "gaming night",
+        "raid night",
+        "movie night",
+        "date night",
+        "my calendar",
+        "my schedule",
+        "on the calendar",
+        "to the calendar",
+        "set a reminder",
+        "add a reminder",
+        "set reminder",
+        "remind me",
+    ];
+    if whole_phrase(&t, PHRASES) || has(&["reschedule", "rescheduling"]) {
+        return true;
+    }
+    // "schedule" as the verb: "schedule lunch", "help me schedule a call".
+    let schedules = ws.iter().enumerate().any(|(i, w)| {
+        matches!(*w, "schedule" | "scheduling")
+            && (i == 0
+                || matches!(
+                    ws[i - 1],
+                    "me" | "us"
+                        | "we"
+                        | "you"
+                        | "i"
+                        | "to"
+                        | "please"
+                        | "pls"
+                        | "let's"
+                        | "lets"
+                        | "and"
+                        | "help"
+                ))
+    });
+    if schedules {
+        return true;
+    }
+    // A plan for some time: "plan a session for Saturday", "play tonight".
+    const WHEN: &[&str] = &[
         "tonight",
+        "tomorrow",
         "weekend",
-        "saturday",
-        "sunday",
-        "friday",
         "monday",
         "tuesday",
         "wednesday",
         "thursday",
+        "friday",
+        "saturday",
+        "sunday",
     ];
-    const PHRASES: &[&str] = &[
-        "pick a night",
-        "pick a day",
-        "set a time",
-        "what night",
-        "which night",
-        "game night",
-        "this week",
+    const ARRANGE: &[&str] = &[
+        "plan",
+        "planning",
+        "arrange",
+        "book",
+        "meet",
+        "meetup",
+        "hang",
+        "play",
+        "playing",
+        "dinner",
+        "lunch",
+        "brunch",
+        "drinks",
+        "appointment",
+        "reservation",
+        "meeting",
+        "session",
+        "duo",
+        "squad",
+        "hangout",
+        "party",
+        "trip",
     ];
-    ws.iter().any(|w| SCHEDULE.contains(w)) || PHRASES.iter().any(|p| t.contains(p))
+    (has(WHEN) || whole_phrase(&t, &["this week", "next week"])) && has(ARRANGE)
 }
 
 fn asks_for_checklist(text: &str) -> bool {
@@ -62,15 +198,21 @@ fn asks_for_checklist(text: &str) -> bool {
 
 /// True when this turn must not seed or nudge execution playbook todos.
 pub fn decide_no_playbook_todos(text: &str, brief: &Brief) -> bool {
-    if asks_for_checklist(text) {
+    if asks_for_checklist(text) || brief.intent == Intent::Repair {
         return false;
     }
     if is_nyx_goal_follow_up(text) {
         return true;
     }
     let ask = ask_without_goal_appendix(text);
-    if is_scheduling_ask(ask) {
+    let arranges = matches!(brief.intent, Intent::Chat | Intent::Question | Intent::Task)
+        && matches!(brief.domain.as_str(), "general" | "planning" | "web");
+    if arranges && is_scheduling_ask(ask) {
         return true;
+    }
+    // An unclear ask is only a guess at chat, so it may still be real work.
+    if brief.by == "default" {
+        return false;
     }
     match brief.intent {
         Intent::Chat => true,
@@ -134,6 +276,47 @@ mod tests {
         assert!(decide_no_playbook_todos(wow, &brief));
         brief.done.clear();
         assert!(brief.done.is_empty());
+    }
+
+    #[test]
+    fn only_real_scheduling_skips_the_checklist() {
+        let skips =
+            |text: &str, intent, domain| decide_no_playbook_todos(text, &brief(intent, domain));
+        for text in [
+            "schedule lunch with the team",
+            "help me schedule a call",
+            "reschedule my dentist appointment",
+            "set a reminder for 5pm",
+            "plan a session for Saturday",
+            "book dinner tonight",
+        ] {
+            assert!(skips(text, Intent::Task, "general"), "{text}");
+        }
+        for text in [
+            "add a calendar component",
+            "move the reminder banner",
+            "finish the invoice by Friday",
+            "make the weekend theme darker",
+            "schedule a backup every night",
+            "sort this week's receipts",
+        ] {
+            assert!(!skips(text, Intent::Task, "general"), "{text}");
+        }
+        assert!(!skips(
+            "fix the bug in the calendar component",
+            Intent::Repair,
+            "code"
+        ));
+        assert!(!skips("my calendar is broken", Intent::Repair, "general"));
+        assert!(!skips("schedule lunch with the team", Intent::Task, "code"));
+        let unsure = Brief {
+            by: "default".into(),
+            ..brief(Intent::Chat, "general")
+        };
+        assert!(!decide_no_playbook_todos(
+            "the sidebar padding thing",
+            &unsure
+        ));
     }
 
     #[test]

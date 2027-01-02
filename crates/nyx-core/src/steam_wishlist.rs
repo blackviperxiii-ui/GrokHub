@@ -71,6 +71,10 @@ pub struct Seen {
     /// The sale already alerted ("final:discount"); cleared when the sale ends.
     #[serde(default)]
     pub alerted: Option<String>,
+    /// The low before a sale whose alert the per-check cap held back. The
+    /// next check judges that sale against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_low: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,8 +321,9 @@ impl Wishlist {
 
     /// Fold one check into what was seen and return the sales to alert,
     /// deepest discount first, at most `allowed`. A sale alerts once; it can
-    /// alert again only after it ends or its price drops further. Games that
-    /// left the wishlist are forgotten.
+    /// alert again only after it ends or its price drops further. A new low
+    /// past the cap stays new for the next check. Games that left the
+    /// wishlist are forgotten.
     pub fn check(
         &mut self,
         wishlist: &[u32],
@@ -330,13 +335,15 @@ impl Wishlist {
         self.private = wishlist.is_empty();
         self.apps.retain(|id, _| wishlist.contains(id));
         let mut alerts = Vec::new();
+        let mut lows = BTreeMap::new();
         for id in wishlist {
             let Some(price) = prices.get(id) else {
                 continue;
             };
             let seen = self.apps.entry(*id).or_default();
             let low = seen.low.unwrap_or(price.initial);
-            let new_low = price.final_price < low;
+            let before = seen.held_low.take().unwrap_or(low);
+            let new_low = price.final_price < before && price.final_price <= low;
             seen.low = Some(low.min(price.final_price));
             if price.discount == 0 {
                 seen.alerted = None;
@@ -347,6 +354,9 @@ impl Wishlist {
                 || !self.threshold.clears(price.discount, new_low)
             {
                 continue;
+            }
+            if new_low {
+                lows.insert(*id, before);
             }
             alerts.push(Alert {
                 app_id: *id,
@@ -361,7 +371,11 @@ impl Wishlist {
                 .cmp(&a.price.discount)
                 .then(a.app_id.cmp(&b.app_id))
         });
-        alerts.truncate(allowed);
+        for cut in alerts.split_off(allowed.min(alerts.len())) {
+            if let Some(seen) = self.apps.get_mut(&cut.app_id) {
+                seen.held_low = lows.get(&cut.app_id).copied();
+            }
+        }
         for alert in &alerts {
             if let Some(seen) = self.apps.get_mut(&alert.app_id) {
                 seen.alerted = Some(format!(
@@ -647,6 +661,43 @@ mod tests {
             list.check(&[7], &on_sale, 3, 6 * day).is_empty(),
             "not below 1000"
         );
+    }
+
+    #[test]
+    fn a_low_price_alert_past_the_cap_comes_on_the_next_check() {
+        let mut list = Wishlist {
+            on: true,
+            threshold: Threshold::Lowest,
+            ..Default::default()
+        };
+        let day = CHECK_EVERY_MS;
+        let wish = [1, 2, 3];
+        let sale: BTreeMap<u32, Price> = [
+            (1, price(2000, 800, 60)),
+            (2, price(2000, 1000, 50)),
+            (3, price(2000, 1500, 25)),
+        ]
+        .into();
+        assert_eq!(ids(&list.check(&wish, &sale, 1, day)), vec![1]);
+        // The wait survives a restart.
+        let mut list: Wishlist =
+            serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        let next = list.check(&wish, &sale, 1, 2 * day);
+        assert_eq!(ids(&next), vec![2]);
+        assert_eq!(
+            next[0].body(),
+            "$10.00 (was $20.00) on Steam. The lowest price seen yet."
+        );
+        assert_eq!(ids(&list.check(&wish, &sale, 1, 3 * day)), vec![3]);
+        assert!(list.check(&wish, &sale, 3, 4 * day).is_empty());
+
+        // A sale that ends while its alert waits still counts as seen.
+        let deeper: BTreeMap<u32, Price> = [(2, price(2000, 600, 70))].into();
+        assert!(list.check(&wish, &deeper, 0, 5 * day).is_empty());
+        let over: BTreeMap<u32, Price> = [(2, price(2000, 2000, 0))].into();
+        assert!(list.check(&wish, &over, 3, 6 * day).is_empty());
+        assert_eq!(list.apps[&2].low, Some(600));
+        assert!(list.check(&wish, &deeper, 3, 7 * day).is_empty());
     }
 
     #[test]

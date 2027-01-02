@@ -30,7 +30,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// The most commits a session may have made for the change to ship here.
-const COMMITS_MAX: usize = 200;
+use ship_tree::COMMITS_MAX;
 
 const NO_BASE: &str = "This session's starting commit is not on record.";
 const OTHER_FOLDER: &str = "This session began in another project folder.";
@@ -144,8 +144,8 @@ impl SecretHit {
     }
 }
 
-/// How the page allows a flagged line of the uncommitted change:
-/// `path:line@<tree id>`. The tree id names every file's content, so an
+/// How the page allows a flagged line: `path:line@<tree id>` in the
+/// uncommitted change, `path:line@<commit id>` in a session commit. The tree id names every file's content, so an
 /// Allow given for one line holds only while the folder is what the person
 /// looked at: another value written on that line later is flagged again.
 pub fn allow_key(place: &str, tree: &str) -> String {
@@ -284,22 +284,25 @@ fn counted(count: usize, noun: &str) -> String {
     }
 }
 
-/// Where the session began and the commits made since, newest first. The
-/// error is the sentence that says why they are not known.
+/// Where the session began, or where its branch leaves upstream once that
+/// start is stale, and the commits made since, newest first. The error is
+/// the sentence that says why they are not known.
 fn session_commits(session: &str, snap: &Snapshot) -> Result<(Base, Vec<Commit>), String> {
-    let base = review::base_for(session)
+    let mut base = review::base_for(session)
         .map_err(|err| format!("This session's starting commit could not be read: {err}"))?
         .ok_or(NO_BASE)?;
     if !same_folder(Path::new(&base.project), &snap.top) {
         return Err(OTHER_FOLDER.into());
     }
-    let commits = ship_tree::commits_since(&snap.top, &base.head, &snap.head).map_err(|err| {
-        if err == ship_tree::NOT_AN_ANCESTOR {
-            HISTORY.to_string()
-        } else {
-            unread(&err)
-        }
-    })?;
+    let (head, commits) =
+        ship_tree::since_base(&snap.top, &base.head, &snap.head).map_err(|err| {
+            if err == ship_tree::NOT_AN_ANCESTOR {
+                HISTORY.to_string()
+            } else {
+                unread(&err)
+            }
+        })?;
+    base.head = head;
     Ok((base, commits))
 }
 
@@ -331,13 +334,13 @@ fn branch_block(
     branch: &str,
 ) -> Result<(), String> {
     // `main` is refused by name, and so is the other usual default.
-    let default = ship_tree::default_branch(top).map_err(|err| unread(&err))?;
+    let default = ship_tree::likely_default_branch(top).map_err(|err| unread(&err))?;
     if branch == "master" {
         return Err(no_commit(Blocked::DefaultBranch, branch));
     }
     ship::protected(cfg, branch, default.as_deref()).map_err(|why| no_commit(why, branch))?;
-    // With no default branch on record, only a branch the app made is known
-    // not to be it.
+    // With no default branch on record and no `main` or `master`, only a
+    // branch the app made is known not to be it.
     if default.is_none() && !ship::app_made(config_dir, repo_key, branch) {
         return Err(NO_DEFAULT.into());
     }
@@ -522,23 +525,29 @@ fn scan_change(
 }
 
 /// Marks the shape hits the person allowed: in the uncommitted change, the
-/// keys of `allowed` for the tree `tree`; in a commit the Tasks panel made,
-/// the places it was made with, which that commit's content still holds. A
-/// file flagged by its name, a held secret and a shape hit in any other
-/// commit are never allowed.
+/// keys of `allowed` for the tree `tree`; in a session commit, the keys for
+/// that commit and the places an earlier commit made here carried. A file
+/// flagged by its name and a held secret are never allowed.
 fn allow(hits: &mut [SecretHit], allowed: &[String], tree: &str, shipped: Option<&Shipped>) {
     for hit in hits.iter_mut().filter(|hit| hit.kind == SecretKind::Shape) {
         let place = hit.place();
-        hit.allowed = match &hit.commit {
-            None => allowed.contains(&allow_key(&place, tree)),
-            Some(sha) => shipped.is_some_and(|shipped| {
-                shipped
-                    .allowed
-                    .iter()
-                    .any(|line| line.commit == *sha && line.place == place)
-            }),
-        };
+        let id = hit.commit.as_deref().unwrap_or(tree);
+        hit.allowed = allowed.contains(&allow_key(&place, id))
+            || hit
+                .commit
+                .as_deref()
+                .is_some_and(|sha| carried(shipped, sha, &place));
     }
+}
+
+/// Whether the last commit made here carried this allowance.
+fn carried(shipped: Option<&Shipped>, sha: &str, place: &str) -> bool {
+    shipped.is_some_and(|shipped| {
+        shipped
+            .allowed
+            .iter()
+            .any(|line| line.commit == sha && line.place == place)
+    })
 }
 
 /// The message as it is committed: each line without trailing blanks, the
@@ -606,8 +615,9 @@ struct Gated {
     branch: String,
     repo_key: String,
     origin: Option<String>,
-    /// The places of the allowed shape hits in the uncommitted change.
-    allowed: Vec<String>,
+    /// The shape hits allowed now, each with its session commit; none for
+    /// the uncommitted change.
+    allowed: Vec<(Option<String>, String)>,
     /// The record of the last commit made from the Tasks panel, if any.
     record: Option<Shipped>,
 }
@@ -771,11 +781,16 @@ fn gate(
         blocked.push(why.into());
     }
 
-    let allowed: Vec<String> = secrets
+    let allowed: Vec<(Option<String>, String)> = secrets
         .iter()
         .flatten()
-        .filter(|hit| hit.allowed && hit.commit.is_none())
-        .map(SecretHit::place)
+        .filter(|hit| hit.allowed)
+        .map(|hit| (hit.commit.clone(), hit.place()))
+        .filter(|(commit, place)| {
+            !commit
+                .as_deref()
+                .is_some_and(|sha| carried(record.as_ref(), sha, place))
+        })
         .collect();
     let mut plan = CommitPlan {
         tree: snap.tree.clone(),
@@ -962,15 +977,17 @@ pub fn commit_with(
             .filter(|line| shipped.commits.contains(&line.commit))
             .cloned()
     });
-    let now = gated.allowed.iter().map(|place| AllowedLine {
-        commit: sha.clone(),
+    let now = gated.allowed.iter().map(|(commit, place)| AllowedLine {
+        commit: commit.clone().unwrap_or_else(|| sha.clone()),
         place: place.clone(),
     });
     let shipped = Shipped {
         allowed: earlier.chain(now).collect(),
         ..shipped
     };
-    if let Err(err) = review::note_shipped(session, &shipped) {
+    let kept = review::move_base(session, &gated.base.head)
+        .and_then(|()| review::note_shipped(session, &shipped));
+    if let Err(err) = kept {
         said.push_str(&format!(
             " Its record could not be kept ({err}), so push it from your terminal."
         ));
@@ -980,7 +997,8 @@ pub fn commit_with(
     }
     let mut summary = format!("Committed {short}");
     if !gated.allowed.is_empty() {
-        summary.push_str(&format!("; allowed {}", gated.allowed.join(", ")));
+        let places: Vec<&str> = gated.allowed.iter().map(|(_, p)| p.as_str()).collect();
+        summary.push_str(&format!("; allowed {}", places.join(", ")));
     }
     let place = Place {
         repo_key: &gated.repo_key,

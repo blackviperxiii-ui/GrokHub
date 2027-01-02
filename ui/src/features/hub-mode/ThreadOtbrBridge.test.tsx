@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BRIDGE_LABEL, MatterBridge } from "./MatterBridge";
@@ -96,6 +96,43 @@ describe("ThreadOtbr and MatterBridge", () => {
     ).toBeVisible();
     expect(screen.getByText(/WSL2 with usbipd-win/)).toBeVisible();
     expect(screen.getByText(/A cheap Raspberry Pi/)).toBeVisible();
+  });
+
+  it("links the upstream guide and offers no start when the service is missing", async () => {
+    const base = await api.getThreadOtbr();
+    const guideUrl = "https://openthread.io/guides/border-router/build-native";
+    vi.mocked(api.getThreadOtbr).mockResolvedValue({
+      ...base,
+      os: "linux",
+      action: "install_guide",
+      message: "otbr-agent.service is not installed on this PC.",
+      options: [],
+      guideUrl,
+    });
+    render(<ThreadOtbr onNote={vi.fn()} />);
+    const link = await screen.findByRole("link", { name: "OpenThread setup guide" });
+    expect(link).toHaveAttribute("href", guideUrl);
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("starts an installed border router service", async () => {
+    const base = await api.getThreadOtbr();
+    const ready = { ...base, os: "linux", action: "start_unit", message: "Ready.", options: [], guideUrl: null };
+    vi.mocked(api.getThreadOtbr).mockResolvedValue(ready);
+    vi.mocked(api.enableThreadOtbr).mockResolvedValue({ ...ready, unitActive: true });
+    const onNote = vi.fn();
+    render(<ThreadOtbr onNote={onNote} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Start Thread border router" }));
+    await waitFor(() => expect(onNote).toHaveBeenCalledWith("Ready."));
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("hides the Matter bridge when no controller is available", async () => {
+    const base = await api.getMatterBridge();
+    vi.mocked(api.getMatterBridge).mockResolvedValue({ ...base, available: false });
+    const { container } = render(<MatterBridge onNote={vi.fn()} />);
+    await act(async () => {});
+    expect(container).toBeEmptyDOMElement();
   });
 
   it("MatterBridge starts off by default, excludes locks, and renders QR when enabled", async () => {

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nyx_core::companion_nodes::{self as nodes, Book, Companion};
@@ -46,6 +47,8 @@ const MAX_POLLS: usize = 2;
 const MAX_QUEUED: usize = 64;
 /// Wakes and heard lines kept for the app to take.
 const MAX_EVENTS: usize = 32;
+/// How long [`NodeHost::rebind`] waits for its old socket to close.
+const REBIND_WAIT: Duration = Duration::from_secs(3);
 const MAX_EVENT_TEXT: usize = 2000;
 
 /// A companion woke the app or heard the user say something.
@@ -261,13 +264,49 @@ impl Shared {
 /// The running companion host. Dropping it stops the listener.
 pub struct NodeHost {
     shared: Arc<Shared>,
-    server: Arc<Server>,
+    listener: Option<Listener>,
+    bind: IpAddr,
     port: u16,
+}
+
+/// One bound socket and the thread accepting on it.
+struct Listener {
+    server: Arc<Server>,
+    accepting: JoinHandle<()>,
+}
+
+impl Listener {
+    fn start(bind: IpAddr, port: u16, shared: &Arc<Shared>) -> Result<Listener, String> {
+        let server =
+            Arc::new(Server::http(SocketAddr::new(bind, port)).map_err(|e| e.to_string())?);
+        let (loop_server, loop_shared) = (server.clone(), shared.clone());
+        let accepting = std::thread::spawn(move || accept_loop(&loop_server, &loop_shared));
+        Ok(Listener { server, accepting })
+    }
+
+    /// [`Self::start`] on a port this host just let go, which tiny_http
+    /// frees a moment later.
+    fn restart(bind: IpAddr, port: u16, shared: &Arc<Shared>) -> Result<Listener, String> {
+        let until = Instant::now() + REBIND_WAIT;
+        loop {
+            match Self::start(bind, port, shared) {
+                Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                done => return done,
+            }
+        }
+    }
+
+    fn release(self) {
+        self.server.unblock();
+        let _ = self.accepting.join();
+    }
 }
 
 impl Drop for NodeHost {
     fn drop(&mut self) {
-        self.server.unblock();
+        if let Some(listener) = &self.listener {
+            listener.server.unblock();
+        }
     }
 }
 
@@ -284,12 +323,6 @@ impl NodeHost {
         if key.len() < 16 {
             return Err("The companion host needs a local key of 16 or more characters.".into());
         }
-        let server = Server::http(SocketAddr::new(bind, port)).map_err(|e| e.to_string())?;
-        let port = server
-            .server_addr()
-            .to_ip()
-            .map(|a| a.port())
-            .unwrap_or(port);
         let shared = Arc::new(Shared {
             book: Mutex::new(Book::load(path)),
             path: path.to_path_buf(),
@@ -299,14 +332,42 @@ impl NodeHost {
             host_name: host_name.to_string(),
             allowed_origin: Mutex::new(None),
         });
-        let server = Arc::new(server);
-        let (loop_server, loop_shared) = (server.clone(), shared.clone());
-        std::thread::spawn(move || accept_loop(&loop_server, &loop_shared));
+        let listener = Listener::start(bind, port, &shared)?;
+        let port = listener
+            .server
+            .server_addr()
+            .to_ip()
+            .map(|a| a.port())
+            .unwrap_or(port);
         Ok(NodeHost {
             shared,
-            server,
+            listener: Some(listener),
+            bind,
             port,
         })
+    }
+
+    /// Listen on `bind` at the same port, keeping the pairing code, the
+    /// paired list and every call in flight. On failure the host listens
+    /// where it did.
+    pub fn rebind(&mut self, bind: IpAddr) -> Result<(), String> {
+        if bind == self.bind && self.listener.is_some() {
+            return Ok(());
+        }
+        if let Some(old) = self.listener.take() {
+            old.release();
+        }
+        match Listener::restart(bind, self.port, &self.shared) {
+            Ok(listener) => {
+                self.listener = Some(listener);
+                self.bind = bind;
+                Ok(())
+            }
+            Err(e) => {
+                self.listener = Listener::restart(self.bind, self.port, &self.shared).ok();
+                Err(e)
+            }
+        }
     }
 
     pub fn port(&self) -> u16 {

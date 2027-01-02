@@ -608,6 +608,13 @@ pub fn class_of(
     if is_physical(name) && !gate.attended {
         return Class::Refused(physical_refusal(name));
     }
+    if !gate.attended {
+        if let Some(why) =
+            crate::harness::os_refusal(&crate::harness::Step::Tool { name, arguments })
+        {
+            return Class::Refused(why);
+        }
+    }
     let present = Gate {
         mode: PermMode::Auto,
         attended: true,
@@ -677,7 +684,10 @@ fn decide_with_in(
     // Harness kernel: the hard class picks an auto-backup before soft Always /
     // MCP / policy. Access is applied by the cabin when building Gate
     // (Readonly ⇒ desktop=false).
-    let outcome = crate::harness::decide(crate::harness::Step::Tool { name, arguments });
+    let outcome = crate::harness::decide_in_run(
+        crate::harness::Step::Tool { name, arguments },
+        gate.attended,
+    );
     let mut missing_consent = None;
     let auto_backup_covered = match outcome {
         crate::harness::GateOutcome::Refuse { reason } => {

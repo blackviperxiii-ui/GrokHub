@@ -1,0 +1,1 @@
+- Routing: on-device telemetry now records whether each turn succeeded, what model swaps cost and why a turn went online, and a `route_report` command summarizes the last 7 days.

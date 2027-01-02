@@ -5,6 +5,7 @@
 
 use crate::client::{ContentPart, InputItem};
 use crate::route::local_image::{ASKED, CAN_DRAW, NO_KIT};
+use crate::slim_profile::ModelSizeProfile;
 
 const OPEN: &str = "\n\n<turn-context>\n";
 const CLOSE: &str = "\n</turn-context>";
@@ -147,6 +148,10 @@ pub(crate) struct Pinned {
     source: String,
     stable: String,
     map: String,
+    profile: ModelSizeProfile,
+    examples: String,
+    /// Per-turn text the first pass added, kept for a rebuild.
+    extra: String,
 }
 
 impl Pinned {
@@ -180,48 +185,93 @@ fn extras(stable: &str, now: &str) -> String {
         .join("\n\n")
 }
 
+fn slimmed(
+    source: &str,
+    ask: &str,
+    profile: ModelSizeProfile,
+    examples: &str,
+) -> (String, crate::slim_profile::SlimReport) {
+    let mut one = [InputItem::Message {
+        role: "system".into(),
+        content: vec![ContentPart::InputText(source.to_string())],
+    }];
+    let report = crate::slim_profile::apply_profile(&mut one, ask, profile, examples);
+    let now = super::system_mut(&mut one)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    (now, report)
+}
+
 /// Apply the slim local profile, keeping the first turn's result as the
-/// stable prefix while the prompt it came from stays the same.
+/// stable prefix while the prompt it came from and the profile stay the
+/// same. `examples` is asked once per prefix.
 pub(crate) fn slim(
     id: &str,
     input: &mut [InputItem],
     ask: &str,
-    model: &str,
+    profile: ModelSizeProfile,
+    examples: &dyn Fn() -> String,
 ) -> crate::slim_profile::SlimReport {
-    let Some(text) = super::system_mut(input).filter(|_| !id.is_empty()) else {
-        return crate::slim_profile::apply_slim_local_profile_for_model(input, ask, model);
+    let make = || {
+        if profile == ModelSizeProfile::Small {
+            examples()
+        } else {
+            String::new()
+        }
     };
-    let (source, mut context) = split(text);
-    let pinned = super::session(id).and_then(|s| s.prefix);
-    if pinned.as_ref().is_some_and(|p| p.prefix() == source) {
-        *text = join(&source, &context);
-        return crate::slim_profile::SlimReport::default();
+    let Some(text) = super::system_mut(input).filter(|_| !id.is_empty()) else {
+        return crate::slim_profile::apply_profile(input, ask, profile, &make());
+    };
+    let (mut source, mut context) = split(text);
+    let mut pinned = super::session(id).and_then(|s| s.prefix);
+    let mut map = String::new();
+    let mut again = false;
+    if let Some(p) = pinned.take_if(|p| p.prefix() == source) {
+        if p.profile == profile {
+            *text = join(&source, &context);
+            return crate::slim_profile::SlimReport::default();
+        }
+        // The model that answers reads another profile than the one this
+        // prompt was prepared for.
+        if !p.extra.is_empty() {
+            context = context
+                .replacen(&p.extra, "", 1)
+                .replace("\n\n\n\n", "\n\n");
+        }
+        source = p.source;
+        map = p.map;
+        again = true;
     }
-    let mut one = [InputItem::Message {
-        role: "system".into(),
-        content: vec![ContentPart::InputText(source.clone())],
-    }];
-    let report = crate::slim_profile::apply_slim_local_profile_for_model(&mut one, ask, model);
-    let now = super::system_mut(&mut one)
-        .map(std::mem::take)
-        .unwrap_or_default();
+    let pinned = pinned.filter(|p| p.source == source && p.profile == profile);
+    let shown = match &pinned {
+        Some(p) => p.examples.clone(),
+        None => make(),
+    };
+    let (now, report) = slimmed(&source, ask, profile, &shown);
     let stable = match pinned {
-        Some(p) if p.source == source => {
+        Some(p) => {
             let extra = extras(&p.stable, &now);
             if !extra.is_empty() {
                 add_context(&mut context, &extra);
             }
+            super::with_session(id, |s| {
+                if let Some(p) = s.prefix.as_mut() {
+                    p.extra = extra;
+                }
+            });
             p.stable
         }
-        _ => {
-            let stable = now.clone();
-            super::with_session(id, |s| {
-                s.prefix = Some(Pinned {
-                    source,
-                    stable: now,
-                    map: String::new(),
-                });
-            });
+        None => {
+            let p = Pinned {
+                source,
+                stable: now,
+                map,
+                profile,
+                examples: shown,
+                extra: String::new(),
+            };
+            let stable = if again { p.prefix() } else { p.stable.clone() };
+            super::with_session(id, |s| s.prefix = Some(p));
             stable
         }
     };

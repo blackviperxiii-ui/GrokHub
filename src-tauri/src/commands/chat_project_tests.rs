@@ -159,3 +159,133 @@ fn list_project_files_respects_gitignore_in_git_repo() {
     assert!(got.contains(&"src/main.rs".to_string()), "{got:?}");
     assert!(!got.iter().any(|p| p.contains("ignored.log")), "{got:?}");
 }
+
+/// The app with `global` as its own folder and a chat attached to `own`.
+fn project_chat(tag: &str, id: &str) -> (ShellState, PathBuf, PathBuf) {
+    let root = temp(tag).canonicalize().unwrap();
+    let (config, own, global) = (root.join("cfg"), root.join("own"), root.join("global"));
+    for dir in [&config, &own, &global] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let state = state_at(&config);
+    crate::change_settings(&state, |now| {
+        Ok(crate::ShellSettings {
+            workspace: global.to_string_lossy().into_owned(),
+            ..now
+        })
+    })
+    .unwrap();
+    attach_folder(&state, id, &own).expect("attaches");
+    (state, own, global)
+}
+
+fn slash_in(state: &ShellState, id: &str, line: &str) -> Result<String, String> {
+    match crate::run_slash_line(state, line, false, Some(id), None, None)? {
+        crate::slash::Effect::Notice { text } => Ok(text),
+        crate::slash::Effect::Mode { text, .. } => Ok(text.unwrap_or_default()),
+        other => panic!("{line}: {other:?}"),
+    }
+}
+
+#[test]
+fn recall_and_forget_act_on_the_chats_own_folder() {
+    let id = "shell-slash-scope-memory";
+    let (state, own, global) = project_chat("scope-memory", id);
+    let _config = nyx_agent::perm::ConfigGuard::set(&state.config_dir);
+    assert_eq!(
+        slash_in(&state, id, "/remember the staging port is 8081"),
+        Ok("Remembered in workspace MEMORY.md".into())
+    );
+    let found = slash_in(&state, id, "/recall staging").unwrap();
+    assert!(found.contains("the staging port is 8081"), "{found}");
+
+    crate::memory::add(&global, "the staging port is 8081", false).unwrap();
+    assert_eq!(
+        slash_in(&state, id, "/forget --yes staging"),
+        Ok("Forgot staging: 0 notes in the memory repo, 1 line in the project MEMORY.md".into())
+    );
+    let notes = |dir: &Path| {
+        std::fs::read_to_string(nyx_agent::workspace_memory_path(dir)).unwrap_or_default()
+    };
+    assert_eq!(notes(&own).trim(), "");
+    assert_eq!(notes(&global), "the staging port is 8081\n");
+
+    // A folder that went missing never hands `/forget` to the app's folder.
+    std::fs::remove_dir_all(&own).unwrap();
+    let refused = slash_in(&state, id, "/forget --yes staging").unwrap_err();
+    assert!(refused.contains("project folder is missing"), "{refused}");
+    assert_eq!(notes(&global), "the staging port is 8081\n");
+}
+
+#[test]
+fn skills_come_from_the_chats_own_folder() {
+    let id = "shell-slash-scope-skill";
+    let (state, own, global) = project_chat("scope-skill", id);
+    for (dir, name) in [(&own, "harbor-check"), (&global, "meadow-check")] {
+        let folder = dir.join(".claude").join("skills").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Check the place\n---\n\n# {name}\n\n## Steps\nlook around\n"),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        slash_in(&state, id, "/harbor-check"),
+        Ok("/harbor-check".into())
+    );
+    assert_eq!(
+        slash_in(&state, id, "/meadow-check"),
+        Err("Unknown command /meadow-check. Type /help for the list.".into())
+    );
+}
+
+#[test]
+fn project_commands_change_only_this_chat() {
+    let id = "shell-slash-scope-project";
+    let (state, own, global) = project_chat("scope-project", id);
+    let plain = |dir: &Path| {
+        nyx_core::paths::plain_path(dir)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let attached = || chat::folder(&state.config_dir, id);
+    assert_eq!(
+        slash_in(&state, id, "/project"),
+        Ok(format!("Project {}", plain(&own)))
+    );
+    assert_eq!(
+        slash_in(&state, id, "/project clear"),
+        Ok("Unbound — full desktop".into())
+    );
+    assert_eq!(attached(), None);
+    assert!(!code_guard::is_set(id));
+    assert_eq!(
+        slash_in(&state, id, "/project"),
+        Ok("No bound project".into())
+    );
+
+    let next = own.with_file_name("next");
+    let bind = format!("/project bind {}", plain(&next));
+    let running = worker(&state, id, true);
+    assert_eq!(slash_in(&state, id, &bind), Err(REPLY_RUNNING.into()));
+    assert!(!next.exists());
+    running.mark_busy(false);
+
+    slash_in(&state, id, &bind).expect("binds");
+    assert_eq!(attached(), Some(next.clone()));
+    assert!(code_guard::is_set(id));
+    assert_eq!(
+        slash_in(&state, id, "/project rename Dawn"),
+        Ok("Renamed Dawn".into())
+    );
+    assert_eq!(
+        slash_in(&state, id, "/project delete yes"),
+        Ok("Removed project Dawn".into())
+    );
+    assert_eq!(attached(), None);
+
+    let kept = global.to_string_lossy();
+    assert_eq!(crate::current(&state).workspace, kept);
+    assert_eq!(crate::settings::load(&state.config_dir).workspace, kept);
+}

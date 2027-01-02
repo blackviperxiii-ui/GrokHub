@@ -4,8 +4,8 @@
 //! rendered from markdown, every string escaped, and only http(s) links.
 //! JSON is the raw transcript with roles, for tools and diffs.
 
-use crate::chat_view::{visible_chat_refs, ChatKind};
-use crate::md::{md_blocks, md_link_ok, md_spans, MdAlign, MdBlock, MdSpan};
+use crate::chat_view::{whole_chat_refs, ChatKind};
+use crate::md::{md_blocks, md_inner_spans, md_link_ok, md_spans, MdAlign, MdBlock, MdSpan};
 
 /// Formats `/export` writes. Markdown is the bare `/export`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,20 +53,32 @@ pub fn html_escape(s: &str) -> String {
 }
 
 fn spans_html(line: &str) -> String {
+    nested_spans_html(&md_spans(line), 0)
+}
+
+fn nested_spans_html(spans: &[MdSpan], depth: usize) -> String {
     let mut out = String::new();
-    for span in md_spans(line) {
+    for span in spans {
+        let inner = md_inner_spans(span, depth);
+        let body = |t: &str| {
+            if inner.is_empty() {
+                html_escape(t)
+            } else {
+                nested_spans_html(&inner, depth + 1)
+            }
+        };
         match span {
-            MdSpan::Text(t) => out.push_str(&html_escape(&t)),
-            MdSpan::Bold(t) => out.push_str(&format!("<strong>{}</strong>", html_escape(&t))),
-            MdSpan::Italic(t) => out.push_str(&format!("<em>{}</em>", html_escape(&t))),
-            MdSpan::Strike(t) => out.push_str(&format!("<del>{}</del>", html_escape(&t))),
-            MdSpan::Code(t) => out.push_str(&format!("<code>{}</code>", html_escape(&t))),
-            MdSpan::Link { text, url } if md_link_ok(&url) => out.push_str(&format!(
+            MdSpan::Text(t) => out.push_str(&html_escape(t)),
+            MdSpan::Bold(t) => out.push_str(&format!("<strong>{}</strong>", body(t))),
+            MdSpan::Italic(t) => out.push_str(&format!("<em>{}</em>", body(t))),
+            MdSpan::Strike(t) => out.push_str(&format!("<del>{}</del>", body(t))),
+            MdSpan::Code(t) => out.push_str(&format!("<code>{}</code>", html_escape(t))),
+            MdSpan::Link { text, url } if md_link_ok(url) => out.push_str(&format!(
                 "<a href=\"{}\" rel=\"noopener noreferrer\">{}</a>",
-                html_escape(&url),
-                html_escape(&text)
+                html_escape(url),
+                body(text)
             )),
-            MdSpan::Link { text, .. } => out.push_str(&html_escape(&text)),
+            MdSpan::Link { text, .. } => out.push_str(&body(text)),
         }
     }
     out
@@ -197,7 +209,8 @@ blockquote{margin:6px 0;padding-left:10px;border-left:3px solid var(--border);co
 ul,ol{padding-left:1.4em;margin:6px 0}li.task{list-style:none;margin-left:-1.2em}p{margin:6px 0}\
 footer{margin-top:32px;font-size:12px;color:var(--muted)}";
 
-/// One standalone page of the visible chat. Workload turns stay out, as in the pane.
+/// One standalone page of the visible chat, each message whole. Workload turns
+/// stay out, as in the pane.
 pub fn chat_export_html<'a>(
     title: &str,
     messages: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -209,7 +222,7 @@ pub fn chat_export_html<'a>(
         title.trim()
     };
     let mut body = String::new();
-    for view in visible_chat_refs(messages) {
+    for view in whole_chat_refs(messages) {
         match view.kind {
             ChatKind::User => body.push_str(&format!(
                 "<div class=\"msg user\"><div class=\"b\">{}</div></div>\n",
@@ -405,6 +418,36 @@ mod tests {
     }
 
     #[test]
+    fn html_keeps_messages_longer_than_64_kb_whole() {
+        let long = |end: &str| format!("{}{end}", "A line of the long report.\n".repeat(4000));
+        let ask = long("END-OF-ASK");
+        let reply = long("END-OF-REPLY");
+        let result = format!("SLASH_RESULT:\n{}", long("END-OF-RESULT"));
+        let turn = format!(
+            "TURN_THOUGHT:\n{}\nTURN_SAY:\n{}",
+            long("END-OF-THOUGHT"),
+            long("END-OF-TURN")
+        );
+        let msgs = [
+            ("user", ask.as_str()),
+            ("assistant", reply.as_str()),
+            ("assistant", result.as_str()),
+            ("user", "again"),
+            ("assistant", turn.as_str()),
+        ];
+        let page = chat_export_html("Long", msgs, "");
+        for end in [
+            "END-OF-ASK",
+            "END-OF-REPLY",
+            "END-OF-RESULT",
+            "END-OF-THOUGHT",
+            "END-OF-TURN",
+        ] {
+            assert!(page.contains(end), "{end} was cut from the export");
+        }
+    }
+
+    #[test]
     fn html_escapes_everything_the_chat_says() {
         let msgs = [
             ("user", "<script>alert(1)</script> & \"quotes\""),
@@ -535,5 +578,13 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("No model ran"), "{md}");
+    }
+
+    #[test]
+    fn html_keeps_nested_formatting() {
+        assert_eq!(
+            spans_html("**`a<b`** [**docs**](https://x.ai)"),
+            "<strong><code>a&lt;b</code></strong> <a href=\"https://x.ai\" rel=\"noopener noreferrer\"><strong>docs</strong></a>"
+        );
     }
 }

@@ -805,6 +805,21 @@ pub fn facts(id: &str) -> Option<&'static Facts> {
     active_catalog().facts.get(id)
 }
 
+/// The routing facts recorded for the exact id or alias `id`, in the
+/// catalog or not.
+pub fn routing_facts(id: &str) -> Option<&'static crate::local_facts::routing::ModelFacts> {
+    crate::local_facts::routing::current().model(id)
+}
+
+/// The tool standing written down for `id` on llama.cpp `build`: the
+/// catalog's first, then the routing facts'. None when neither says.
+pub fn recorded_standing(id: &str, build: Option<u32>) -> Option<crate::local_facts::ToolStanding> {
+    match facts(id) {
+        Some(f) => Some(f.tool_standing(build)),
+        None => routing_facts(id)?.standing(build),
+    }
+}
+
 impl LocalModel {
     /// Calls tools (the catalog's `tools` badge).
     pub fn tools(&self) -> bool {

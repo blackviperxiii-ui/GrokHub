@@ -33,18 +33,18 @@ fn row(category: nyx_core::mesh_collections::SyncCategory, enabled: bool) -> Syn
             false,
         ),
         nyx_core::mesh_collections::SyncCategory::PrintLab => (
-            "Print Lab filament & calibration",
-            "Spool metadata, usage, ratings, and calibration sync per printer. Network addresses and live jobs stay local.",
+            "Print Lab filament",
+            "Filament spools sync across paired computers. Network addresses and live jobs stay local.",
             false,
         ),
         nyx_core::mesh_collections::SyncCategory::Learning => (
             "Adaptive Learning",
-            "Shares portable preferences and habits across paired computers. Sensitive, health, and location details stay on this computer.",
+            "Shares what was learned from your feedback across paired computers. Sensitive, health, and location details stay on this computer.",
             true,
         ),
         nyx_core::mesh_collections::SyncCategory::Routines => (
             "Routines & automations",
-            "Shares portable definitions. Each routine runs only on its owner device.",
+            "Lists routines and automations from other computers. Each one runs only on its owner device.",
             true,
         ),
     };
@@ -100,8 +100,7 @@ pub(crate) async fn claim_routine_ownership(
     let dir = state.config_dir.clone();
     off_main(move || {
         let me = nyx_core::mesh_collections::local_hub_device_id(&dir).ok_or_else(|| {
-            "Start share once so this computer has a device id before claiming a routine."
-                .to_string()
+            "Pair this computer with another one before claiming a routine.".to_string()
         })?;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

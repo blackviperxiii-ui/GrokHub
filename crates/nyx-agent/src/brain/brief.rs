@@ -1135,7 +1135,7 @@ fn any_phrase(t: &str, list: &[&str]) -> bool {
 }
 
 /// [`any_phrase`] on word boundaries: "check up" is not in "check uploads".
-fn whole_phrase(t: &str, list: &[&str]) -> bool {
+pub(super) fn whole_phrase(t: &str, list: &[&str]) -> bool {
     list.iter().any(|p| {
         t.match_indices(p).any(|(at, _)| {
             let before = t[..at].chars().next_back();
@@ -1713,6 +1713,127 @@ fn is_code_card_work(t: &str, ws: &[&str], input: &BriefInput<'_>) -> bool {
     verb_before_card || whole_phrase(t, CARD_PRONOUN_WORK_PHRASES)
 }
 
+/// The machine itself, named as such in a project chat: "my pc", "this
+/// computer". Bare "machine", "os" or "windows" there is usually code.
+fn names_own_machine(t: &str, ws: &[&str]) -> bool {
+    const OWN: &[&str] = &["my", "this", "our"];
+    const MACHINES: &[&str] = &[
+        "pc", "computer", "laptop", "machine", "mac", "macbook", "rig",
+    ];
+    ws.windows(2)
+        .any(|w| OWN.contains(&w[0]) && MACHINES.contains(&w[1]))
+        || whole_phrase(
+            t,
+            &[
+                "the pc",
+                "the computer",
+                "pc health",
+                "pc checkup",
+                "pc check-up",
+                "pc tune-up",
+                "pc tuneup",
+                "pc cleanup",
+                "pc build",
+                "pc parts",
+                "build a pc",
+            ],
+        )
+}
+
+/// [`SYSTEM_WORDS`] that mean the machine even in a project chat. The rest
+/// ("service", "port", "package", "permissions") are everyday code words.
+const OS_ONLY_WORDS: &[&str] = &[
+    "sudo",
+    "systemctl",
+    "apt",
+    "pacman",
+    "dnf",
+    "flatpak",
+    "bootloader",
+    "grub",
+    "ufw",
+    "iptables",
+    "regedit",
+    "fstab",
+    "bios",
+    "uefi",
+];
+
+/// A project chat's ask that isn't about the machine: its words are read as
+/// work on the project.
+fn project_work(t: &str, ws: &[&str], input: &BriefInput<'_>) -> bool {
+    input.code_project && !names_own_machine(t, ws) && !os_only(t, ws)
+}
+
+fn os_only(t: &str, ws: &[&str]) -> bool {
+    any_word(ws, OS_ONLY_WORDS) || t.contains("/etc/")
+}
+
+/// Verbs that open a change to a project, beside [`TASK_VERBS`].
+const DEV_VERBS: &[&str] = &[
+    "implement",
+    "refactor",
+    "upgrade",
+    "migrate",
+    "bump",
+    "extract",
+    "replace",
+    "wire",
+    "enable",
+    "disable",
+    "expose",
+    "introduce",
+    "split",
+    "merge",
+    "optimize",
+    "optimise",
+    "improve",
+    "simplify",
+    "rewrite",
+    "port",
+    "deploy",
+    "generate",
+    "render",
+    "handle",
+    "drop",
+    "inline",
+    "swap",
+    "switch",
+    "extend",
+    "integrate",
+    "revert",
+    "commit",
+    "push",
+    "rework",
+    "tweak",
+    "adjust",
+    "increase",
+    "reduce",
+    "limit",
+    "allow",
+    "prevent",
+    "hide",
+    "validate",
+];
+
+/// The project is slow: "why is my build so slow?" asks for a fix.
+const SLOW_WORDS: &[&str] = &[
+    "slow",
+    "slower",
+    "sluggish",
+    "laggy",
+    "lagging",
+    "stutter",
+    "stutters",
+    "stuttering",
+    "stuttery",
+    "choppy",
+    "leaking",
+    "leaks",
+    "flaky",
+    "hanging",
+];
+
 fn domain_of(
     t: &str,
     ws: &[&str],
@@ -1730,6 +1851,15 @@ fn domain_of(
         || t.split_whitespace().any(source)
         || (any_word(ws, CODE_WORDS) && !whole_phrase(t, NOT_CODE_PHRASES))
         || is_code_card_work(t, ws, input);
+    if project_work(t, ws, input) {
+        return match intent {
+            _ if is_plan_day(t) => "planning",
+            Intent::Task | Intent::Repair => "code",
+            _ if code => "code",
+            Intent::Research => "web",
+            _ => "general",
+        };
+    }
     let files = input.files > 0
         || any_word(
             ws,
@@ -2034,7 +2164,8 @@ fn go_ahead(ws: &[&str]) -> bool {
 pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
     let t = input.text.trim().to_lowercase();
     let ws = words(&t);
-    let system = system_change(&t, &ws);
+    let project = project_work(&t, &ws, input);
+    let system = !project && system_change(&t, &ws);
     let last_was_work = || {
         input.recent.last().is_some_and(|r| {
             rules(&BriefInput {
@@ -2130,12 +2261,17 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
         .enumerate()
         .any(|(i, w)| *w == "use" && ws.iter().skip(i + 1).take(5).any(|n| *n == "for"));
     let feature = use_for || any_phrase(&t, FEATURE_PHRASES);
-    let broken = !venting && (any_word(&ws, REPAIR_WORDS) || any_phrase(&t, REPAIR_PHRASES));
-    let game = names_game(&t, &ws);
-    let gaming = is_gaming(&t, &ws);
-    let game_help = is_game_help(&t, &ws);
-    let loadout = is_loadout(&t, &ws);
-    let library = is_library(&t, &ws);
+    let dev_verb = project && DEV_VERBS.contains(&first) && acted_on;
+    let task_verb = task_verb || dev_verb;
+    // "why is my build so slow?" asks for a fix; "make it less slow" is a change.
+    let slow = project && !task_verb && any_word(&ws, SLOW_WORDS);
+    let broken =
+        !venting && (slow || any_word(&ws, REPAIR_WORDS) || any_phrase(&t, REPAIR_PHRASES));
+    let game = !project && names_game(&t, &ws);
+    let gaming = !project && is_gaming(&t, &ws);
+    let game_help = !project && is_game_help(&t, &ws);
+    let loadout = !project && is_loadout(&t, &ws);
+    let library = !project && is_library(&t, &ws);
     let gaming_lag = gaming
         && (whole_phrase(
             &t,
@@ -2156,8 +2292,9 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
                 "choppy",
             ],
         ));
-    let apply_ask = wants_pc_health_apply(&t, &ws);
-    let pc_health = !feature
+    let apply_ask = !project && wants_pc_health_apply(&t, &ws);
+    let pc_health = !project
+        && !feature
         && !gaming
         && (is_pc_health(&t, &ws) || (apply_ask && any_word(&ws, MACHINE_WORDS)));
     // Apply only for clear tune-up apply language. Bare "fix my PC" /
@@ -2168,23 +2305,36 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
             || whole_phrase(&t, PC_HEALTH_PHRASES))
         && (!broken || whole_phrase(&t, PC_HEALTH_PHRASES));
     let diagnose = any_word(&ws, &["scan", "diagnose", "diagnostics", "troubleshoot"])
-        || (any_word(&ws, DIAGNOSE_WORDS) && is_pc_health(&t, &ws));
+        || (!project && any_word(&ws, DIAGNOSE_WORDS) && is_pc_health(&t, &ws));
     // A direct "apply the tune-up" ask is Task (execute), not a check-only Repair.
     let repair = broken || gaming_lag || (pc_health && !apply_pc) || (diagnose && !feature);
     let card_work = is_code_card_work(&t, &ws, input);
+    // In a project, "create a docker image" and "add a news feed" are changes.
+    let picture = if project {
+        DRAW_VERBS.contains(&first) && picture_ask(&t, &rest_words)
+    } else {
+        picture_ask(&t, &rest_words)
+    };
     let intent = if input.background {
         Intent::Background
-    } else if !feature && picture_ask(&t, &rest_words) {
+    } else if !feature && picture {
         Intent::Image
     } else if apply_pc {
         // "apply/run the tune-up" is execute; "fix the tune-up" is too.
         Intent::Task
     } else if repair {
         Intent::Repair
-    } else if feature || is_app_update(&t, &ws) || card_work {
+    } else if feature || (!project && is_app_update(&t, &ws)) || card_work {
         Intent::Task
-    } else if any_word(&ws, CREATIVE_WORDS) {
+    } else if !project && any_word(&ws, CREATIVE_WORDS) {
         Intent::Creative
+    } else if project
+        && task_verb
+        && !any_word(&ws, &["research", "compare", "investigate"])
+        && !any_phrase(&t, RESEARCH_PHRASES)
+    {
+        // "add a news feed", "upgrade to the latest version".
+        Intent::Task
     } else if !game_help && (any_word(&ws, RESEARCH_WORDS) || any_phrase(&t, RESEARCH_PHRASES)) {
         // An in-game lookup ("aqir research tokens") is game help, which
         // still searches, not the research playbook and its findings card.
@@ -2209,7 +2359,7 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
         || t.ends_with('?')
         || library
         || game_help
-        || is_social_play(&t, &ws)
+        || (!project && is_social_play(&t, &ws))
     {
         // Library / tips asks with no verb still need a specialist, not None.
         // "Find a duo tonight" / arranging a game session is a social ask, not
@@ -2304,12 +2454,17 @@ pub fn classify(input: &BriefInput<'_>, ask: Option<AskModel<'_>>) -> Brief {
                 return b;
             }
         }
+        let domain = if input.code_project {
+            "code"
+        } else {
+            "general"
+        };
         return Brief {
             intent: Intent::Task,
             care: Care::Careful,
             mood: "calm".into(),
-            done: done_for(Intent::Task, "general"),
-            domain: "general".into(),
+            done: done_for(Intent::Task, domain),
+            domain: domain.into(),
             by: "rules".into(),
             confidence: 100,
         };
@@ -2317,17 +2472,23 @@ pub fn classify(input: &BriefInput<'_>, ask: Option<AskModel<'_>>) -> Brief {
     let destructive = destructive(&t, &ws);
     let sorted = super::local_sort::sort(&t);
     let confidence = sorted.map_or(0, |s| s.confidence);
+    let project = project_work(&t, &ws, input);
     if let Some(s) = sorted.filter(|s| s.confidence >= LOCAL_SURE) {
-        let domain = match domain_of(&t, &ws, input, s.intent, false) {
-            "general" if guessed_domain_fits(s.domain, &t, &ws) => s.domain,
+        let intent = if project {
+            project_intent(s.intent)
+        } else {
+            s.intent
+        };
+        let domain = match domain_of(&t, &ws, input, intent, false) {
+            "general" if !project && guessed_domain_fits(s.domain, &t, &ws) => s.domain,
             "general" => "general",
             named => named,
         };
         return Brief {
-            intent: s.intent,
-            care: care_for(s.intent, false, destructive, true),
+            intent,
+            care: care_for(intent, false, destructive, true),
             mood: mood_of(input.text, &ws).into(),
-            done: done_for(s.intent, domain),
+            done: done_for(intent, domain),
             domain: domain.into(),
             by: "local".into(),
             confidence,
@@ -2351,7 +2512,14 @@ pub fn classify(input: &BriefInput<'_>, ask: Option<AskModel<'_>>) -> Brief {
     else {
         return fallback();
     };
-    let domain = if guessed_domain_fits(&domain, &t, &ws) {
+    let intent = if project {
+        project_intent(intent)
+    } else {
+        intent
+    };
+    let domain = if project {
+        domain_of(&t, &ws, input, intent, false).to_string()
+    } else if guessed_domain_fits(&domain, &t, &ws) {
         domain
     } else {
         guessed_domain.to_string()
@@ -2365,6 +2533,14 @@ pub fn classify(input: &BriefInput<'_>, ask: Option<AskModel<'_>>) -> Brief {
         domain,
         by: "model".into(),
         confidence,
+    }
+}
+
+/// A guessed picture or creative ask in a project chat is work on the project.
+fn project_intent(intent: Intent) -> Intent {
+    match intent {
+        Intent::Image | Intent::Creative => Intent::Task,
+        other => other,
     }
 }
 
@@ -3469,6 +3645,102 @@ mod tests {
         assert_eq!((b.intent, b.domain.as_str()), (Intent::Research, "code"));
         assert_eq!(b.done, vec!["it builds", "tests pass"]);
         assert!(!b.done.iter().any(|d| d == "enough sources"));
+    }
+
+    #[test]
+    fn project_chat_asks_read_as_code_work() {
+        let project = |text: &str| {
+            classify(
+                &BriefInput {
+                    text,
+                    code_project: true,
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        for (text, intent, plain_intent, plain_domain) in [
+            (
+                "add a health check endpoint to the server",
+                Intent::Task,
+                Intent::Repair,
+                "pc-health",
+            ),
+            (
+                "add a new service for billing",
+                Intent::Task,
+                Intent::Task,
+                "system",
+            ),
+            (
+                "update the client component to use the new hook",
+                Intent::Task,
+                Intent::Task,
+                "app-update",
+            ),
+            (
+                "why is my build so slow?",
+                Intent::Repair,
+                Intent::Task,
+                "loadout",
+            ),
+            (
+                "make the animation smoother at 60 fps",
+                Intent::Task,
+                Intent::Task,
+                "gaming",
+            ),
+            (
+                "create a docker image for this service",
+                Intent::Task,
+                Intent::Image,
+                "system",
+            ),
+            (
+                "add a button to the login form",
+                Intent::Task,
+                Intent::Task,
+                "desktop",
+            ),
+        ] {
+            let b = project(text);
+            assert_eq!((b.intent, b.domain.as_str()), (intent, "code"), "{text}");
+            assert_eq!(b.done[..2], ["it builds", "tests pass"], "{text}");
+            let plain = classify(&input(text), None);
+            assert_eq!(
+                (plain.intent, plain.domain.as_str()),
+                (plain_intent, plain_domain),
+                "{text}"
+            );
+        }
+        assert_eq!(project("add a new service for billing").care, Care::Careful);
+        assert_eq!(project("add a news feed").intent, Intent::Task);
+        assert_eq!(project("implement pagination").domain, "code");
+        assert_eq!(
+            project("do some research on vector databases").intent,
+            Intent::Research
+        );
+        assert_eq!(project("run a health check on my pc").domain, "pc-health");
+        assert_eq!(project("restart nginx with systemctl").domain, "system");
+        assert_eq!(project("draw a cat").intent, Intent::Image);
+        let mut guess = |_: &str| {
+            Ok(
+                r#"{"intent":"task","care":"careful","mood":"calm","domain":"desktop"}"#
+                    .to_string(),
+            )
+        };
+        let unclear = BriefInput {
+            text: "the sidebar padding thing",
+            code_project: true,
+            ..Default::default()
+        };
+        assert!(rules(&unclear).is_none());
+        let b = classify(&unclear, Some(&mut guess));
+        assert_eq!(
+            (b.intent, b.domain.as_str()),
+            (Intent::Task, "code"),
+            "{b:?}"
+        );
     }
 
     #[test]

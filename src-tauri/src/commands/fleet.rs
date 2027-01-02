@@ -48,6 +48,20 @@ pub(crate) fn set_lan_listeners_in(
             let _ = share.stop_listener();
         }
     }
+    #[cfg(desktop)]
+    if allow {
+        let rebind_share = || share.map_or(Ok(()), hub_share::HubShare::rebind);
+        // Sharing goes first: its listener can move back at once.
+        let moved =
+            rebind_share().and_then(|()| companions.map_or(Ok(()), companions::Companions::rebind));
+        if let Err(e) = moved {
+            nyx_core::fleet_lan::set_lan_bind_allowed(config_dir, false)?;
+            if let Err(back) = rebind_share() {
+                eprintln!("hub: {back}");
+            }
+            return Err(e);
+        }
+    }
     Ok(allow)
 }
 

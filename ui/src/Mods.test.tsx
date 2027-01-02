@@ -39,6 +39,12 @@ vi.mock("./modsInstallApi", () => install);
 const clip = vi.hoisted(() => ({ copyText: vi.fn(() => Promise.resolve(true)) }));
 vi.mock("./features/clipboard/copyText", () => clip);
 
+const keysApi = vi.hoisted(() => ({ modsKeys: vi.fn(), modsSaveKey: vi.fn(), modsForgetKey: vi.fn() }));
+vi.mock(import("./features/mod-keys/modKeysApi"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  ...keysApi,
+}));
+
 import { Mods, NO_GAMES, NOTHING, RAIL_FAILED, shortCount, SUBTITLE } from "./Mods";
 
 function game(over: Partial<ModGame> = {}): ModGame {
@@ -99,6 +105,8 @@ const DRAWER = {
   note: null,
 };
 
+const NO_KEYS = { workshop: false, nexus: false, workshopPages: { rimworld: "https://steamcommunity.com/app/294100/workshop/" } };
+
 beforeEach(() => {
   vi.clearAllMocks();
   api.modsGames.mockResolvedValue(RAIL);
@@ -111,6 +119,7 @@ beforeEach(() => {
   api.modsIcon.mockResolvedValue(null);
   api.openUrl.mockResolvedValue();
   clip.copyText.mockResolvedValue(true);
+  keysApi.modsKeys.mockResolvedValue(NO_KEYS);
 });
 
 describe("shortCount", () => {
@@ -484,5 +493,62 @@ describe("Mods", () => {
     await user.click(list.getByRole("button", { name: "Copy" }));
     expect(clip.copyText).toHaveBeenCalledWith("https://modrinth.com/mod/sodium");
     expect(await list.findByText("Copied.")).toBeInTheDocument();
+  });
+
+  it("saves a Steam key, lists the Workshop at once, and forgets the key again", async () => {
+    const user = userEvent.setup();
+    let saved = false;
+    api.modsGames.mockResolvedValue({ ...RAIL, games: [game({ id: "rimworld", name: "RimWorld", sources: [{ id: "workshop", label: "Steam Workshop" }] })] });
+    api.modsBrowse.mockImplementation(async () =>
+      saved ? page([mod({ name: "HugsLib" })]) : page([], { note: "Workshop search needs a Steam Web API key.", cached: true }),
+    );
+    keysApi.modsSaveKey.mockImplementation(async () => {
+      saved = true;
+      return { ...NO_KEYS, workshop: true };
+    });
+    keysApi.modsForgetKey.mockImplementation(async () => {
+      saved = false;
+      return NO_KEYS;
+    });
+    const { container } = render(<Mods />);
+    const panel = within(await screen.findByRole("region", { name: "Steam Web API key" }));
+    await waitFor(() => expect(screen.queryByText("Looking…")).not.toBeInTheDocument());
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(panel.getByRole("button", { name: "Save key" })).toBeDisabled();
+    await user.click(panel.getByRole("button", { name: "Open Workshop" }));
+    expect(api.openUrl).toHaveBeenCalledWith("https://steamcommunity.com/app/294100/workshop/");
+
+    const field = panel.getByLabelText("Steam Web API key", { selector: "input" });
+    expect(field).toHaveAttribute("type", "password");
+    await user.type(field, " sk-abcdefghijklmnopqrstuv{Enter}");
+    expect(await screen.findByText("HugsLib")).toBeInTheDocument();
+    expect(keysApi.modsSaveKey).toHaveBeenCalledWith("workshop", "sk-abcdefghijklmnopqrstuv");
+    expect(panel.getByText("Saved on this computer")).toBeInTheDocument();
+    expect(container.innerHTML).not.toContain("sk-abcdefghijklmnopqrstuv");
+    expect(api.modsGames).toHaveBeenCalledTimes(2);
+
+    await user.click(panel.getByRole("button", { name: "Forget key" }));
+    expect(await panel.findByLabelText("Steam Web API key", { selector: "input" })).toHaveValue("");
+    expect(keysApi.modsForgetKey).toHaveBeenCalledWith("workshop");
+    await waitFor(() => expect(api.modsBrowse).toHaveBeenCalledTimes(3));
+    expect(screen.queryByText("HugsLib")).not.toBeInTheDocument();
+  });
+
+  it("offers an optional Nexus key only on Nexus and keeps the draft when saving fails", async () => {
+    const user = userEvent.setup();
+    keysApi.modsSaveKey.mockRejectedValueOnce("Couldn't save the key.");
+    render(<Mods />);
+    await screen.findByRole("list", { name: "Mods" });
+    expect(screen.queryByRole("region", { name: /API key/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Stardew Valley" }));
+    const panel = within(await screen.findByRole("region", { name: "Nexus Mods API key" }));
+    expect(panel.queryByLabelText("Nexus Mods API key", { selector: "input" })).not.toBeInTheDocument();
+    await user.click(panel.getByRole("button", { name: "Add key" }));
+    const field = panel.getByLabelText("Nexus Mods API key", { selector: "input" });
+    await user.type(field, "sk-abcdefghijklmnopqrstuv");
+    await user.click(panel.getByRole("button", { name: "Save key" }));
+    expect(await panel.findByRole("alert")).toHaveTextContent("Couldn't save the key.");
+    expect(field).toHaveValue("sk-abcdefghijklmnopqrstuv");
+    expect(keysApi.modsSaveKey).toHaveBeenCalledWith("nexus", "sk-abcdefghijklmnopqrstuv");
   });
 });

@@ -1,0 +1,3 @@
+- Print Lab: importing a different model with a name already in the library keeps both, and importing the same file again reuses the saved copy.
+- Print Lab: Split uses the printer chosen in the viewport, says when a model already fits, and leaves only the final parts in the library.
+- Print Lab: the mesh worker source now reads 3MF files when packaged and places split dowels inside solid material. Installed apps get this with the next mesh worker release.

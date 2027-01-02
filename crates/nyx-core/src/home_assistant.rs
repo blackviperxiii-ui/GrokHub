@@ -337,6 +337,49 @@ pub fn ping(base_url: &str, token: &str) -> Result<String, String> {
     Ok(body.trim().to_string())
 }
 
+/// Unit Home Assistant reads and reports temperatures in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemperatureUnit {
+    Celsius,
+    Fahrenheit,
+}
+
+impl TemperatureUnit {
+    /// `value` given in `from`, expressed in this unit. Converted values are
+    /// rounded to one decimal.
+    pub fn convert(self, value: f64, from: Self) -> f64 {
+        let converted = match (from, self) {
+            (Self::Fahrenheit, Self::Celsius) => (value - 32.0) * 5.0 / 9.0,
+            (Self::Celsius, Self::Fahrenheit) => value * 9.0 / 5.0 + 32.0,
+            _ => return value,
+        };
+        (converted * 10.0).round() / 10.0
+    }
+}
+
+/// Read the temperature unit from an `/api/config` body.
+pub fn parse_temperature_unit(body: &str) -> Result<TemperatureUnit, String> {
+    let v: Value = serde_json::from_str(body)
+        .map_err(|e| format!("Home Assistant config was not JSON: {e}"))?;
+    match v
+        .pointer("/unit_system/temperature")
+        .and_then(Value::as_str)
+    {
+        Some("°C") => Ok(TemperatureUnit::Celsius),
+        Some("°F") => Ok(TemperatureUnit::Fahrenheit),
+        other => Err(format!(
+            "Home Assistant reported an unknown temperature unit ({}).",
+            other.unwrap_or("none")
+        )),
+    }
+}
+
+/// The temperature unit this Home Assistant server uses.
+pub fn temperature_unit(base_url: &str, token: &str) -> Result<TemperatureUnit, String> {
+    let base = normalize_base_url(base_url)?;
+    parse_temperature_unit(&get_json(&base, token, "/api/config")?)
+}
+
 pub fn list_entities(
     base_url: &str,
     token: &str,
@@ -492,5 +535,39 @@ mod tests {
         assert!(text.contains("climate.main"));
         assert!(text.contains("heat"));
         assert!(text.contains("21"));
+    }
+
+    #[test]
+    fn temperature_unit_comes_from_api_config() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && sock.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let body = r#"{"unit_system":{"length":"mi","temperature":"°F"}}"#;
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8_lossy(&head).into_owned()
+        });
+        let unit = temperature_unit(&format!("http://127.0.0.1:{port}"), "fake-token");
+        assert_eq!(unit, Ok(TemperatureUnit::Fahrenheit));
+        assert!(server.join().unwrap().starts_with("GET /api/config "));
+        assert_eq!(
+            parse_temperature_unit(r#"{"unit_system":{"temperature":"°C"}}"#),
+            Ok(TemperatureUnit::Celsius)
+        );
+        assert_eq!(
+            parse_temperature_unit("{}"),
+            Err("Home Assistant reported an unknown temperature unit (none).".into())
+        );
     }
 }

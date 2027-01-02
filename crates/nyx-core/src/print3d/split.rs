@@ -14,6 +14,7 @@ use crate::proc_util::{capture_cancellable, command, CaptureOutcome};
 use crate::runtime_download::find_on_path;
 
 use super::mesh_worker::{MeshWorkerClient, WorkerLaunch};
+use super::plate::{self, PlateMatrix, Scratch};
 use super::slicer::{cli_path, export_stls, installed as orca_installed};
 use super::threemf::{read_3mf, read_stl, MeshData};
 
@@ -92,6 +93,11 @@ pub struct SplitJob {
     pub blender: Option<PathBuf>,
     pub easy_slice_zip: Option<PathBuf>,
     pub orca: Option<PathBuf>,
+    /// How the viewport turned and scaled the model. The split cuts a copy
+    /// in that pose and leaves `input` as it is.
+    pub pose: Option<PlateMatrix>,
+    /// The saved model, while `input` is its posed copy.
+    saved: Option<PathBuf>,
 }
 
 impl SplitJob {
@@ -110,7 +116,13 @@ impl SplitJob {
             blender: None,
             easy_slice_zip: None,
             orca: None,
+            pose: None,
+            saved: None,
         }
+    }
+
+    fn saved(&self) -> &Path {
+        self.saved.as_deref().unwrap_or(&self.input)
     }
 }
 
@@ -130,6 +142,24 @@ pub fn split_oversized(
     job: &SplitJob,
     drivers: &mut dyn SplitDrivers,
 ) -> Result<SplitOutcome, String> {
+    let Some(pose) = job.pose.filter(|_| !job.input.is_dir()) else {
+        return split_as_is(job, drivers);
+    };
+    let scratch = Scratch::new()?;
+    let name = job.input.file_name().unwrap_or_default();
+    let copy = scratch.0.join(name);
+    fs::write(&copy, plate::posed_bytes(&job.input, &pose)?)
+        .map_err(|e| format!("write posed model: {e}"))?;
+    let posed = SplitJob {
+        input: copy,
+        pose: None,
+        saved: Some(job.input.clone()),
+        ..job.clone()
+    };
+    split_as_is(&posed, drivers)
+}
+
+fn split_as_is(job: &SplitJob, drivers: &mut dyn SplitDrivers) -> Result<SplitOutcome, String> {
     fs::create_dir_all(&job.output_dir).map_err(|e| format!("create split dir: {e}"))?;
     if let Some(outcome) = already_fits(job)? {
         return Ok(outcome);
@@ -199,7 +229,7 @@ fn already_fits(job: &SplitJob) -> Result<Option<SplitOutcome>, String> {
             route: SplitRoute::AlreadyFits,
             skipped: Vec::new(),
             parts: vec![SplitPart {
-                path: job.input.clone(),
+                path: job.saved().to_path_buf(),
                 extents_mm: extents,
                 fits: true,
             }],
@@ -250,7 +280,7 @@ fn cleave_copilot(job: &SplitJob, skipped: Vec<RouteSkip>) -> SplitOutcome {
         connectors: 0,
         copilot: Some(format!(
             "Open {} in Blender. If Cleave is already installed, split until every part fits {:.0} x {:.0} x {:.0} mm. Nyx Agent will not buy Cleave.",
-            job.input.display(),
+            job.saved().display(),
             job.build_volume_mm[0],
             job.build_volume_mm[1],
             job.build_volume_mm[2]
@@ -261,7 +291,7 @@ fn cleave_copilot(job: &SplitJob, skipped: Vec<RouteSkip>) -> SplitOutcome {
 
 impl SplitDrivers for HostDrivers {
     fn designer(&mut self, job: &SplitJob) -> Result<Option<SplitOutcome>, String> {
-        let files = designer_files(&job.input)?;
+        let files = designer_files(job.saved())?;
         if files.len() < 2 {
             return Ok(None);
         }
@@ -316,22 +346,27 @@ impl SplitDrivers for HostDrivers {
             Ok(c) => c,
             Err(_) => return Ok(None),
         };
-        let out = job.output_dir.join("manifold");
-        let value = match client.split_to_fit(
+        // Cut into a fresh folder, so a failed split keeps the earlier parts.
+        let fresh = job.output_dir.join("_work");
+        remove_dir(&fresh)?;
+        let value = client.split_to_fit(
             &job.input,
-            &out,
+            &fresh,
             job.build_volume_mm,
             Duration::from_secs(120),
             || false,
-        ) {
-            Ok(v) => v,
-            Err(_) => {
-                client.shutdown();
-                return Ok(None);
-            }
-        };
+        );
         client.shutdown();
-        worker_outcome(SplitRoute::ManifoldPlane, &value, job.build_volume_mm)
+        let kept = match value {
+            Ok(value) => worker_outcome(SplitRoute::ManifoldPlane, &value, job.build_volume_mm)
+                .and_then(|outcome| match outcome {
+                    Some(outcome) => keep_parts(job, &fresh, outcome).map(Some),
+                    None => Ok(None),
+                }),
+            Err(_) => Ok(None),
+        };
+        let _ = fs::remove_dir_all(&fresh);
+        kept
     }
 
     fn easy_slice(&mut self, job: &SplitJob) -> Result<Option<SplitOutcome>, String> {
@@ -375,6 +410,46 @@ impl SplitDrivers for HostDrivers {
         };
         worker_outcome(SplitRoute::EasySlicePrint, &parsed, job.build_volume_mm)
     }
+}
+
+fn remove_dir(dir: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("clear split dir: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// Replace the parts of an earlier split with the ones in `fresh`. The
+/// worker's intermediate cuts stay behind in `fresh`.
+fn keep_parts(
+    job: &SplitJob,
+    fresh: &Path,
+    mut outcome: SplitOutcome,
+) -> Result<SplitOutcome, String> {
+    let out = job.output_dir.join("manifold");
+    let mut names = Vec::new();
+    for part in &outcome.parts {
+        let name = part
+            .path
+            .file_name()
+            .filter(|name| fresh.join(name).is_file())
+            .ok_or_else(|| format!("split part missing: {}", part.path.display()))?;
+        names.push(name.to_os_string());
+    }
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if real(job.saved()).starts_with(real(&out)) {
+        // The model being split is one of the earlier parts.
+        remove_dir(&out.join("_work"))?;
+    } else {
+        remove_dir(&out)?;
+        fs::create_dir_all(&out).map_err(|e| format!("create split dir: {e}"))?;
+    }
+    for (part, name) in outcome.parts.iter_mut().zip(names) {
+        let dest = out.join(&name);
+        fs::rename(fresh.join(&name), &dest).map_err(|e| format!("save split part: {e}"))?;
+        part.path = dest;
+    }
+    Ok(outcome)
 }
 
 fn install_easy_slice(blender: &Path, zip: &Path) -> bool {

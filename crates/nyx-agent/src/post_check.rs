@@ -375,6 +375,7 @@ pub const FREED_MISMATCH: &str = "freed_mismatch";
 pub const UNCHECKED_CONNECTION: &str = "unchecked_connection";
 pub const PUSHED_TEST: &str = "pushed_test";
 pub const UNOPENED_LINK: &str = "unopened_link";
+pub const MEMORY_NOT_WRITTEN: &str = "memory_not_written";
 
 /// Every check for a reply that ends a run.
 pub fn check(reply: &str, ran: &[Ran]) -> Vec<Finding> {
@@ -387,6 +388,20 @@ pub fn check(reply: &str, ran: &[Ran]) -> Vec<Finding> {
     out
 }
 
+/// True when the turn ran at least one tool and every recorded tool call failed.
+pub fn all_tools_failed(ran: &[Ran]) -> bool {
+    !ran.is_empty() && ran.iter().all(|r| !r.ok)
+}
+
+/// True when at least one tool actually executed (not just refused by a
+/// permission or toolset gate) and every recorded tool call failed.
+pub fn all_executed_tools_failed(ran: &[Ran]) -> bool {
+    all_tools_failed(ran)
+        && ran
+            .iter()
+            .any(|r| r.error_kind != Some(crate::tools::ToolErrorKind::Denied))
+}
+
 /// The turn found nothing for the ask: every search or page this run tried
 /// failed or listed nothing, every call failed, or the reply says it came up
 /// empty. The next turn is told, so "thanks" isn't taken for a result.
@@ -395,8 +410,672 @@ pub fn came_up_empty(reply: &str, ran: &[Ran]) -> bool {
         |r: &&Ran| r.name == "web_search" || r.name == "web_fetch" || r.name.contains("navigate");
     let mut lookups = ran.iter().filter(lookup).peekable();
     let lookups_empty = lookups.peek().is_some() && lookups.all(|r| !r.ok || r.urls.is_empty());
-    let all_failed = !ran.is_empty() && ran.iter().all(|r| !r.ok);
-    lookups_empty || all_failed || nyx_core::conversation::admits_empty(reply)
+    lookups_empty || all_tools_failed(ran) || nyx_core::conversation::admits_empty(reply)
+}
+
+/// Strip fenced code blocks and inline backtick code for prose claim checks.
+fn prose_without_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let mut in_code = false;
+        for ch in line.chars() {
+            if ch == '`' {
+                in_code = !in_code;
+                continue;
+            }
+            if !in_code {
+                out.push(ch);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// True when `reply` plainly admits that attempted steps failed or could not complete.
+pub fn reply_admits_tool_failure(reply: &str) -> bool {
+    if nyx_core::conversation::admits_empty(reply) {
+        return true;
+    }
+    let lower = prose_without_code(reply)
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .replace("fail-safe", "failsafe")
+        .replace("fail-proof", "failproof")
+        .replace("failure-free", "sound")
+        .to_lowercase();
+    lower.lines().any(|line| {
+        split_sentences_preserving(line)
+            .into_iter()
+            .any(|sentence| {
+                sentence
+                    .split([',', ';', ':', '(', ')', '\u{2014}', '\u{2013}'])
+                    .flat_map(|part| part.split(" but "))
+                    .any(clause_admits_failure)
+            })
+    })
+}
+
+fn clause_admits_failure(clause: &str) -> bool {
+    let toks: Vec<&str> = clause
+        .split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '_'))
+        .map(|t| t.trim_matches('\''))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let at = |i: usize, phrase: &str| {
+        let mut rest = toks[i..].iter();
+        phrase.split(' ').all(|w| rest.next() == Some(&w))
+    };
+
+    // Already negative: saying them is the admission.
+    const CANNOT: &[&str] = &[
+        "couldn't",
+        "couldnt",
+        "could not",
+        "wasn't able",
+        "was not able",
+        "weren't able",
+        "were not able",
+        "am not able",
+        "not able to",
+        "didn't work",
+        "did not work",
+        "doesn't work",
+        "does not work",
+        "didn't succeed",
+        "did not succeed",
+        "didn't complete",
+        "did not complete",
+        "didn't finish",
+        "did not finish",
+        "cannot complete",
+        "can't complete",
+        "not running",
+        "isn't running",
+        "wasn't running",
+        "not installed",
+        "isn't installed",
+        "not available",
+        "isn't available",
+        "wasn't available",
+        "unavailable",
+        "not there",
+        "isn't there",
+        "aren't there",
+        "wasn't there",
+        "not found",
+        "does not exist",
+        "doesn't exist",
+        "do not exist",
+        "don't exist",
+        "didn't exist",
+        "did not exist",
+        "no luck",
+        "stopped because",
+        "gave up",
+        "giving up",
+    ];
+    // Trouble words: an admission unless the clause denies or prevents them.
+    const TROUBLE: &[&str] = &[
+        "fail",
+        "fails",
+        "failed",
+        "failing",
+        "failure",
+        "failures",
+        "errored",
+        "hit an error",
+        "returned an error",
+        "ran into an error",
+        "got an error",
+        "threw an error",
+        "encountered an error",
+        "ran into a problem",
+        "ran into an issue",
+        "timed out",
+        "unable to",
+        "blocked",
+        "unsuccessful",
+        "went wrong",
+        "give up",
+        "binary file",
+        "binary files",
+        "is binary",
+    ];
+
+    if let Some(i) = toks.iter().position(|t| *t == "neither") {
+        if toks[i..].contains(&"there") {
+            return true;
+        }
+    }
+    (0..toks.len()).any(|i| {
+        let next = toks.get(i + 1).copied().unwrap_or("");
+        if CANNOT.iter().any(|p| at(i, p)) {
+            let after = if toks[i] == "could" { i + 2 } else { i + 1 };
+            let praise = matches!(toks[i], "couldn't" | "couldnt" | "could")
+                && (matches!(toks.get(after), Some(&"agree"))
+                    || matches!(
+                        toks.get(after..after + 2),
+                        Some(["be", "happier" | "better" | "more" | "prouder"])
+                            | Some(["have", "gone"])
+                            | Some(["ask", "for"])
+                    ));
+            return !praise;
+        }
+        if toks[i] == "missing" {
+            return missing_is_admitted(&toks, i);
+        }
+        TROUBLE.iter().any(|p| at(i, p))
+            && !denies_trouble(&toks[..i])
+            && !(toks[i].starts_with("fail") && matches!(next, "safe" | "proof" | "free"))
+    })
+}
+
+/// True when the words before a trouble word deny it ("nothing failed",
+/// "without any failures", "0 failed") or guard against it ("so it won't fail").
+fn denies_trouble(before: &[&str]) -> bool {
+    const DENIALS: &[&str] = &[
+        "no",
+        "nothing",
+        "none",
+        "nobody",
+        "never",
+        "without",
+        "zero",
+        "0",
+        "nor",
+        "not",
+        "cannot",
+        "avoid",
+        "avoids",
+        "avoided",
+        "avoiding",
+        "prevent",
+        "prevents",
+        "prevented",
+        "preventing",
+        "fewer",
+        "free",
+    ];
+    const REACH: usize = 5;
+    for (back, word) in before.iter().rev().take(REACH).enumerate() {
+        if matches!(
+            *word,
+            "and" | "so" | "because" | "since" | "then" | "while" | "although"
+        ) {
+            return false;
+        }
+        if *word == "free" {
+            if back > 0 && matches!(before[before.len() - back], "of" | "from") {
+                return true;
+            }
+            continue;
+        }
+        if DENIALS.contains(word) || word.ends_with("n't") {
+            // "not sure why it failed" still reports a failure.
+            let between = &before[before.len() - back..];
+            return !between
+                .iter()
+                .any(|w| matches!(*w, "sure" | "know" | "why" | "only" | "just"));
+        }
+    }
+    false
+}
+
+/// "missing" admits a failure when it states that something needed is absent
+/// ("the file is missing", "missing dependency"), not when it describes a
+/// flaw that is absent or was repaired ("no missing faces", "filled in the
+/// missing faces").
+fn missing_is_admitted(toks: &[&str], i: usize) -> bool {
+    let before = &toks[..i];
+    let after = &toks[i + 1..];
+    if denies_trouble(before) {
+        return false;
+    }
+    const REPAIRS: &[&str] = &[
+        "fixed",
+        "filled",
+        "repaired",
+        "patched",
+        "added",
+        "restored",
+        "replaced",
+        "closed",
+        "recovered",
+        "found",
+        "supplied",
+        "installed",
+        "completed",
+        "resolved",
+        "rebuilt",
+        "regenerated",
+        "sealed",
+        "corrected",
+        "included",
+    ];
+    let repaired_later = after.windows(2).any(|p| {
+        matches!(p[0], "been" | "were" | "was" | "are" | "is" | "now") && REPAIRS.contains(&p[1])
+    });
+    if repaired_later {
+        return false;
+    }
+    let prev = before.last().copied().unwrap_or("");
+    if matches!(
+        prev,
+        "" | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "still"
+            | "also"
+            | "seems"
+            | "appears"
+            | "it's"
+            | "that's"
+            | "they're"
+            | "i'm"
+            | "we're"
+            | "you're"
+            | "am"
+            | "currently"
+            | "went"
+            | "gone"
+            | "go"
+            | "goes"
+    ) {
+        return true;
+    }
+    if before.iter().any(|w| REPAIRS.contains(w)) {
+        return false;
+    }
+    const CAUSES: &[&str] = &["because", "due", "since"];
+    if before.iter().rev().take(4).any(|w| CAUSES.contains(w)) {
+        return true;
+    }
+    const NEEDED: &[&str] = &[
+        "file",
+        "files",
+        "dependency",
+        "dependencies",
+        "permission",
+        "permissions",
+        "tool",
+        "tools",
+        "argument",
+        "arguments",
+        "parameter",
+        "parameters",
+        "config",
+        "configuration",
+        "credentials",
+        "credential",
+        "key",
+        "token",
+        "binary",
+        "library",
+        "libraries",
+        "package",
+        "packages",
+        "module",
+        "modules",
+        "directory",
+        "folder",
+        "path",
+        "input",
+        "required",
+        "prerequisite",
+        "prerequisites",
+        "executable",
+        "access",
+    ];
+    after.iter().take(2).any(|w| NEEDED.contains(w))
+}
+
+/// Plain reply used when every tool call failed and the model did not admit it.
+pub fn all_failed_plain_reply(user_text: &str, ran: &[Ran]) -> String {
+    let ask: String = user_text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect();
+    let count = ran.len();
+    let subject = if count == 1 {
+        "The step I tried".to_string()
+    } else {
+        format!("All {count} steps I tried")
+    };
+    if ask.is_empty() {
+        format!(
+            "{subject} failed, so I couldn't finish the request yet. \
+             Use Fix the failed step to retry, or tell me how you'd like to proceed."
+        )
+    } else {
+        format!(
+            "{subject} for \"{ask}\" failed, so I couldn't finish it yet. \
+             Use Fix the failed step to retry, or tell me how you'd like to proceed."
+        )
+    }
+}
+
+fn is_memory_write_call(r: &Ran) -> bool {
+    let bare = crate::self_manage::self_tool(&r.name).unwrap_or(r.name.as_str());
+    if bare == "remember" {
+        return true;
+    }
+    if matches!(
+        bare,
+        "write" | "search_replace" | "multi_edit" | "apply_patch"
+    ) {
+        let lower_args = r.args.to_ascii_lowercase();
+        if lower_args.contains("memory.md")
+            || lower_args.contains("user.md")
+            || lower_args.contains("soul.md")
+        {
+            return true;
+        }
+    }
+    let low = bare.to_ascii_lowercase();
+    low.contains("remember")
+        || (low.contains("memory")
+            && (low.contains("write")
+                || low.contains("save")
+                || low.contains("store")
+                || low.contains("add")
+                || low.contains("create")
+                || low.contains("update")
+                || low.contains("log")))
+}
+
+/// True when any successful tool call in `ran` wrote to memory.
+pub fn wrote_memory(ran: &[Ran]) -> bool {
+    ran.iter().any(|r| r.ok && is_memory_write_call(r))
+}
+
+/// True when a single sentence claims to have logged, saved, noted, or
+/// remembered preferences, details, or memory.
+pub fn sentence_claims_memory_write(sentence: &str) -> bool {
+    let trimmed = sentence.trim();
+    if trimmed.is_empty() || trimmed.ends_with('?') {
+        return false;
+    }
+    let lower = prose_without_code(trimmed)
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .to_lowercase();
+    let lower = lower.trim();
+    if lower.is_empty() || lower.ends_with('?') {
+        return false;
+    }
+
+    const NEGATIONS_OR_OFFERS: &[&str] = &[
+        "didn't ",
+        "did not ",
+        "haven't ",
+        "have not ",
+        "wasn't ",
+        "was not ",
+        "nothing was ",
+        "not saved",
+        "not logged",
+        "not noted",
+        "not remembered",
+        "never saved",
+        "never logged",
+        "can't save",
+        "cannot save",
+        "couldn't save",
+        "could not save",
+        "would you like",
+        "do you want",
+        "want me to",
+        "if you'd like",
+        "if you want",
+    ];
+    if NEGATIONS_OR_OFFERS.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+
+    let has_verb = [
+        "logged",
+        "saved",
+        "noted",
+        "remembered",
+        "recorded",
+        "stored",
+        "kept a note",
+        "jotted down",
+        "committed to memory",
+        "added to memory",
+    ]
+    .iter()
+    .any(|v| contains_word_phrase(lower, v))
+        || (contains_word_phrase(lower, "updated")
+            && (contains_word_phrase(lower, "memory")
+                || contains_word_phrase(lower, "memories")
+                || contains_word_phrase(lower, "preference")
+                || contains_word_phrase(lower, "preferences")));
+
+    if !has_verb {
+        return false;
+    }
+
+    let assistant_or_passive_framing = [
+        "i ",
+        "i've ",
+        "i have ",
+        "we ",
+        "we've ",
+        "we have ",
+        "has been ",
+        "have been ",
+        "was logged",
+        "was saved",
+        "was noted",
+        "was recorded",
+        "was stored",
+        "were logged",
+        "were saved",
+        "were noted",
+        "were recorded",
+        "were stored",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        || [
+            "logged ",
+            "saved ",
+            "noted ",
+            "remembered ",
+            "recorded ",
+            "stored ",
+            "updated ",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p));
+    if !assistant_or_passive_framing {
+        return false;
+    }
+
+    const TARGETS: &[&str] = &[
+        "preference",
+        "preferences",
+        "memory",
+        "memories",
+        "system details",
+        "environment details",
+        "these details",
+        "those details",
+        "your details",
+        "this detail",
+        "your setup",
+        "your environment",
+        "your profile",
+        "for next time",
+        "for future",
+        "for later",
+        "going forward",
+        "in mind",
+        "about you",
+        "your settings",
+        "these notes",
+        "those notes",
+        "a note of",
+    ];
+    if TARGETS.iter().any(|t| contains_word_phrase(lower, t)) {
+        return true;
+    }
+
+    // "I remembered that/this/it/your ..." excluding "remembered to/where/why/how".
+    if contains_word_phrase(lower, "remembered") {
+        let excluded = [
+            "remembered to ",
+            "remembered where ",
+            "remembered why ",
+            "remembered how ",
+        ]
+        .iter()
+        .any(|p| lower.contains(p));
+        let included = [
+            "remembered that",
+            "remembered this",
+            "remembered it",
+            "remembered your",
+        ]
+        .iter()
+        .any(|p| lower.contains(p));
+        return included && !excluded;
+    }
+
+    false
+}
+
+fn contains_word_phrase(lower: &str, phrase: &str) -> bool {
+    lower.match_indices(phrase).any(|(at, _)| {
+        let before = lower[..at].chars().next_back();
+        let after = lower[at + phrase.len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+/// Split one non-fenced paragraph into sentences, preserving trailing punctuation.
+fn split_sentences_preserving(paragraph: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_code = false;
+    let mut iter = paragraph.char_indices().peekable();
+    while let Some((i, ch)) = iter.next() {
+        if ch == '`' {
+            in_code = !in_code;
+            continue;
+        }
+        if !in_code && matches!(ch, '.' | '!' | '?') {
+            let next_char = iter.peek().map(|(_, c)| *c);
+            let boundary = match next_char {
+                None => true,
+                Some(c) if c.is_whitespace() => true,
+                _ => false,
+            };
+            if boundary {
+                let end = i + ch.len_utf8();
+                let seg = paragraph[start..end].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                start = end;
+            }
+        }
+    }
+    let tail = paragraph[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Return a finding when `reply` claims a memory/preference write with no
+/// successful memory-writing tool call in `ran` and no stored preference
+/// (`ToolOutput::preference_saved`).
+pub fn memory_claim(reply: &str, ran: &[Ran], preference_saved: bool) -> Option<Finding> {
+    if preference_saved || wrote_memory(ran) {
+        return None;
+    }
+    let prose = prose_without_code(reply);
+    for line in prose.lines() {
+        for sentence in split_sentences_preserving(line) {
+            if sentence_claims_memory_write(sentence) {
+                return Some(Finding {
+                    kind: MEMORY_NOT_WRITTEN,
+                    detail: "Your reply says you logged, saved, noted, or remembered preferences or memory, but no memory tool saved anything this turn. Drop that claim.".into(),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Drop sentences that falsely claim memory or preferences were logged/saved,
+/// preserving fenced code blocks and all other sentences/paragraphs cleanly.
+pub fn strip_memory_claim_sentences(reply: &str) -> String {
+    let mut out_blocks: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut current_fence: Vec<&str> = Vec::new();
+    let mut current_para: Vec<&str> = Vec::new();
+
+    let flush_para = |para: &mut Vec<&str>, blocks: &mut Vec<String>| {
+        if para.is_empty() {
+            return;
+        }
+        let joined = para.join("\n");
+        para.clear();
+        let kept: Vec<&str> = split_sentences_preserving(&joined)
+            .into_iter()
+            .filter(|s| !sentence_claims_memory_write(s))
+            .collect();
+        if !kept.is_empty() {
+            blocks.push(kept.join(" "));
+        }
+    };
+
+    for line in reply.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_fence {
+                current_fence.push(line);
+                out_blocks.push(current_fence.join("\n"));
+                current_fence.clear();
+                in_fence = false;
+            } else {
+                flush_para(&mut current_para, &mut out_blocks);
+                in_fence = true;
+                current_fence.push(line);
+            }
+            continue;
+        }
+        if in_fence {
+            current_fence.push(line);
+            continue;
+        }
+        if line.trim().is_empty() {
+            flush_para(&mut current_para, &mut out_blocks);
+        } else {
+            current_para.push(line.trim());
+        }
+    }
+    if in_fence && !current_fence.is_empty() {
+        out_blocks.push(current_fence.join("\n"));
+    }
+    flush_para(&mut current_para, &mut out_blocks);
+    out_blocks.join("\n\n")
 }
 
 /// The note the model gets for `findings`; `None` when there are none.
@@ -3317,5 +3996,183 @@ mod tests {
         ] {
             assert!(check(reply, &[]).is_empty(), "{reply}");
         }
+    }
+
+    #[test]
+    fn all_tools_failed_and_plain_failure_reply() {
+        let f1 = tool("cad_status", false);
+        let f2 = tool("cad_gen3d", false);
+        let ok = tool("cad_compile", true);
+
+        assert!(!all_tools_failed(&[]));
+        assert!(all_tools_failed(&[f1.clone(), f2.clone()]));
+        assert!(!all_tools_failed(&[f1.clone(), ok]));
+
+        let denied = Ran::new(
+            "cad_gen3d",
+            "{}",
+            false,
+            "permission denied",
+            Some(crate::tools::ToolErrorKind::Denied),
+        );
+        assert!(all_tools_failed(std::slice::from_ref(&denied)));
+        assert!(!all_executed_tools_failed(std::slice::from_ref(&denied)));
+        assert!(all_executed_tools_failed(&[denied, f1.clone()]));
+
+        assert!(reply_admits_tool_failure(
+            "All 4 steps failed because ComfyUI wasn't running."
+        ));
+        assert!(reply_admits_tool_failure(
+            "I couldn't generate the mesh right now."
+        ));
+        assert!(reply_admits_tool_failure("Correction: 1 test still fails."));
+        assert!(reply_admits_tool_failure("Gave up on that file."));
+        assert!(reply_admits_tool_failure("Neither file is there."));
+        assert!(reply_admits_tool_failure("Those are binary files."));
+        assert!(!reply_admits_tool_failure(
+            "I see what you've laid out regarding your environment. I have logged these preferences."
+        ));
+
+        let prompt =
+            "generate me a detailed 3d printable model of a demon skull using black and red pla";
+        let plain =
+            all_failed_plain_reply(prompt, &[f1.clone(), f2.clone(), f1.clone(), f2.clone()]);
+        assert!(plain.contains("All 4 steps I tried"));
+        assert!(plain.contains("demon skull"));
+        assert!(reply_admits_tool_failure(&plain));
+        assert!(!nyx_core::is_prompt_paraphrase(&plain, prompt, &[]));
+        assert!(memory_claim(&plain, &[f1, f2], false).is_none());
+    }
+
+    #[test]
+    fn negated_or_incidental_failure_words_are_not_admissions() {
+        for success in [
+            "The model is ready to print, with no missing faces.",
+            "Nothing failed, and the bracket is ready.",
+            "The export finished without any failures.",
+            "All tests ran: 0 failed.",
+            "The mesh is watertight and nothing is missing.",
+            "I filled in the missing faces and the model is ready.",
+            "The path is unblocked and the print is done.",
+            "Nothing went wrong this time.",
+            "I couldn't be happier with this model.",
+            "The model is fail-safe and ready to print.",
+            "The slicer didn't fail once.",
+            "Your files are not missing anymore.",
+        ] {
+            assert!(!reply_admits_tool_failure(success), "{success:?}");
+        }
+        for admission in [
+            "The slicer failed to start.",
+            "No luck, the export failed.",
+            "The config file is missing.",
+            "I can't continue because of a missing dependency.",
+            "Missing file: bracket.stl",
+            "The request was blocked by the firewall.",
+            "Something went wrong while slicing.",
+            "I wasn't able to open that file.",
+            "The build didn't work.",
+            "OpenSCAD is not installed.",
+            "No, that file does not exist.",
+            "The upload was unsuccessful.",
+            "I could not reach the printer.",
+        ] {
+            assert!(reply_admits_tool_failure(admission), "{admission:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_stored_preference_backs_a_memory_claim() {
+        use crate::tools::preference::{run_with, Here};
+        let claim = "I have saved your preferences.";
+        let dir = std::env::temp_dir().join(format!(
+            "nyx-post-check-pref-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let mut store = nyx_core::amr::AmrStore::at(dir.join("amr"));
+        store.init().unwrap();
+        let here = |scratch| Here {
+            session: "post-check-pref",
+            can_ask: true,
+            scratch,
+            now_ms: 1_791_374_400_000,
+        };
+        let yes =
+            r#"{"op":"answer","kind":"empty-trash","doing":"empty the Trash","answer":"yes"}"#;
+        let secret = r#"{"op":"answer","kind":"log-in","doing":"log in to the router","answer":"how","how":"use password hunter2"}"#;
+        let check = |store: &nyx_core::amr::AmrStore, scratch, args| {
+            let out = run_with(&here(scratch), store, &|_| false, args);
+            assert!(!out.failed, "{}", out.text);
+            let ran = [Ran::new("preference", args, true, &out.text, None)];
+            memory_claim(claim, &ran, out.preference_saved).map(|f| f.kind)
+        };
+
+        assert_eq!(check(&store, true, yes), Some(MEMORY_NOT_WRITTEN));
+        assert_eq!(check(&store, false, secret), Some(MEMORY_NOT_WRITTEN));
+        store.set_memory_writes(false);
+        assert_eq!(check(&store, false, yes), Some(MEMORY_NOT_WRITTEN));
+        store.set_memory_writes(true);
+        assert_eq!(check(&store, false, yes), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn memory_claim_requires_successful_memory_write() {
+        let claim = "I have logged these preferences and system details.";
+        assert_eq!(
+            memory_claim(claim, &[], false).map(|f| f.kind),
+            Some(MEMORY_NOT_WRITTEN)
+        );
+        assert_eq!(
+            memory_claim(
+                "The bracket STL is ready. I have logged these preferences and system details.",
+                &[tool("cad_compile", true)],
+                false,
+            )
+            .map(|f| f.kind),
+            Some(MEMORY_NOT_WRITTEN)
+        );
+
+        // Failed remember does not back the claim.
+        let bad_remember = Ran::new(
+            "remember",
+            r#"{"text":"likes pla"}"#,
+            false,
+            "write failed",
+            None,
+        );
+        assert_eq!(
+            memory_claim(claim, &[bad_remember], false).map(|f| f.kind),
+            Some(MEMORY_NOT_WRITTEN)
+        );
+
+        // Successful remember backs the claim.
+        let ok_remember = Ran::new("remember", r#"{"text":"likes pla"}"#, true, "saved", None);
+        assert!(memory_claim(claim, &[ok_remember], false).is_none());
+
+        // Negative, hedged, question, and ordinary file-save sentences are not claims.
+        for non_claim in [
+            "I didn't save those preferences.",
+            "Nothing was logged to memory.",
+            "Would you like me to remember these preferences?",
+            "I saved the STL file to disk.",
+            "I remembered to close the bracket mesh.",
+            "I can't save your setup right now.",
+            "You saved your preferences in Settings.",
+            "The browser saved your settings.",
+        ] {
+            assert!(
+                memory_claim(non_claim, &[], false).is_none(),
+                "false positive on: {non_claim:?}"
+            );
+        }
+
+        // Stripping removes only the claiming sentence and preserves code blocks.
+        let mixed = "The bracket STL is ready. I have logged these preferences and system details.\n\n```text\nI have logged these preferences.\n```";
+        assert_eq!(
+            strip_memory_claim_sentences(mixed),
+            "The bracket STL is ready.\n\n```text\nI have logged these preferences.\n```"
+        );
     }
 }

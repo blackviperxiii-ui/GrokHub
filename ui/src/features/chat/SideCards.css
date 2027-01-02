@@ -1,0 +1,13 @@
+/* Side answers sit between the thread and the composer. A long one scrolls
+   here, so its end, its buttons and the composer stay in reach. */
+.chat > .side-cards {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 45vh;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.chat > .side-cards > .side-card {
+  flex: none;
+}

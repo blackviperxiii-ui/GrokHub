@@ -361,6 +361,10 @@ fn detect_untagged_leak(body: &str, meta: &StepMeta) -> Option<LeakSplit> {
         return None;
     }
     let signals = collect_signals(body, meta);
+    // Weak wording alone never discards a reply.
+    if signals.rehearsal == 0 && signals.strong_draft == 0 {
+        return None;
+    }
     if signals.categories() < 2 {
         if !(signals.draft >= 2 && signals.total() >= 3) {
             return None;
@@ -445,6 +449,7 @@ fn self_talk_after(rest: &str, meta: &StepMeta) -> bool {
 struct SignalCounts {
     rehearsal: u32,
     draft: u32,
+    strong_draft: u32,
     tool_talk: u32,
 }
 
@@ -457,37 +462,46 @@ impl SignalCounts {
     }
 }
 
+/// Each pattern counts once per reply, however many code blocks split it.
 fn collect_signals(text: &str, meta: &StepMeta) -> SignalCounts {
     let mut s = SignalCounts::default();
-    for segment in prose_segments(text) {
-        let lower = segment.to_ascii_lowercase();
-        for pat in REHEARSAL_PATTERNS {
-            if lower.contains(pat) {
-                s.rehearsal += 1;
+    let segments: Vec<String> = prose_segments(text)
+        .iter()
+        .map(|segment| segment.to_ascii_lowercase())
+        .collect();
+    let any = |pat: &str| segments.iter().any(|lower| lower.contains(pat));
+    for pat in REHEARSAL_PATTERNS {
+        if any(pat) {
+            s.rehearsal += 1;
+        }
+    }
+    for pat in DRAFT_PATTERNS {
+        if segments
+            .iter()
+            .any(|lower| draft_pattern_matches(lower, pat))
+        {
+            s.draft += 1;
+            if !WEAK_DRAFT_PATTERNS.contains(pat) {
+                s.strong_draft += 1;
             }
         }
-        for pat in DRAFT_PATTERNS {
-            if draft_pattern_matches(&lower, pat) {
-                s.draft += 1;
-            }
+    }
+    for pat in TOOL_TALK_PATTERNS {
+        if any(pat) {
+            s.tool_talk += 1;
         }
-        for pat in TOOL_TALK_PATTERNS {
-            if lower.contains(pat) {
-                s.tool_talk += 1;
-            }
+    }
+    for name in &meta.offered_tools {
+        let n = name.to_ascii_lowercase();
+        if n.is_empty() {
+            continue;
         }
-        for name in &meta.offered_tools {
-            let n = name.to_ascii_lowercase();
-            if n.is_empty() {
-                continue;
-            }
-            if lower.contains(&format!("let me call {n}"))
-                || lower.contains(&format!("i'll call {n}"))
-                || lower.contains(&format!("i will call {n}"))
-                || lower.contains(&format!("the {n} tool"))
-            {
-                s.tool_talk += 1;
-            }
+        if any(&format!("let me call {n}"))
+            || any(&format!("i'll call {n}"))
+            || any(&format!("i will call {n}"))
+            || any(&format!("the {n} tool"))
+        {
+            s.tool_talk += 1;
         }
     }
     s
@@ -497,13 +511,31 @@ fn has_any_leak_signal(text: &str, meta: &StepMeta) -> bool {
     collect_signals(text, meta).total() > 0
 }
 
+fn is_count_unit(word: &str) -> bool {
+    let word = word.trim_matches(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()));
+    matches!(word, "word" | "words" | "sentence" | "sentences")
+}
+
+/// `count: ~60`, `count: 60 words` or `word count: 60`. `row count: 60` is data.
+fn draft_count_matches(lower: &str) -> bool {
+    lower.match_indices("count:").any(|(at, pat)| {
+        let before = &lower[..at];
+        if before.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            return false;
+        }
+        let after = lower[at + pat.len()..].trim_start();
+        after.starts_with('~')
+            || after.split_whitespace().take(4).any(is_count_unit)
+            || before
+                .split_whitespace()
+                .next_back()
+                .is_some_and(is_count_unit)
+    })
+}
+
 fn draft_pattern_matches(lower: &str, pat: &str) -> bool {
     if pat == "count:~" {
-        return lower.contains("count: ~")
-            || lower.contains("count:~")
-            || lower
-                .split_whitespace()
-                .any(|w| w.starts_with("count:"));
+        return draft_count_matches(lower);
     }
     if pat == "sentence n:" {
         return (1..=9).any(|n| lower.contains(&format!("sentence {n}:")));
@@ -536,6 +568,15 @@ const DRAFT_PATTERNS: &[&str] = &[
     "about 55 words",
     "about 58 words",
     "need to ensure it's 2-4 sentences",
+];
+
+/// Draft wording that ordinary answers use too.
+const WEAK_DRAFT_PATTERNS: &[&str] = &[
+    "draft:",
+    "i'll finalize",
+    "i will finalize",
+    "final reply.",
+    "final reply:",
 ];
 
 const TOOL_TALK_PATTERNS: &[&str] = &[
@@ -977,5 +1018,25 @@ mod tests {
             &meta_pretool(),
         );
         assert_no_banned(&again.answer);
+    }
+
+    #[test]
+    fn shared_cases_keep_counts_and_catch_leaks() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/visible_reply/reply_filters.json"))
+                .expect("shared cases");
+        let cases = cases["leaks"].as_array().expect("leak cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let input = case["input"].as_str().expect("input");
+            let leaked = case["leaked"].as_bool().expect("leaked");
+            let meta = StepMeta {
+                offered_tools: serde_json::from_value(case["tools"].clone()).expect("tools"),
+                ..StepMeta::default()
+            };
+            let parts = classify_visible_reply(input, &meta);
+            assert_eq!(parts.leaked, leaked, "{input:?}");
+            assert_eq!(parts.answer, if leaked { "" } else { input }, "{input:?}");
+        }
     }
 }

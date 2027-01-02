@@ -1,0 +1,3 @@
+- Slash commands: `/recall`, `/forget`, `/learn` and skills now use the project attached to the chat, and `/project` and `/room` change only that chat's project.
+- Skills with names of several words, such as "Clip trimmer", now run from the `/` menu as `/clip-trimmer`.
+- `/brief` now shows the latest weekly systems briefing.
