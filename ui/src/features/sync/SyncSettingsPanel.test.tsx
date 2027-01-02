@@ -43,9 +43,9 @@ const EXPECTED: [SyncCategoryKey, string, string, boolean][] = [
   ["preferences", "Preferences", "Look and behavior settings", true],
   ["workboard", "Workboard & tasks", "Your tasks and their progress", true],
   ["notifications", "Notifications", "Alerts and which ones you've read, on all your devices", true],
-  ["printLab", "Print Lab", "Projects and saved settings (printer connections stay on this computer)", true],
+  ["printLab", "Print Lab", "Your filament spools (printer connections stay on this computer)", true],
   ["learning", "Learning", "What Nyx Agent learns from your feedback", false],
-  ["routines", "Routines", "Routines (a copy made to settle a clash starts switched off)", false],
+  ["routines", "Routines", "See routines and automations from your other devices (each runs only on its own device)", false],
   ["savedLocations", "Saved Locations", "Places you've saved", false],
 ];
 

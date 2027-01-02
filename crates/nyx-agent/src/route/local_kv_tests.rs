@@ -427,17 +427,28 @@ fn an_exit_a_deadline_and_a_stop_do_not_wait_for_a_slot_call() {
     assert_eq!(engine.took(), []);
 }
 
-/// A server that takes a request and never answers.
+/// A server that takes a request and never answers. It counts slot calls
+/// only: other programs on this computer probe open ports too.
 fn silent(disk: &Disk, routed: bool) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let asked: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
     let seen = asked.clone();
     std::thread::spawn(move || {
-        let mut open = Vec::new();
         for conn in listener.incoming() {
-            open.push(conn.unwrap());
-            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut conn = conn.unwrap();
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                let request =
+                    super::super::local_sidecar::fake_server::read_http_request(&mut conn)
+                        .unwrap_or_default();
+                if request.starts_with("POST /slots/0") {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // Hold the socket open until the caller gives up.
+                    conn.set_read_timeout(None).ok();
+                    let _ = std::io::copy(&mut conn, &mut std::io::sink());
+                }
+            });
         }
     });
     register(
@@ -458,6 +469,11 @@ fn silent(disk: &Disk, routed: bool) -> (String, Arc<std::sync::atomic::AtomicUs
 fn a_router_that_stalls_holds_up_the_exit_no_longer_than_any_server() {
     let disk = Disk::new();
     let (base, asked) = silent(&disk, true);
+    // A port scanner on this computer is not a slot call.
+    let mut probe = TcpStream::connect(base.trim_start_matches("http://")).unwrap();
+    probe
+        .write_all(b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
     drop(begin_chat(&base, "p", &|| false));
     let started = std::time::Instant::now();
     save_at_exit(&base);

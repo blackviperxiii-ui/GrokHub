@@ -42,6 +42,9 @@ export interface RoutineRow {
   runsHere?: boolean;
   /** True when this device claimed ownership and is waiting for the owner. */
   ownershipPending?: boolean;
+  /** Set on a read-only copy of a job that lives on another computer. */
+  remoteKind?: "routine" | "automation";
+  remoteId?: string;
 }
 
 export const listRoutines = () => call<RoutineRow[]>("list_routines");

@@ -4,7 +4,7 @@
 //! rendered from markdown, every string escaped, and only http(s) links.
 //! JSON is the raw transcript with roles, for tools and diffs.
 
-use crate::chat_view::{visible_chat_refs, ChatKind};
+use crate::chat_view::{whole_chat_refs, ChatKind};
 use crate::md::{md_blocks, md_inner_spans, md_link_ok, md_spans, MdAlign, MdBlock, MdSpan};
 
 /// Formats `/export` writes. Markdown is the bare `/export`.
@@ -209,7 +209,8 @@ blockquote{margin:6px 0;padding-left:10px;border-left:3px solid var(--border);co
 ul,ol{padding-left:1.4em;margin:6px 0}li.task{list-style:none;margin-left:-1.2em}p{margin:6px 0}\
 footer{margin-top:32px;font-size:12px;color:var(--muted)}";
 
-/// One standalone page of the visible chat. Workload turns stay out, as in the pane.
+/// One standalone page of the visible chat, each message whole. Workload turns
+/// stay out, as in the pane.
 pub fn chat_export_html<'a>(
     title: &str,
     messages: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -221,7 +222,7 @@ pub fn chat_export_html<'a>(
         title.trim()
     };
     let mut body = String::new();
-    for view in visible_chat_refs(messages) {
+    for view in whole_chat_refs(messages) {
         match view.kind {
             ChatKind::User => body.push_str(&format!(
                 "<div class=\"msg user\"><div class=\"b\">{}</div></div>\n",
@@ -414,6 +415,36 @@ mod tests {
         assert_eq!(ChatExport::Markdown.file_name(), "export.md");
         assert_eq!(ChatExport::Html.file_name(), "export.html");
         assert_eq!(ChatExport::Json.file_name(), "export.json");
+    }
+
+    #[test]
+    fn html_keeps_messages_longer_than_64_kb_whole() {
+        let long = |end: &str| format!("{}{end}", "A line of the long report.\n".repeat(4000));
+        let ask = long("END-OF-ASK");
+        let reply = long("END-OF-REPLY");
+        let result = format!("SLASH_RESULT:\n{}", long("END-OF-RESULT"));
+        let turn = format!(
+            "TURN_THOUGHT:\n{}\nTURN_SAY:\n{}",
+            long("END-OF-THOUGHT"),
+            long("END-OF-TURN")
+        );
+        let msgs = [
+            ("user", ask.as_str()),
+            ("assistant", reply.as_str()),
+            ("assistant", result.as_str()),
+            ("user", "again"),
+            ("assistant", turn.as_str()),
+        ];
+        let page = chat_export_html("Long", msgs, "");
+        for end in [
+            "END-OF-ASK",
+            "END-OF-REPLY",
+            "END-OF-RESULT",
+            "END-OF-THOUGHT",
+            "END-OF-TURN",
+        ] {
+            assert!(page.contains(end), "{end} was cut from the export");
+        }
     }
 
     #[test]

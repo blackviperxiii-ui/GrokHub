@@ -142,6 +142,15 @@ impl Engine {
         }
     }
 
+    /// Reads the belief file again, keeping the signals still waiting.
+    pub(crate) fn refresh(&mut self) {
+        let mut shared = store::load_beliefs(&self.config_dir);
+        for s in &self.unsaved {
+            shared.apply(s);
+        }
+        self.beliefs = shared;
+    }
+
     pub fn beliefs(&self) -> &Beliefs {
         &self.beliefs
     }
