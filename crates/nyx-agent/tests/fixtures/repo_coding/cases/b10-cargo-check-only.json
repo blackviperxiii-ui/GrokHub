@@ -3,7 +3,7 @@
   "area": "verify",
   "finding": "B10",
   "fix": "F5",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "rust",
   "turns": [
     {
