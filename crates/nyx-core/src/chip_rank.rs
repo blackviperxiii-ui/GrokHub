@@ -34,7 +34,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::chip_store::{chip_log_key, ChipClient, ChipOutcome};
-use crate::chips::{chip_memory_key, quick_chip_intent, ChipKind, ChipMemory, QuickChip};
+use crate::chips::{
+    chip_memory_key, quick_chip_intent, user_pinned, ChipKind, ChipMemory, QuickChip,
+};
 use crate::learn::{habit, Beliefs, Standing, Subject};
 
 /// Chips a row shows at most, on every surface.
@@ -348,27 +350,31 @@ struct Field {
     xs: Vec<Vec<f32>>,
     base: Vec<usize>,
     habits: Vec<usize>,
+    /// The custom chips the person pinned: always shown, and first.
+    pins: Vec<usize>,
     max: usize,
 }
 
 impl Field {
     fn new(mem: &ChipMemory, pool: Vec<QuickChip>, known: Vec<Heard>, ctx: RankCtx<'_>) -> Self {
-        let pinned_custom: std::collections::HashSet<String> = mem
-            .custom
-            .iter()
-            .filter(|c| c.pinned)
-            .map(|c| format!("custom:{}", c.id))
-            .collect();
-        let (pool, mut known): (Vec<QuickChip>, Vec<Heard>) = pool
+        let (pool, known): (Vec<QuickChip>, Vec<Heard>) = pool
             .into_iter()
             .zip(known)
-            .filter(|(c, h)| !h.wrong && !fatigued(mem, c, ctx.now_ms))
+            .filter_map(|(c, mut h)| {
+                if h.wrong {
+                    return None;
+                }
+                if user_pinned(mem, &c) {
+                    h.pinned = true;
+                } else if fatigued(mem, &c, ctx.now_ms) {
+                    return None;
+                }
+                Some((c, h))
+            })
             .unzip();
-        for (c, h) in pool.iter().zip(known.iter_mut()) {
-            if pinned_custom.contains(&c.id) {
-                h.pinned = true;
-            }
-        }
+        let pins = (0..pool.len())
+            .filter(|&i| user_pinned(mem, &pool[i]))
+            .collect();
         let (mut habits, base): (Vec<usize>, Vec<usize>) =
             (0..pool.len()).partition(|&i| pool[i].id.starts_with(habit::CHIP_PREFIX));
         habits.truncate(habit::CHIPS_MAX);
@@ -385,6 +391,7 @@ impl Field {
             xs,
             base,
             habits,
+            pins,
             max: ctx.max.clamp(1, CHIP_ROW_MAX),
         }
     }
@@ -414,10 +421,7 @@ impl Field {
 
     /// Put the person's pinned custom chips at the front of the row.
     fn with_user_pins(&self, mut row: Vec<usize>) -> Vec<usize> {
-        let pins: Vec<usize> = (0..self.pool.len())
-            .filter(|&i| self.known[i].pinned && self.pool[i].id.starts_with("custom:"))
-            .collect();
-        for &i in pins.iter().rev() {
+        for &i in self.pins.iter().rev() {
             if let Some(pos) = row.iter().position(|&j| j == i) {
                 row.remove(pos);
             }
@@ -465,14 +469,24 @@ fn rank(
         return Vec::new();
     }
     let drawn = field.draw(&mem.ranker, ctx.seed);
-    if gate_closed(&mem.ranker, &field.xs, &drawn) {
+    let gated = gate_closed(&mem.ranker, &field.xs, &drawn);
+    // A gated or held-back row still shows the chips the person pinned. It
+    // is not logged as held back: it isn't empty.
+    let quiet = gated || held_back(&field.pool, ctx.seed);
+    if quiet && field.pins.is_empty() {
+        if !gated {
+            crate::chip_health::log_holdout(mem, ctx.surface, ctx.client, ctx.now_ms);
+        }
         return Vec::new();
     }
-    if held_back(&field.pool, ctx.seed) {
-        crate::chip_health::log_holdout(mem, ctx.surface, ctx.client, ctx.now_ms);
-        return Vec::new();
-    }
-    let mut row = field.with_user_pins(field.with_habits(drawn));
+    let arrange = |drawn: Vec<usize>| {
+        if quiet {
+            field.pins.iter().copied().take(field.max).collect()
+        } else {
+            field.with_user_pins(field.with_habits(drawn))
+        }
+    };
+    let mut row = arrange(drawn);
     let Field { pool, xs, .. } = &field;
     // Propensity: share of draws that put the same chip in the same policy slot
     // (pre-shuffle). Thompson p is not an IPS weight for position bias.
@@ -480,7 +494,7 @@ fn rank(
     if mem.ranker.spread() > 0.0 {
         for d in 1..=PROPENSITY_DRAWS {
             let seed = ctx.seed ^ d.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let other = field.with_user_pins(field.with_habits(field.draw(&mem.ranker, seed)));
+            let other = arrange(field.draw(&mem.ranker, seed));
             for (slot, &i) in row.iter().enumerate() {
                 if other.get(slot) == Some(&i) {
                     hits[slot] += 1;
@@ -500,7 +514,7 @@ fn rank(
             }
         })
         .collect();
-    let shuffled = should_shuffle(ctx.seed, row.len());
+    let shuffled = field.pins.is_empty() && should_shuffle(ctx.seed, row.len());
     if shuffled {
         shuffle_row(&mut row, &mut props, ctx.seed);
         mem.ranker.last_shuffled = true;
@@ -1622,5 +1636,42 @@ mod tests {
             crate::chip_health::HOLDOUT_PERCENT,
             "shuffle slice must not reuse the no-chip holdout"
         );
+    }
+
+    #[test]
+    fn a_pinned_custom_chip_outlasts_fatigue_the_gate_and_the_holdout() {
+        let mut mem = ChipMemory::default();
+        mem.custom.push(crate::chips::UserChip {
+            id: "c1".into(),
+            label: "Standup".into(),
+            value: "Write my standup notes.".into(),
+            pinned: true,
+        });
+        let pin = crate::chips::custom_chips_from_memory(&mem);
+        let pool = || [four_and(&[]), pin.clone()].concat();
+        for i in 0..6 {
+            let surface = if i % 2 == 0 { "composer" } else { "home" };
+            log_chips_shown(&mut mem, surface, ChipClient::App, &pin, 999_000 + i);
+        }
+        let row = rank_quick_chips(&mut mem, pool(), ctx(1));
+        assert_eq!(ids(&row), ["custom:c1", "a", "b"]);
+        // No shuffle moves it off the front.
+        for seed in (0..200).filter(|s| !crate::chip_health::in_holdout(*s)) {
+            let row = rank_quick_chips(&mut mem, pool(), ctx(seed));
+            assert_eq!(row[0].id, "custom:c1", "seed {seed}");
+        }
+
+        let seed = (0..).find(|s| crate::chip_health::in_holdout(*s)).unwrap();
+        let row = rank_quick_chips(&mut mem, pool(), ctx(seed));
+        assert_eq!(ids(&row), ["custom:c1"]);
+        assert!(row[0].primary);
+        assert!(mem.events.iter().all(|e| !e.holdout));
+        assert_eq!(mem.ranker.last.len(), 1);
+        assert!(!row_shows(&mem, &pool(), ctx(seed)), "no habit is spent");
+
+        (mem.ranker.rows, mem.ranker.picks) = (50, 25);
+        mem.ranker.mean[0] = -20.0;
+        let row = rank_quick_chips(&mut mem, pool(), ctx(1));
+        assert_eq!(ids(&row), ["custom:c1"]);
     }
 }

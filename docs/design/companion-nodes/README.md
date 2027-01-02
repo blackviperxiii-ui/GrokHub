@@ -214,6 +214,10 @@ the front and opens a new chat; a `heard` line is sent in the open chat.
 
 ## Running a companion
 
+Release installs keep the hub off PATH, so `nyx-agent node …` forwards to
+the bundled hub. On Windows the app has no console, so Devices shows the
+path of `nyx-hub.exe` in the install folder.
+
 `grokhub-hub node` turns the device it runs on into a companion:
 
 ```sh
