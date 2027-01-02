@@ -289,6 +289,9 @@ pub fn maybe_compact_tool_output(
 /// The line of ours above a compacted command's or read's summary.
 const SUMMARY_LEAD: &str = "Summary of the full output:";
 
+/// How the repeat guard's answer to a read made before this turn opens.
+pub(crate) const ALREADY_FETCHED_HINT: &str = "Already fetched this turn — move to the next step.";
+
 /// Load a spooled tool body by handle (same conversation id used when it was written).
 pub fn read_spooled_tool_output(
     workspace: &Path,
@@ -627,7 +630,18 @@ pub fn trim_pass(
     }
     let settings = history_trim_settings(config_dir);
     let dropped = if settings.enabled {
-        drop_repeats(history, due, &trim_results(conversation_id))
+        let mut succeeded = trim_results(conversation_id);
+        if is_coding_session(conversation_id) {
+            // The repeat guard's pointer to an earlier result can't replace it.
+            for item in history.iter() {
+                if let InputItem::FunctionCallOutput { call_id, output } = item
+                    && output.starts_with(ALREADY_FETCHED_HINT)
+                {
+                    succeeded.remove(call_id);
+                }
+            }
+        }
+        drop_repeats(history, due, &succeeded)
     } else {
         0
     };
@@ -1251,7 +1265,7 @@ pub fn compact_transcript(
     // is rebuilt anyway, so dropping them costs no cache, and the summary
     // never reads a stale playbook as something the person said.
     let mut snapshot = history.clone();
-    crate::prefix_cache::drop_older_notes(&mut snapshot);
+    drop_older_notes_for(conversation_id, &mut snapshot);
     if let Some((rebuilt, done)) = server_compact(
         client,
         cancel,
@@ -1304,8 +1318,19 @@ fn server_compact(
         return Ok(None);
     }
     let (head, rest) = split_leading_system(items);
-    let tail_at = server_tail_start(rest);
+    let ask_at = coding_ask(conversation_id, rest);
+    let tail_at = tail_start_for(conversation_id, rest);
     if tail_at == 0 {
+        return Ok(None);
+    }
+    // The ask stays verbatim even when the turn since is over the budget.
+    let folded_ask = ask_at.filter(|&at| at < tail_at);
+    if let Some(at) = folded_ask
+        && rest[..tail_at]
+            .iter()
+            .enumerate()
+            .all(|(i, item)| i == at || is_compaction_message(item) || is_app_note(item))
+    {
         return Ok(None);
     }
     let mut input = rest[..tail_at].to_vec();
@@ -1345,6 +1370,9 @@ fn server_compact(
     if let Some(ledger) = ledger::ledger_message(conversation_id, &rest[..tail_at], modified_paths)
     {
         rebuilt.push(ledger);
+    }
+    if let Some(at) = folded_ask {
+        rebuilt.push(rest[at].clone());
     }
     rebuilt.extend_from_slice(&rest[tail_at..]);
     keep_recent_screenshots(items, &mut rebuilt);
@@ -1478,6 +1506,22 @@ fn split_leading_system(items: &[InputItem]) -> (&[InputItem], &[InputItem]) {
 /// user turn. A call and its output stay on one side. Everything before it is folded,
 /// so nothing is both folded and repeated.
 pub fn server_tail_start(items: &[InputItem]) -> usize {
+    tail_start(
+        items,
+        |_, item| matches!(item, InputItem::Message { role, .. } if role == "user"),
+    )
+}
+
+/// [`server_tail_start`] for one chat: in a coding session the tail reaches
+/// back over the app's notes to the person's own latest message.
+fn tail_start_for(conversation_id: &str, items: &[InputItem]) -> usize {
+    match coding_ask(conversation_id, items) {
+        Some(ask_at) => tail_start(items, |at, _| at <= ask_at),
+        None => server_tail_start(items),
+    }
+}
+
+fn tail_start(items: &[InputItem], last: impl Fn(usize, &InputItem) -> bool) -> usize {
     let mut start = items.len();
     let mut used = 0u64;
     while start > 0 {
@@ -1497,7 +1541,7 @@ pub fn server_tail_start(items: &[InputItem]) -> usize {
         }
         used = used.saturating_add(cost);
         start = unit;
-        if matches!(&items[start], InputItem::Message { role, .. } if role == "user") {
+        if last(start, &items[start]) {
             break;
         }
     }
@@ -1533,7 +1577,7 @@ pub fn request_summary_like_chat(
 ) -> Result<SummaryCall, CompactError> {
     if tools.is_empty() {
         let mut snapshot = history.to_vec();
-        crate::prefix_cache::drop_older_notes(&mut snapshot);
+        drop_older_notes_for(conversation_id, &mut snapshot);
         return request_summary(client, cancel, model, effort, conversation_id, &snapshot);
     }
     match summary_call(
@@ -1547,7 +1591,7 @@ pub fn request_summary_like_chat(
     ) {
         Err(CompactError::Failed(_)) if !cancel.is_cancelled() => {
             let mut snapshot = history.to_vec();
-            crate::prefix_cache::drop_older_notes(&mut snapshot);
+            drop_older_notes_for(conversation_id, &mut snapshot);
             request_summary(client, cancel, model, effort, conversation_id, &snapshot)
         }
         other => other,
@@ -1674,12 +1718,17 @@ pub fn build_compacted_history_for(
     if let Some(ledger) = ledger::ledger_message(conversation_id, items, modified_paths) {
         out.push(ledger);
     }
-    let last_user = rest
-        .iter()
-        .rposition(|item| matches!(item, InputItem::Message { role, .. } if role == "user"))
-        .unwrap_or(rest.len());
-    out.push(standing_rules_message(&rest[..last_user]));
-    out.extend(recent_tail(rest));
+    if let Some(ask_at) = coding_ask(conversation_id, rest) {
+        out.push(standing_rules_message(&rest[..ask_at]));
+        out.extend(ask_tail(rest, ask_at));
+    } else {
+        let last_user = rest
+            .iter()
+            .rposition(|item| matches!(item, InputItem::Message { role, .. } if role == "user"))
+            .unwrap_or(rest.len());
+        out.push(standing_rules_message(&rest[..last_user]));
+        out.extend(recent_tail(rest));
+    }
     keep_recent_screenshots(items, &mut out);
     out
 }
@@ -1915,6 +1964,88 @@ pub fn recent_tail(items: &[InputItem]) -> Vec<InputItem> {
     let remain = RECENT_TAIL_TOKEN_BUDGET.saturating_sub(user_cost);
     out.extend(take_tool_suffix(&items[user_at + 1..], remain));
     out
+}
+
+/// A message the person wrote: a user message that is no note from the app,
+/// no text a compaction wrote and no image a tool returned.
+fn is_own_ask(item: &InputItem) -> bool {
+    let InputItem::Message { role, content } = item else {
+        return false;
+    };
+    if role != "user" || is_app_note(item) || is_compaction_message(item) {
+        return false;
+    }
+    match content.as_slice() {
+        [ContentPart::InputText(label), _] if label.starts_with("image from ") => {
+            label["image from ".len()..].contains(char::is_whitespace)
+        }
+        [ContentPart::InputText(text)] => !text.starts_with("screenshot sha256: "),
+        _ => true,
+    }
+}
+
+/// Where the person's latest message sits in `items`, in a coding session.
+fn coding_ask(conversation_id: &str, items: &[InputItem]) -> Option<usize> {
+    if !is_coding_session(conversation_id) {
+        return None;
+    }
+    items.iter().rposition(is_own_ask)
+}
+
+/// [`crate::prefix_cache::drop_older_notes`], which in a coding session keeps
+/// the notes of the person's latest message when an app note follows it.
+fn drop_older_notes_for(conversation_id: &str, items: &mut [InputItem]) {
+    let end = coding_ask(conversation_id, items).map_or(items.len(), |at| at + 1);
+    crate::prefix_cache::drop_older_notes(&mut items[..end]);
+}
+
+/// [`recent_tail`] anchored on the ask at `ask_at`: the ask verbatim, then in
+/// their order the newest app notes since (the newest always, older ones in
+/// half the room left) and the trailing tool pairs, read across notes and
+/// replies.
+fn ask_tail(items: &[InputItem], ask_at: usize) -> Vec<InputItem> {
+    use std::collections::HashSet;
+
+    let cost = |item: &InputItem| estimate_input_tokens(std::slice::from_ref(item));
+    let ask = &items[ask_at];
+    let after = &items[ask_at + 1..];
+    let mut remain = RECENT_TAIL_TOKEN_BUDGET.saturating_sub(cost(ask));
+    let mut note_room = remain / 2;
+    let mut notes = HashSet::new();
+    for (at, item) in after.iter().enumerate().rev() {
+        if !is_app_note(item) {
+            continue;
+        }
+        let spent = cost(item);
+        if !notes.is_empty() && spent > note_room {
+            break;
+        }
+        notes.insert(at);
+        note_room = note_room.saturating_sub(spent);
+        remain = remain.saturating_sub(spent);
+    }
+    let tools: Vec<InputItem> = after
+        .iter()
+        .filter(|item| !matches!(item, InputItem::Message { .. }))
+        .cloned()
+        .collect();
+    let suffix = take_tool_suffix(&tools, remain);
+    let id_of = |item: &InputItem| match item {
+        InputItem::FunctionCall { call_id, .. } => Some((false, call_id.clone())),
+        InputItem::FunctionCallOutput { call_id, .. } => Some((true, call_id.clone())),
+        _ => None,
+    };
+    let mut kept: HashSet<(bool, String)> = suffix.iter().filter_map(id_of).collect();
+    let mut tail: Vec<InputItem> = Vec::new();
+    for (at, item) in after.iter().enumerate().rev() {
+        // Newest first, so a reused call id keeps its latest copy.
+        if notes.contains(&at) || id_of(item).is_some_and(|id| kept.remove(&id)) {
+            tail.push(item.clone());
+        }
+    }
+    tail.push(ask.clone());
+    tail.reverse();
+    tail
 }
 
 fn take_tool_suffix(items: &[InputItem], budget: u64) -> Vec<InputItem> {
@@ -2587,6 +2718,10 @@ mod server_tests;
 #[cfg(test)]
 #[path = "compact_reads_tests.rs"]
 pub(crate) mod reads_tests;
+
+#[cfg(test)]
+#[path = "compact_keep_tests.rs"]
+mod keep_tests;
 
 #[cfg(test)]
 #[path = "compact_trim_tests.rs"]

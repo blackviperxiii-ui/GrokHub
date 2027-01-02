@@ -23,9 +23,36 @@ pub(super) enum CompactPass {
 }
 
 /// Runs pre-step trimming, image masking, and either synchronous or background
-/// compaction when context limits or price steps require it.
+/// compaction when context limits or price steps require it. In a coding
+/// session, reads whose output left the history (here or in an overflow
+/// compaction, whose retry comes back through here) may run again.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_compact_before_step(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    config_dir: &Path,
+    ask_at: usize,
+    modified_paths: &[String],
+    state: &mut super::TurnState,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> Option<StopReason> {
+    let stop = compact_before_step(
+        input,
+        history,
+        config_dir,
+        ask_at,
+        modified_paths,
+        state,
+        on_event,
+    );
+    if crate::compact::is_coding_session(input.conversation_id) {
+        state.repeats.drop_lost_reads(history);
+    }
+    stop
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_before_step(
     input: &LoopIn<'_>,
     history: &mut Vec<InputItem>,
     config_dir: &Path,
@@ -128,7 +155,9 @@ pub(super) fn maybe_compact_before_step(
                         folded: state.compacted_once.map_or(0, |kept| kept.folded) + folded,
                     });
                     state.stall.forget_seen();
-                    state.repeats.mark_compacted();
+                    if !crate::compact::is_coding_session(input.conversation_id) {
+                        state.repeats.mark_compacted();
+                    }
                     state.turns_since_compact = 0;
                     state.prompt_mark = None;
                     // The history is rebuilt: the next trim goes by its size.
