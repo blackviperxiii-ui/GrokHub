@@ -508,6 +508,36 @@ type HttpRun = (Vec<Result<TurnOutput, String>>, Vec<(String, Value)>);
 
 /// Serve a fixed sequence of replies and return the requests actually received.
 fn run_http(replies: Vec<Reply>, calls: usize) -> HttpRun {
+    let (base, server) = serve(replies);
+    let rt = crate::route::local_http::HttpLocalRuntime::new(&base, "test-token");
+    let req = ResponsesRequest {
+        model: "qwen3".into(),
+        effort: Some("none".into()),
+        input: vec![
+            InputItem::Message {
+                role: "system".into(),
+                content: vec![ContentPart::InputText(
+                    "Be brief.\n\n<turn-context>\nCurrent time: 10:00\n</turn-context>".into(),
+                )],
+            },
+            InputItem::Message {
+                role: "user".into(),
+                content: vec![ContentPart::InputText("Read main.rs".into())],
+            },
+        ],
+        conversation_id: "http-test".into(),
+        tools: tools().as_array().unwrap().clone(),
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    };
+    let results = (0..calls)
+        .map(|_| rt.chat_tools(&req, &crate::client::CancelToken::new()))
+        .collect();
+    (results, server.join().unwrap())
+}
+
+fn serve(replies: Vec<Reply>) -> (String, std::thread::JoinHandle<Vec<(String, Value)>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -564,32 +594,7 @@ fn run_http(replies: Vec<Reply>, calls: usize) -> HttpRun {
         seen
     });
 
-    let rt = crate::route::local_http::HttpLocalRuntime::new(&base, "test-token");
-    let req = ResponsesRequest {
-        model: "qwen3".into(),
-        effort: Some("none".into()),
-        input: vec![
-            InputItem::Message {
-                role: "system".into(),
-                content: vec![ContentPart::InputText(
-                    "Be brief.\n\n<turn-context>\nCurrent time: 10:00\n</turn-context>".into(),
-                )],
-            },
-            InputItem::Message {
-                role: "user".into(),
-                content: vec![ContentPart::InputText("Read main.rs".into())],
-            },
-        ],
-        conversation_id: "http-test".into(),
-        tools: tools().as_array().unwrap().clone(),
-        hosted_search: false,
-        call_timeout: None,
-        text_format: None,
-    };
-    let results = (0..calls)
-        .map(|_| rt.chat_tools(&req, &crate::client::CancelToken::new()))
-        .collect();
-    (results, server.join().unwrap())
+    (base, server)
 }
 
 fn props(native: bool) -> Reply {
@@ -679,7 +684,7 @@ fn http_template_error_retries_with_rendered_completion() {
 
 #[test]
 fn http_thinking_overflow_retries_once_without_thinking() {
-    let long = (0..80).map(|i| format!("step{i} ")).collect::<String>();
+    let long = (0..100).map(|i| format!("step{i} ")).collect::<String>();
     let (out, seen) = run_http(
         vec![
             props(true),
@@ -838,4 +843,357 @@ fn prepared_tools_and_turn_context_use_the_local_harness() {
         body["tools"][0]["function"]["parameters"],
         json!({"type": "object", "properties": {"path": {"type": "string"}}})
     );
+}
+
+fn said(role: &str, text: &str) -> InputItem {
+    InputItem::Message {
+        role: role.into(),
+        content: vec![ContentPart::InputText(text.into())],
+    }
+}
+
+fn chat(text: &str) -> ResponsesRequest {
+    ResponsesRequest {
+        model: "local:small".into(),
+        effort: Some("medium".into()),
+        input: vec![said("user", text)],
+        conversation_id: "execution-test".into(),
+        tools: vec![],
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    }
+}
+
+fn engine(n_ctx: u64, template: &str) -> Reply {
+    json_reply(
+        200,
+        json!({
+            "default_generation_settings": {"n_ctx": n_ctx},
+            "chat_template": template,
+            "chat_template_caps": {
+                "supports_tools": true,
+                "supports_tool_calls": true,
+                "supports_system_role": true
+            }
+        }),
+    )
+}
+
+/// Send `req` to a fake engine running `model`.
+fn run_model(model: &str, req: &ResponsesRequest, replies: Vec<Reply>) -> HttpRun {
+    let (base, server) = serve(replies);
+    let rt = crate::route::local_http::HttpLocalRuntime::new(&base, "test-token").with_model(model);
+    rt.context_tokens();
+    let out = rt.chat_tools(req, &crate::client::CancelToken::new());
+    (vec![out], server.join().unwrap())
+}
+
+fn body_for(model: &str, n_ctx: u64, template: &str, req: &ResponsesRequest) -> Value {
+    let (out, mut seen) = run_model(
+        model,
+        req,
+        vec![
+            engine(n_ctx, template),
+            stream_reply(vec![json!({"content": "Done."})]),
+        ],
+    );
+    assert_eq!(out[0].as_ref().unwrap().text, "Done.");
+    seen.remove(1).1
+}
+
+/// The sampling, effort and budget fields of a request body.
+fn execution_fields(body: &Value) -> String {
+    [
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "repeat_penalty",
+        "presence_penalty",
+        "chat_template_kwargs",
+        "reasoning_effort",
+        "reasoning_budget_tokens",
+        "max_tokens",
+    ]
+    .iter()
+    .filter_map(|k| body.get(*k).map(|v| format!("{k}={v}")))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+const SWITCHED: &str = "{% if enable_thinking %}<think>{% endif %}";
+const FLAGGED: &str = "{% if thinking %}<think>{% endif %}";
+const PLAIN: &str = "{{ messages }}";
+const LIGHT_ASK: &str = "What is the capital of France?";
+const STANDARD_ASK: &str = "Explain how a refrigerator works.";
+const HEAVY_ASK: &str = "Prove that the square root of 2 is irrational.";
+
+#[test]
+fn every_family_sends_its_own_sampling_effort_and_budget() {
+    let golden = [
+        (
+            "qwen3-coder-next-80b-a3b-q4_k_m",
+            PLAIN,
+            r#"temperature=1.0 top_p=0.95 top_k=40 reasoning_budget_tokens=1536 max_tokens=4096"#,
+        ),
+        (
+            "qwen3-coder-30b-a3b-instruct-q4_k_m",
+            PLAIN,
+            r#"temperature=0.7 top_p=0.8 top_k=20 repeat_penalty=1.05 reasoning_budget_tokens=1536 max_tokens=4096"#,
+        ),
+        (
+            "qwen4-35b-a3b-uncensored-q4_k_m",
+            SWITCHED,
+            r#"temperature=1.0 top_p=0.95 top_k=20 min_p=0.0 repeat_penalty=1.0 presence_penalty=0.0 reasoning_effort="high" reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+        (
+            "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
+            SWITCHED,
+            r#"temperature=1.0 top_p=0.95 chat_template_kwargs={"enable_thinking":true} reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+        (
+            "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
+            SWITCHED,
+            r#"temperature=1.0 top_p=0.95 chat_template_kwargs={"enable_thinking":true} reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+        (
+            "qwen3.6-35b-a3b-cad-ud-q4_k_m",
+            SWITCHED,
+            r#"temperature=1.0 top_p=0.95 top_k=20 min_p=0.0 repeat_penalty=1.0 presence_penalty=1.5 chat_template_kwargs={"enable_thinking":true} reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+        (
+            "qwen3.5-9b-cad-q4_k_m",
+            SWITCHED,
+            r#"temperature=1.0 top_p=0.95 top_k=20 min_p=0.0 repeat_penalty=1.0 presence_penalty=1.5 chat_template_kwargs={"enable_thinking":true} reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+        (
+            "qwen3-4b-q4_k_m",
+            SWITCHED,
+            r#"temperature=0.6 top_p=0.95 top_k=20 min_p=0.0 chat_template_kwargs={"enable_thinking":true} reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+        (
+            "qwen3-vl-8b-instruct-cad-q4_k_m",
+            PLAIN,
+            r#"temperature=1.0 top_p=1.0 top_k=40 repeat_penalty=1.0 presence_penalty=2.0 reasoning_budget_tokens=1536 max_tokens=4096"#,
+        ),
+        (
+            "qwen2.5-coder-14b-instruct-q4_k_m",
+            PLAIN,
+            r#"temperature=0.7 top_p=0.8 top_k=20 repeat_penalty=1.1 reasoning_budget_tokens=1536 max_tokens=4096"#,
+        ),
+        (
+            "nanbeige4.3-33b-q4_k_m",
+            SWITCHED,
+            r#"temperature=0.6 top_p=0.95 chat_template_kwargs={"enable_thinking":true} reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+        (
+            "nous-hermes4-14b-abliterated-q4_k_m",
+            FLAGGED,
+            r#"temperature=0.6 top_p=0.95 top_k=20 chat_template_kwargs={"thinking":true} reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+        (
+            "hermes-4.3-36b-heretic-i1-iq4_xs",
+            FLAGGED,
+            r#"temperature=0.6 top_p=0.95 top_k=20 chat_template_kwargs={"thinking":true} reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+        (
+            "gemma-4-26b-a4b-it-abliterated-q4_k",
+            SWITCHED,
+            r#"temperature=1.0 top_p=0.95 top_k=64 chat_template_kwargs={"enable_thinking":true} reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+        (
+            "muse-glimmer-1.5-30b-q4_k",
+            PLAIN,
+            r#"temperature=1.0 top_p=0.95 top_k=64 reasoning_effort="medium" reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+        (
+            "devstral-small2-24b-q4_k_m",
+            PLAIN,
+            r#"temperature=0.15 reasoning_budget_tokens=1536 max_tokens=4096"#,
+        ),
+        (
+            "mistral-ministral3-14b-reasoning-q4_k_m",
+            "[THINK]",
+            r#"temperature=1.0 top_p=0.95 reasoning_budget_tokens=1536 max_tokens=5632"#,
+        ),
+    ];
+    let facts = nyx_core::local_facts::routing::current();
+    let covered: HashSet<&str> = golden
+        .iter()
+        .filter_map(|(id, ..)| facts.model(id)?.profile.as_deref())
+        .collect();
+    assert_eq!(covered.len(), facts.profiles().count());
+    let got: Vec<String> = golden
+        .iter()
+        .map(|(id, template, _)| {
+            let body = body_for(id, 65_536, template, &chat(STANDARD_ASK));
+            format!("{id}: {}", execution_fields(&body))
+        })
+        .collect();
+    let want: Vec<String> = golden
+        .iter()
+        .map(|(id, _, fields)| format!("{id}: {fields}"))
+        .collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_heavy_turn_gets_more_reasoning_than_a_light_one() {
+    let light = body_for("qwen3-4b-q4_k_m", 65_536, SWITCHED, &chat(LIGHT_ASK));
+    assert_eq!(
+        execution_fields(&light),
+        r#"temperature=0.7 top_p=0.8 top_k=20 min_p=0.0 chat_template_kwargs={"enable_thinking":false} reasoning_budget_tokens=64 max_tokens=2048"#
+    );
+    let heavy = body_for("qwen3-4b-q4_k_m", 65_536, SWITCHED, &chat(HEAVY_ASK));
+    assert_eq!(
+        execution_fields(&heavy),
+        r#"temperature=0.6 top_p=0.95 top_k=20 min_p=0.0 chat_template_kwargs={"enable_thinking":true} reasoning_budget_tokens=4096 max_tokens=12288"#
+    );
+
+    let muse = "muse-glimmer-1.5-30b-q4_k";
+    let light = body_for(muse, 65_536, PLAIN, &chat(LIGHT_ASK));
+    assert_eq!(light["reasoning_effort"], "low");
+    assert_eq!(light["reasoning_budget_tokens"], 512);
+    let heavy = body_for(muse, 65_536, PLAIN, &chat(HEAVY_ASK));
+    assert_eq!(heavy["reasoning_effort"], "high");
+    assert_eq!(heavy["reasoning_budget_tokens"], 4096);
+}
+
+#[test]
+fn a_long_file_write_has_room_inside_the_window() {
+    let mut req = chat("Write the release notes into notes.md.");
+    req.tools = vec![json!({"type": "function", "name": "write",
+        "description": "Write a file.",
+        "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}})];
+    let body = body_for("qwen3-4b-q4_k_m", 32_768, SWITCHED, &req);
+    assert_eq!(body["reasoning_budget_tokens"], 1536);
+    assert_eq!(body["max_tokens"], 9728);
+
+    // A small window leaves half of what is left for the answer.
+    let body = body_for("qwen3-4b-q4_k_m", 4_096, SWITCHED, &chat(HEAVY_ASK));
+    let max = body["max_tokens"].as_u64().unwrap();
+    assert!((3_900..3_968).contains(&max), "{max}");
+    assert_eq!(body["reasoning_budget_tokens"], max - max / 2);
+}
+
+#[test]
+fn repeated_table_rows_reach_the_reader() {
+    let table = format!("| Day |\n|---|\n| {}\n", "0 | ".repeat(12));
+    let (out, _) = run_model(
+        "local",
+        &chat(STANDARD_ASK),
+        vec![
+            engine(8_192, SWITCHED),
+            stream_reply(vec![json!({"content": table})]),
+        ],
+    );
+    assert_eq!(out[0].as_ref().unwrap().text.trim(), table.trim());
+}
+
+#[test]
+fn the_retry_without_thinking_takes_the_non_thinking_sampling() {
+    let long = (0..2_000).map(|i| format!("step{i} ")).collect::<String>();
+    let (out, seen) = run_model(
+        "qwen3-4b-q4_k_m",
+        &chat(STANDARD_ASK),
+        vec![
+            engine(32_768, SWITCHED),
+            stream_reply(vec![json!({"reasoning_content": long})]),
+            stream_reply(vec![json!({"content": "Final answer."})]),
+        ],
+    );
+    assert_eq!(out[0].as_ref().unwrap().text, "Final answer.");
+    assert_eq!(seen[1].1["temperature"], 0.6);
+    assert_eq!(seen[2].1["temperature"], 0.7);
+    assert_eq!(seen[2].1["top_p"], 0.8);
+    assert_eq!(seen[2].1["chat_template_kwargs"]["enable_thinking"], false);
+}
+
+#[test]
+fn thinking_just_past_the_engine_budget_is_kept() {
+    let long = (0..1_700)
+        .map(|i| format!("{:x} ", i % 4000 + 256))
+        .collect::<String>();
+    let (out, seen) = run_model(
+        "qwen3-4b-q4_k_m",
+        &chat(STANDARD_ASK),
+        vec![
+            engine(32_768, SWITCHED),
+            stream_reply(vec![
+                json!({"reasoning_content": long}),
+                json!({"content": "Answer."}),
+            ]),
+        ],
+    );
+    assert_eq!(out[0].as_ref().unwrap().text, "Answer.");
+    assert_eq!(seen.len(), 2);
+}
+
+#[test]
+fn a_handed_over_task_and_a_named_effort_win() {
+    use crate::route::local_effort::{Task, TaskGuard};
+    use nyx_core::local_facts::routing::{Domain, Level};
+
+    let guard = TaskGuard::set(Task {
+        level: Level::Extreme,
+        domain: Domain::Code,
+    });
+    let body = body_for(
+        "qwen3.6-35b-a3b-cad-ud-q4_k_m",
+        65_536,
+        SWITCHED,
+        &chat(LIGHT_ASK),
+    );
+    assert_eq!(body["reasoning_budget_tokens"], 8192);
+    assert_eq!(body["max_tokens"], 24576);
+    assert_eq!(body["temperature"], 0.6);
+    assert_eq!(body["presence_penalty"], 0.0);
+    drop(guard);
+
+    let dir = tempfile::tempdir().unwrap();
+    let _cfg = crate::perm::ConfigGuard::set(dir.path());
+    assert_eq!(
+        crate::route::task_steer::hear(
+            dir.path(),
+            "execution-test",
+            "use high effort for everything"
+        ),
+        Ok(true)
+    );
+    let body = body_for("qwen3-4b-q4_k_m", 65_536, SWITCHED, &chat(LIGHT_ASK));
+    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+    assert_eq!(body["reasoning_budget_tokens"], 4096);
+}
+
+#[test]
+fn the_file_the_server_loaded_decides_the_family() {
+    let model = nyx_core::local_setup::model_by_id("devstral-small2-24b-q4_k_m").unwrap();
+    let path = nyx_core::model_download::final_path(std::path::Path::new("/models"), model);
+    let mut req = chat(STANDARD_ASK);
+    req.model = "local:qwen3-4b-q4_k_m".into();
+    let (_, seen) = run_model(
+        "local",
+        &req,
+        vec![
+            json_reply(
+                200,
+                json!({"n_ctx": 32_768, "chat_template": PLAIN, "model_path": path}),
+            ),
+            stream_reply(vec![json!({"content": "Done."})]),
+        ],
+    );
+    assert_eq!(seen[1].1["temperature"], 0.15);
+}
+
+#[test]
+fn a_follow_up_keeps_the_level_of_its_ask() {
+    let mut req = chat("continue");
+    req.input = vec![
+        said("user", HEAVY_ASK),
+        said("assistant", "First, assume it is rational."),
+        said("user", "continue"),
+    ];
+    let body = body_for("qwen3-4b-q4_k_m", 65_536, SWITCHED, &req);
+    assert_eq!(body["reasoning_budget_tokens"], 4096);
 }
