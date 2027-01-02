@@ -1,14 +1,15 @@
 //! Holding a conversation on its model, and the moves that are allowed.
 
-use nyx_core::local_facts::routing::Level;
+use nyx_core::local_facts::routing::{Domain, Level};
 
 use super::fallback::{self, Code, Failure, Pool, STRIKES};
 use super::select::{self, best, choose, is_loaded, qualifies, wants_strongest, Pick};
 use super::{Candidate, Choice, Decision, Scope, Target, Turn, Why, World};
 use crate::route::local_effort::effort_for;
-use crate::route::task_profile::{harder, Relation, TaskProfile};
+use crate::route::task_profile::{harder, Relation, TaskProfile, SURE};
 
-/// Points the resident model must miss by before a new task moves up.
+/// Points the resident model must miss by before a new task moves up,
+/// unless heavy work has a qualifying model to move to.
 pub const UPGRADE_GAP: u8 = 5;
 /// Idle time after which a conversation chooses afresh.
 pub const IDLE_MS: u64 = 15 * 60 * 1_000;
@@ -23,7 +24,7 @@ pub const MAX_MODELS: usize = 2;
 pub enum Swap {
     /// A better fit the budget may refuse.
     Discretionary,
-    /// Failure, a hard need, pressure or the person's choice.
+    /// Failure, a hard need, heavy work, pressure or the person's choice.
     Required,
 }
 
@@ -239,7 +240,7 @@ fn serve(conv: &mut Conversation, world: &World, turn: &Turn, pick: Pick<'_>) ->
         .as_deref()
         .filter(|r| *r != id && !is_loaded(pick.model, world))
         .map(|_| match pick.why {
-            Why::Upgrade if !wants_strongest(turn) => Swap::Discretionary,
+            Why::Upgrade if !exempt(pick.model, world, turn) => Swap::Discretionary,
             _ => Swap::Required,
         });
     conv.task.enter(id);
@@ -410,9 +411,24 @@ pub fn decide(conv: &mut Conversation, world: &World, turn: &Turn) -> Decision {
     };
     conv.task.enter(here.id());
 
+    let identified =
+        p.relation == Relation::Correction && prev.is_some_and(|b| reidentifies(&b, &p));
+    if identified {
+        // Earlier corrections were about another reading of the task.
+        conv.task.corrections = 0;
+    }
     if unverified || p.relation == Relation::Correction {
         if let Some(up) = climb(conv, &pool, world, turn) {
             return serve(conv, world, turn, on(up, Why::Climb));
+        }
+        if identified && !unverified {
+            if let Some(pick) = needed(&pool, here, world, turn)
+                && affordable(conv, pick.model, world, turn)
+            {
+                conv.task.tried.clear();
+                return serve(conv, world, turn, pick);
+            }
+            return serve(conv, world, turn, on(here, Why::Settled));
         }
         if !unverified {
             conv.task.corrections += 1;
@@ -444,11 +460,45 @@ fn relaxed<'a>(world: &'a World, turn: &Turn) -> Result<Pool<'a>, Code> {
     fallback::pool(world, &easier)
 }
 
+/// Whether a correction first identifies the task or changes what it is.
+fn reidentifies(before: &TaskProfile, now: &TaskProfile) -> bool {
+    // The profile lifts every correction outside chat to standard, which
+    // says nothing new about the task.
+    let was = if before.domain == Domain::Chat {
+        before.level
+    } else {
+        before.level.max(Level::Standard)
+    };
+    now.domain != before.domain
+        || now.level != was
+        || (before.confidence < SURE && !before.triaged && now.confidence >= SURE)
+}
+
+/// The qualifying model heavy work moves up to whatever it costs.
+fn needed<'a>(pool: &Pool<'a>, here: &Candidate, world: &World, turn: &Turn) -> Option<Pick<'a>> {
+    let t = &world.thresholds;
+    if turn.profile.level < Level::Heavy || qualifies(here, turn, t) {
+        return None;
+    }
+    let pick = choose(&pool.models, None, turn, world)?;
+    qualifies(pick.model, turn, t).then_some(on(pick.model, Why::Upgrade))
+}
+
+/// A wish for the strongest model, a risky task and heavy work with a
+/// qualifying model skip the budget.
+fn exempt(to: &Candidate, world: &World, turn: &Turn) -> bool {
+    wants_strongest(turn)
+        || (turn.profile.level >= Level::Heavy && qualifies(to, turn, &world.thresholds))
+}
+
 /// The stronger model this turn would move up to, budget aside.
 fn wanted<'a>(pool: &Pool<'a>, here: &Candidate, world: &World, turn: &Turn) -> Option<Pick<'a>> {
     let t = &world.thresholds;
     let p = &turn.profile;
     let have = here.skill(p.domain);
+    if let Some(pick) = needed(pool, here, world, turn) {
+        return Some(pick);
+    }
     let up: Vec<&Candidate> = pool
         .models
         .iter()
@@ -480,11 +530,11 @@ fn wanted<'a>(pool: &Pool<'a>, here: &Candidate, world: &World, turn: &Turn) -> 
     Some(on(pick.model, Why::Upgrade))
 }
 
-/// A wish for the strongest model and a risky task skip the budget.
+/// Quiet hours still hold back heavy work.
 fn affordable(conv: &Conversation, to: &Candidate, world: &World, turn: &Turn) -> bool {
     wants_strongest(turn)
         || is_loaded(to, world)
-        || (!world.quiet && conv.budget.allows(to.load_cost()))
+        || (!world.quiet && (exempt(to, world, turn) || conv.budget.allows(to.load_cost())))
 }
 
 /// Move the current turn on after `failure`. A verification failure is
