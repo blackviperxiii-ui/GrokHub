@@ -484,6 +484,147 @@ pub struct Facts {
     pub same_target_running: bool,
     /// The task the ask continues finished recently enough to reopen.
     pub warm: bool,
+    /// A project chat's review helper, or a helper the person's own message
+    /// asked for ([`asks_for_helper`]).
+    pub requested: bool,
+}
+
+/// The rule that keeps an on-device lead's work inline.
+pub const LEAD_ON_DEVICE: &str = "lead-on-device";
+
+const ASK_VERBS: &[&str] = &[
+    "use", "using", "utilize", "spawn", "start", "launch", "run", "create", "kick", "spin", "fire",
+    "dispatch", "send", "have", "let", "ask", "get", "give", "hand", "delegate", "assign",
+    "employ", "deploy", "with", "via", "through", "by", "to", "in", "across", "between", "among",
+];
+/// Words after `helper` or `agent` that make it a piece of code.
+const CODE_NOUNS: &[&str] = &[
+    "function",
+    "functions",
+    "func",
+    "fn",
+    "method",
+    "methods",
+    "class",
+    "classes",
+    "module",
+    "modules",
+    "file",
+    "files",
+    "struct",
+    "type",
+    "types",
+    "trait",
+    "interface",
+    "component",
+    "components",
+    "macro",
+    "library",
+    "lib",
+    "package",
+    "crate",
+    "util",
+    "utils",
+    "object",
+    "string",
+    "header",
+    "id",
+    "loop",
+    "table",
+    "endpoint",
+    "config",
+    "test",
+    "tests",
+    "code",
+    "impl",
+    "api",
+    "sdk",
+    "framework",
+    "directory",
+    "folder",
+];
+/// Words before `agent` that name something other than a helper.
+const OTHER_AGENTS: &[&str] = &[
+    "user",
+    "ssh",
+    "gpg",
+    "nyx",
+    "travel",
+    "support",
+    "secret",
+    "real",
+    "estate",
+    "free",
+    "insurance",
+    "build",
+    "monitoring",
+    "release",
+];
+const NEGATIONS: &[&str] = &[
+    "no", "not", "don't", "dont", "never", "without", "avoid", "skip", "stop", "nor", "neither",
+    "instead", "zero",
+];
+
+/// Whether the person's own words ask for a helper: "use a subagent to…",
+/// "spawn three helpers", "delegate this". A mention that is negated, or
+/// that names a piece of code ("use the helper function"), asks for none.
+pub fn asks_for_helper(text: &str) -> bool {
+    let lower = text.to_lowercase().replace('\u{2019}', "'");
+    lower
+        .replace(". ", "\n")
+        .split(['!', '?', ';', '\n', ','])
+        .any(|clause| {
+            let mut words: Vec<&str> = Vec::new();
+            for raw in clause.split_whitespace() {
+                let word = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+                let word = word.strip_suffix("'s").unwrap_or(word);
+                match word {
+                    "sub-agent" => words.push("subagent"),
+                    "sub-agents" => words.push("subagents"),
+                    "agent" if words.last() == Some(&"sub") => {
+                        words.pop();
+                        words.push("subagent");
+                    }
+                    "agents" if words.last() == Some(&"sub") => {
+                        words.pop();
+                        words.push("subagents");
+                    }
+                    "" => {}
+                    _ => words.push(word),
+                }
+            }
+            words.iter().enumerate().any(|(at, word)| {
+                let before = &words[at.saturating_sub(5)..at];
+                let prev = before.last().copied().unwrap_or("");
+                let next = words.get(at + 1).copied().unwrap_or("");
+                if before.iter().any(|w| NEGATIONS.contains(w)) {
+                    return false;
+                }
+                let asked = before.iter().any(|w| ASK_VERBS.contains(w));
+                match *word {
+                    "subagent" | "subagents" => {
+                        !CODE_NOUNS.contains(&next) && (asked || at == 0 || next == "please")
+                    }
+                    "helper" | "helpers" => {
+                        asked
+                            && !CODE_NOUNS.contains(&next)
+                            && !matches!(prev, "the" | "this" | "that" | "existing" | "my" | "our")
+                    }
+                    "agent" | "agents" => {
+                        asked
+                            && !CODE_NOUNS.contains(&next)
+                            && !OTHER_AGENTS.contains(&prev)
+                            && !matches!(prev, "the" | "this" | "that" | "existing" | "my" | "our")
+                    }
+                    "delegate" | "delegating" => {
+                        at == 0
+                            || matches!(prev, "please" | "and" | "then" | "just" | "you" | "can")
+                            || matches!(next, "this" | "that" | "it" | "to")
+                    }
+                    _ => false,
+                }
+            })
+        })
 }
 
 /// A quick ask: a tiny turn, or a short one the router expects to take at
@@ -526,15 +667,16 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
         )
     {
         return refuse(
-            "lead-on-device",
+            LEAD_ON_DEVICE,
             "Helpers don't run under an on-device lead model. Do this step yourself.",
         );
     }
-    // An agent message isn't the model choosing to split its own work, and a
-    // warm continue goes on with work already split, so a small turn doesn't
-    // refuse either: each gets at least a medium turn's helpers, and a long
-    // turn keeps its own cap.
-    let exempt = ask.agent || facts.warm;
+    // An agent message isn't the model choosing to split its own work, nor
+    // is a review or a helper the person asked for, and a warm continue goes
+    // on with work already split, so a small turn doesn't refuse any of
+    // them: each gets at least a medium turn's helpers, and a long turn
+    // keeps its own cap.
+    let exempt = ask.agent || facts.warm || facts.requested;
     let size = if exempt { None } else { facts.size };
     let cap = if exempt {
         turn_cap(facts.size).max(turn_cap(None))
@@ -762,6 +904,12 @@ impl Drop for Ticket {
 /// Decides the ask against the chat's live counts; on allow, takes a place
 /// and returns its ticket. Either way the decision is logged.
 pub fn admit(ask: &Ask<'_>) -> Result<Ticket, String> {
+    admit_with(ask, false).map_err(|(_, text)| text)
+}
+
+/// [`admit`] for an ask that may be [`Facts::requested`]. A refusal comes
+/// with its rule id.
+pub fn admit_with(ask: &Ask<'_>, requested: bool) -> Result<Ticket, (&'static str, String)> {
     // A lead's turn is the host's own count, with a long turn's share.
     let latest = sized(ask.session);
     let sized = match crate::lead::lead_turn(ask.session) {
@@ -800,11 +948,12 @@ pub fn admit(ask: &Ask<'_>) -> Result<Ticket, String> {
         same_target_running: target.is_some()
             && chat.running.iter().any(|run| run.target == target),
         warm: resume.is_some(),
+        requested,
     };
     let verdict = decide(ask, &facts);
     log(ask, &facts, &verdict);
     match verdict {
-        Verdict::Refuse { text, .. } => Err(text),
+        Verdict::Refuse { rule, text } => Err((rule, text)),
         Verdict::Allow(rule) => {
             let number = NEXT.fetch_add(1, Ordering::Relaxed);
             chat.spawned += 1;
@@ -962,6 +1111,7 @@ fn log(ask: &Ask<'_>, facts: &Facts, verdict: &Verdict) {
         "running_in_app": facts.running_in_app,
         "rounds": facts.rounds,
         "continue": ask.continues.is_some(),
+        "requested": facts.requested,
     });
     let _ = append(&crate::perm::config_dir().join("subagents"), &line);
 }
