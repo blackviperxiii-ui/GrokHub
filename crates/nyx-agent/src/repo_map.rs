@@ -7,10 +7,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use ignore::WalkBuilder;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Parser;
+
+mod matching;
 
 /// Switch file in the config directory (`enabled = false` turns auto-injection off).
 pub const CONFIG_NAME: &str = "repo_map.toml";
@@ -102,7 +104,7 @@ pub struct RepoMap {
     pub truncated: bool,
 }
 
-use crate::code_graph::extract::{definition_at, Lang};
+use crate::code_graph::extract::{visit_names, ExtractedSymbol, Lang};
 
 #[derive(Debug, Clone)]
 struct RawSymbol {
@@ -127,6 +129,10 @@ pub fn estimate_tokens(text: &str) -> usize {
 
 /// Extract path-like `focus_files` and identifier `query_terms` from a prompt.
 pub fn extract_prompt_hints(text: &str) -> (Vec<String>, Vec<String>) {
+    hints(text, is_stop_word)
+}
+
+fn hints(text: &str, skip: impl Fn(&str) -> bool) -> (Vec<String>, Vec<String>) {
     let mut focus_files = Vec::new();
     let mut query_terms = Vec::new();
     let mut seen_files = HashSet::new();
@@ -151,7 +157,7 @@ pub fn extract_prompt_hints(text: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         for part in tok.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-            if part.len() < 3 || is_stop_word(part) {
+            if part.len() < 3 || skip(part) {
                 continue;
             }
             if part.chars().all(|c| c.is_ascii_digit()) {
@@ -165,6 +171,29 @@ pub fn extract_prompt_hints(text: &str) -> (Vec<String>, Vec<String>) {
     }
 
     (focus_files, query_terms)
+}
+
+/// The terms of a query typed for the map itself. Unlike a request, it
+/// keeps words such as `check` and `update`.
+pub(crate) fn query_hints(text: &str) -> (Vec<String>, Vec<String>) {
+    hints(text, |word| {
+        is_stop_word(word)
+            && !matches!(
+                word.to_ascii_lowercase().as_str(),
+                "make"
+                    | "pass"
+                    | "test"
+                    | "tests"
+                    | "leave"
+                    | "change"
+                    | "file"
+                    | "files"
+                    | "fix"
+                    | "add"
+                    | "update"
+                    | "check"
+            )
+    })
 }
 
 fn is_stop_word(word: &str) -> bool {
@@ -210,7 +239,20 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
         .token_budget
         .clamp(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET);
     let max_files = config.max_files.max(1);
-    let (candidates, total_files) = collect_source_files(root, max_files, &config.focus_files);
+    let mut candidates = collect_source_files(root);
+    let total_files = candidates.len();
+    let query = matching::Query::new(&config.query_terms);
+    let matches = (!query.is_empty()).then(|| query.scan_all(&candidates));
+    let preferred = matches
+        .as_ref()
+        .map_or(&[][..], |m| m.best((max_files / 2).max(1)));
+    crate::code_graph::sampling::sample_matching(
+        root,
+        &mut candidates,
+        max_files,
+        &config.focus_files,
+        preferred,
+    );
     let notice = (total_files > candidates.len()).then(|| {
         format!(
             "Notice: truncated to {} of {} files; focus on a file or directory to see others.\n",
@@ -219,37 +261,33 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
         )
     });
 
-    let mut parsed_files = Vec::new();
-    let mut parsers: HashMap<u8, Option<Parser>> = HashMap::new();
     let mut warnings = Vec::new();
-
-    for (rel_path, abs_path, lang) in candidates {
-        let Ok(src) = std::fs::read_to_string(&abs_path) else {
-            continue;
-        };
-        if src.as_bytes().contains(&0) {
-            continue;
-        }
-        let parser = parsers.entry(lang as u8).or_insert_with(|| {
-            let mut p = Parser::new();
-            match p.set_language(&lang.ts_language()) {
-                Ok(()) => Some(p),
+    let mut loadable: HashMap<u8, bool> = HashMap::new();
+    candidates.retain(|(_, _, lang)| {
+        *loadable.entry(*lang as u8).or_insert_with(|| {
+            match Parser::new().set_language(&lang.ts_language()) {
+                Ok(()) => true,
                 Err(err) => {
-                    report_language_failure(lang, &err, &mut warnings);
-                    None
+                    report_language_failure(*lang, &err, &mut warnings);
+                    false
                 }
             }
-        });
-        let Some(parser) = parser else {
-            continue;
-        };
-        if let Some(parsed) = parse_source(parser, &rel_path, &src, lang) {
-            parsed_files.push(parsed);
-        }
-    }
+        })
+    });
+    let parsed_files: Vec<Arc<ParsedFile>> =
+        crate::code_graph::in_parallel(&candidates, |(rel, abs, lang)| {
+            parsed_file(rel, abs, *lang)
+        })
+        .into_iter()
+        .flatten()
+        .collect();
 
     let files_scanned = parsed_files.len();
-    let ranked = rank_symbols(&parsed_files, &config.focus_files, &config.query_terms);
+    let ranked = rank_symbols(
+        &parsed_files,
+        &config.focus_files,
+        matches.as_deref().map(|m| (&query, m)),
+    );
     let symbols_total = ranked.len();
 
     if ranked.is_empty() {
@@ -318,11 +356,7 @@ fn append_warnings(rendered: &mut String, warnings: &[String]) {
     }
 }
 
-fn collect_source_files(
-    root: &Path,
-    max_files: usize,
-    focus_files: &[String],
-) -> (Vec<(String, std::path::PathBuf, Lang)>, usize) {
+fn collect_source_files(root: &Path) -> Vec<(String, std::path::PathBuf, Lang)> {
     let mut out = Vec::new();
     let mut builder = WalkBuilder::new(root);
     builder
@@ -360,9 +394,39 @@ fn collect_source_files(
     }
 
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    let total = out.len();
-    crate::code_graph::sampling::sample(root, &mut out, max_files, focus_files);
-    (out, total)
+    out
+}
+
+/// Parsed files kept between maps, by path, with a hash of their text.
+const MAX_CACHED_FILES: usize = 4_000;
+type Cached = (u64, Option<Arc<ParsedFile>>);
+static PARSED: LazyLock<Mutex<HashMap<std::path::PathBuf, Cached>>> = LazyLock::new(Mutex::default);
+
+fn parsed_file(rel_path: &str, abs_path: &Path, lang: Lang) -> Option<Arc<ParsedFile>> {
+    use std::hash::{Hash, Hasher};
+    let src = std::fs::read_to_string(abs_path).ok()?;
+    let mut hasher = std::hash::DefaultHasher::new();
+    (rel_path, &src).hash(&mut hasher);
+    let hash = hasher.finish();
+    let cache = || PARSED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((known, parsed)) = cache().get(abs_path)
+        && *known == hash
+    {
+        return parsed.clone();
+    }
+    let parsed = if src.as_bytes().contains(&0) {
+        None
+    } else {
+        let mut parser = Parser::new();
+        parser.set_language(&lang.ts_language()).ok()?;
+        parse_source(&mut parser, rel_path, &src, lang).map(Arc::new)
+    };
+    let mut cache = cache();
+    if cache.len() >= MAX_CACHED_FILES {
+        cache.clear();
+    }
+    cache.insert(abs_path.to_path_buf(), (hash, parsed.clone()));
+    parsed
 }
 
 fn parse_source(parser: &mut Parser, rel_path: &str, src: &str, lang: Lang) -> Option<ParsedFile> {
@@ -372,46 +436,38 @@ fn parse_source(parser: &mut Parser, rel_path: &str, src: &str, lang: Lang) -> O
 
     let mut defs = Vec::new();
     let mut def_name_ranges: HashSet<(usize, usize)> = HashSet::new();
-    let mut refs: HashSet<String> = HashSet::new();
+    let mut ident_nodes: Vec<(usize, usize, &str)> = Vec::new();
 
-    // First pass (iterative pre-order): collect definitions and identifier nodes.
-    let mut ident_nodes: Vec<(usize, usize, String)> = Vec::new();
-    let mut stack = vec![root];
-
-    while let Some(node) = stack.pop() {
-        if let Some((sym, name_range)) = extract_definition(node, bytes, lang) {
-            if let Some(range) = name_range {
-                def_name_ranges.insert(range);
+    visit_names(root, bytes, lang, |node, sym| {
+        if let Some(sym) = sym {
+            if let Some((sym, name_range)) = raw_symbol(sym) {
+                if let Some(range) = name_range {
+                    def_name_ranges.insert(range);
+                }
+                defs.push(sym);
             }
-            defs.push(sym);
-        }
-
-        if is_ref_identifier_kind(node.kind())
-            && let Ok(text) = node.utf8_text(bytes)
-        {
+        } else if let Ok(text) = node.utf8_text(bytes) {
             let trimmed = text.trim();
-            if !trimmed.is_empty() && !is_primitive_or_keyword(trimmed) {
-                ident_nodes.push((node.start_byte(), node.end_byte(), trimmed.to_string()));
+            if !trimmed.is_empty() {
+                ident_nodes.push((node.start_byte(), node.end_byte(), trimmed));
             }
         }
-
-        let count = node.child_count();
-        for i in (0..count).rev() {
-            if let Some(child) = node.child(i) {
-                stack.push(child);
-            }
-        }
-    }
+    });
 
     if root.has_error() && defs.is_empty() {
         return None;
     }
 
-    for (start, end, ident) in ident_nodes {
-        if !def_name_ranges.contains(&(start, end)) {
-            refs.insert(ident);
-        }
-    }
+    let refs: HashSet<&str> = ident_nodes
+        .into_iter()
+        .filter(|(start, end, _)| !def_name_ranges.contains(&(*start, *end)))
+        .map(|(_, _, ident)| ident)
+        .collect();
+    let refs = refs
+        .into_iter()
+        .filter(|ident| !is_primitive_or_keyword(ident))
+        .map(str::to_string)
+        .collect();
 
     defs.sort_by_key(|d| d.line);
 
@@ -420,19 +476,6 @@ fn parse_source(parser: &mut Parser, rel_path: &str, src: &str, lang: Lang) -> O
         defs,
         refs,
     })
-}
-
-fn is_ref_identifier_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "identifier"
-            | "type_identifier"
-            | "field_identifier"
-            | "property_identifier"
-            | "shorthand_field_identifier"
-            | "constant"
-            | "name"
-    )
 }
 
 fn is_primitive_or_keyword(ident: &str) -> bool {
@@ -487,12 +530,7 @@ fn is_primitive_or_keyword(ident: &str) -> bool {
     )
 }
 
-fn extract_definition(
-    node: Node<'_>,
-    bytes: &[u8],
-    lang: Lang,
-) -> Option<(RawSymbol, Option<(usize, usize)>)> {
-    let sym = definition_at(node, bytes, lang, None)?;
+fn raw_symbol(sym: ExtractedSymbol) -> Option<(RawSymbol, Option<(usize, usize)>)> {
     let kind = match sym.kind.as_str() {
         "function" => SymbolKind::Function,
         "method" => SymbolKind::Method,
@@ -521,9 +559,9 @@ fn extract_definition(
 }
 
 fn rank_symbols(
-    files: &[ParsedFile],
+    files: &[Arc<ParsedFile>],
     focus_files: &[String],
-    query_terms: &[String],
+    query: Option<(&matching::Query, &matching::Matches)>,
 ) -> Vec<Symbol> {
     if files.is_empty() {
         return Vec::new();
@@ -561,12 +599,9 @@ fn rank_symbols(
     }
 
     // Personalization vector over files.
-    let lower_queries: Vec<String> = query_terms
-        .iter()
-        .map(|q| q.to_ascii_lowercase())
-        .filter(|q| !q.is_empty())
-        .collect();
-
+    let top = query.map_or(0.0, |(_, m)| {
+        m.top(files.iter().map(|f| f.rel_path.as_str()))
+    });
     let mut personalization = vec![1.0_f64; n];
     let mut file_is_focused = vec![false; n];
     for (idx, file) in files.iter().enumerate() {
@@ -574,18 +609,10 @@ fn rank_symbols(
             personalization[idx] += 8.0;
             file_is_focused[idx] = true;
         }
-        let lower_path = file.rel_path.to_ascii_lowercase();
-        for q in &lower_queries {
-            if lower_path.contains(q.as_str()) {
-                personalization[idx] += 3.0;
-            }
-            if file
-                .defs
-                .iter()
-                .any(|d| d.name.to_ascii_lowercase().contains(q.as_str()))
-            {
-                personalization[idx] += 3.0;
-            }
+        if let Some((_, m)) = query
+            && top > 0.0
+        {
+            personalization[idx] += 6.0 * m.file(&file.rel_path) / top;
         }
     }
     let p_sum: f64 = personalization.iter().sum();
@@ -624,9 +651,11 @@ fn rank_symbols(
     }
 
     let mut out = Vec::new();
+    let mut relevance: Vec<f64> = Vec::new();
     for (file_idx, file) in files.iter().enumerate() {
         let base_rank = rank[file_idx] * 100.0;
         let focus_bonus = if file_is_focused[file_idx] { 10.0 } else { 0.0 };
+        let first = out.len();
 
         for sym in &file.defs {
             let ref_count = symbol_ref_counts
@@ -635,21 +664,7 @@ fn rank_symbols(
                 .unwrap_or(0);
             let ref_bonus = (ref_count as f64) * 2.5;
             let export_bonus = if sym.exported { 0.15 } else { 0.0 };
-            let lower_name = sym.name.to_ascii_lowercase();
-            let mut query_bonus = 0.0;
-            for q in &lower_queries {
-                if lower_name == *q {
-                    query_bonus += 9.0;
-                } else if lower_name.contains(q.as_str()) {
-                    query_bonus += 6.0;
-                }
-            }
-            let score = base_rank
-                + ref_bonus
-                + sym.kind.kind_bonus()
-                + export_bonus
-                + focus_bonus
-                + query_bonus;
+            let score = base_rank + ref_bonus + sym.kind.kind_bonus() + export_bonus + focus_bonus;
 
             out.push(Symbol {
                 name: sym.name.clone(),
@@ -660,6 +675,24 @@ fn rank_symbols(
                 score,
                 exported: sym.exported,
             });
+        }
+        if let Some((q, m)) = query {
+            let named: Vec<(&str, f64, bool)> = out[first..]
+                .iter()
+                .map(|s| {
+                    let minor = matches!(s.kind, SymbolKind::Module | SymbolKind::Impl);
+                    (s.name.as_str(), s.score, minor)
+                })
+                .collect();
+            relevance.extend(m.symbols(q, &file.rel_path, &named, top));
+        }
+    }
+
+    // A good match outranks even the most referenced symbol.
+    if top > 0.0 {
+        let strongest = out.iter().map(|s| s.score).fold(10.0, f64::max);
+        for (sym, rel) in out.iter_mut().zip(relevance) {
+            sym.score = 10.0 * (sym.score / strongest).sqrt() + rel * 25.0;
         }
     }
 

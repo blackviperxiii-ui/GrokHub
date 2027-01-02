@@ -1,10 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
 use crate::repo_map::{self, RepoMapConfig};
 
-use super::{reach, str_field, u32_field, ToolOutput};
+use super::{full_path, reach, str_field, u32_field, ToolOutput};
 
 pub const NAME: &str = "repo_map";
 
@@ -45,6 +45,7 @@ pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
         Ok(p) => p,
         Err(e) => return ToolOutput::err(e),
     };
+    let root = from_own_name(workspace, &raw_path, root);
     if !root.is_dir() {
         return ToolOutput::err(format!("path is not a directory: {}", root.display()));
     }
@@ -62,7 +63,7 @@ pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
         .unwrap_or_default();
 
     let query = str_field(args, "query");
-    let (hint_files, query_terms) = repo_map::extract_prompt_hints(&query);
+    let (hint_files, query_terms) = repo_map::query_hints(&query);
     let mut combined_focus = focus_files;
     for f in hint_files {
         if !combined_focus.contains(&f) {
@@ -89,6 +90,37 @@ pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
     }
 
     ToolOutput::ok(map.rendered)
+}
+
+/// Reads `my-app` or `my-app/src` as a path from the workspace's parent when
+/// `my-app` is the workspace's own name and no such entry exists inside it.
+fn from_own_name(workspace: &Path, raw: &str, root: PathBuf) -> PathBuf {
+    if root.exists() || full_path(raw).is_some() {
+        return root;
+    }
+    let Ok(base) = reach(workspace, ".") else {
+        return root;
+    };
+    let Ok(inside) = root.strip_prefix(&base) else {
+        return root;
+    };
+    let mut parts = inside.components();
+    match (parts.next(), base.file_name()) {
+        (Some(first), Some(own)) if first.as_os_str() == own && !base.join(own).exists() => {
+            let rest = parts.as_path();
+            let moved = if rest.as_os_str().is_empty() {
+                base
+            } else {
+                base.join(rest)
+            };
+            if moved.is_dir() {
+                moved
+            } else {
+                root
+            }
+        }
+        _ => root,
+    }
 }
 
 #[cfg(test)]
@@ -137,3 +169,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "repo_map_rank_tests.rs"]
+mod rank_tests;

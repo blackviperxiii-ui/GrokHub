@@ -3,7 +3,7 @@
   "area": "navigate",
   "finding": "B24",
   "fix": "F13",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go",
   "unix_only": true,
   "turns": [
