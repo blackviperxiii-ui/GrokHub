@@ -168,7 +168,7 @@ pub fn servers_from_document(text: &str) -> Result<BTreeMap<String, ServerDef>, 
 
 fn merge_servers(incoming: BTreeMap<String, ServerDef>) -> Result<ImportReport, String> {
     let path = config_file();
-    let mut existing = load_file_map(&path);
+    let mut existing = load_file_map(&path)?;
     let mut added = Vec::new();
     let mut skipped = Vec::new();
     for (name, def) in incoming {
@@ -186,24 +186,38 @@ fn merge_servers(incoming: BTreeMap<String, ServerDef>) -> Result<ImportReport, 
     }
     let body = json!({ "mcpServers": existing });
     let text = serde_json::to_string_pretty(&body).map_err(|err| err.to_string())?;
-    fs::write(&path, text).map_err(|err| err.to_string())?;
+    crate::atomic_write::atomic_write(&path, text.as_bytes()).map_err(|err| err.to_string())?;
     crate::mcp::invalidate();
     Ok(ImportReport { added, skipped })
 }
 
-fn load_file_map(path: &Path) -> Map<String, Value> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Map::new();
+/// The saved servers. A file that can't be read or understood is an error,
+/// so a merge never replaces what it holds.
+fn load_file_map(path: &Path) -> Result<Map<String, Value>, String> {
+    let refuse = |why: String| format!("{FILE_NAME} {why}. Fix the file, then try again.");
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(err) => return Err(refuse(format!("can't be read ({err})"))),
     };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return Map::new();
+    if text.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let value: Value =
+        serde_json::from_str(&text).map_err(|err| refuse(format!("isn't valid JSON ({err})")))?;
+    let Value::Object(mut root) = value else {
+        return Err(refuse("doesn't hold a JSON object".into()));
     };
-    value
-        .get("mcpServers")
-        .or_else(|| value.get("mcp_servers"))
-        .and_then(|item| item.as_object())
-        .cloned()
-        .unwrap_or_default()
+    let key = if root.contains_key("mcpServers") {
+        "mcpServers"
+    } else {
+        "mcp_servers"
+    };
+    match root.remove(key) {
+        Some(Value::Object(servers)) => Ok(servers),
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(_) => Err(refuse(format!("has a `{key}` that isn't an object"))),
+    }
 }
 
 fn server_to_json(def: &ServerDef) -> Option<Value> {
@@ -614,6 +628,32 @@ mod tests {
             file["mcpServers"]["wiki"]["includeTools"],
             json!(["ask", "read"])
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_import_leaves_an_unreadable_mcp_json_alone() {
+        let dir = crate::harness::test_dir("mcp-import-unreadable");
+        let _guard = crate::perm::ConfigGuard::set(&dir);
+        let path = dir.join(FILE_NAME);
+        let doc = [r#"{"mcpServers":{"new":{"command":"new-mcp"}}}"#.to_string()];
+        let broken: [&[u8]; 4] = [
+            br#"{"mcpServers":{"old":{"command":"old-mcp"},}}"#,
+            br#"[{"old":{"command":"old-mcp"}}]"#,
+            br#"{"mcpServers":["old"]}"#,
+            b"{\xff}",
+        ];
+        for bytes in broken {
+            fs::write(&path, bytes).unwrap();
+            let err = import_documents(&doc).unwrap_err();
+            assert!(err.contains("mcp.json"), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        for blank in ["", " \n", "{}", r#"{"mcpServers":null}"#] {
+            fs::write(&path, blank).unwrap();
+            assert_eq!(import_documents(&doc).unwrap().added, ["new"]);
+            assert_eq!(load_servers().keys().collect::<Vec<_>>(), ["new"]);
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

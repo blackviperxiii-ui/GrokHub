@@ -124,6 +124,8 @@ export interface DockLayout {
 /** What this platform runs (src-tauri/src/capabilities.rs). */
 export interface Capabilities {
   desktopControl: boolean;
+  /** The app runs on a computer, with or without desktop control. */
+  desktopApp?: boolean;
   pulse: boolean;
   localAi: boolean;
   tray: boolean;
@@ -1059,6 +1061,7 @@ export interface WakeWordPage {
   allowInGames: boolean;
   gameMuted: boolean;
   listeningActive: boolean;
+  available: boolean;
   defaultPhrases: string[];
   defaultStop: string[];
   privacy: string;

@@ -166,6 +166,21 @@ pub(crate) fn rpc_error(msg: &Value) -> Option<String> {
     })
 }
 
+/// The result in a reply. An error reply fails this request only, so `lost`
+/// stays as it was unless the reply says the connection itself is wrong.
+pub(crate) fn take_result(msg: &Value, lost: &mut bool) -> Result<Value, String> {
+    if let Some(err) = rpc_error(msg) {
+        *lost |= needs_reconnect(msg);
+        return Err(err);
+    }
+    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// A new handshake may settle this error reply.
+pub(crate) fn needs_reconnect(msg: &Value) -> bool {
+    msg.pointer("/error/code").and_then(Value::as_i64) == Some(UNSUPPORTED_VERSION)
+}
+
 /// The model's text for a `tools/call` result, and whether it is a tool error
 /// (`isError`). Text blocks come first; a `resource_link` becomes one line;
 /// other blocks (image, audio, embedded resource) stay a `[kind]` marker.
