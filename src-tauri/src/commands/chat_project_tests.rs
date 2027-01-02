@@ -47,6 +47,27 @@ fn attaching_binds_the_chat_and_detaching_frees_it() {
 }
 
 #[test]
+fn attaching_or_detaching_drops_a_folder_bound_mid_turn() {
+    let (config, work, bound) = (temp("live-cfg"), temp("live-work"), temp("live-bound"));
+    let state = state_at(&config);
+    let id = "chat-project-cmd-live";
+    nyx_agent::set_live_project_folder_for_test(id, &bound);
+    assert_eq!(nyx_agent::live_project_folder(id), Some(bound.clone()));
+
+    attach_folder(&state, id, &work).expect("attaches");
+    assert_eq!(nyx_agent::live_project_folder(id), None);
+
+    nyx_agent::set_live_project_folder_for_test(id, &bound);
+    let running = worker(&state, id, true);
+    assert_eq!(detach_folder(&state, id).unwrap_err(), REPLY_RUNNING);
+    assert_eq!(nyx_agent::live_project_folder(id), Some(bound));
+
+    running.mark_busy(false);
+    detach_folder(&state, id).expect("detaches");
+    assert_eq!(nyx_agent::live_project_folder(id), None);
+}
+
+#[test]
 fn a_running_reply_keeps_its_project() {
     let (config, work, other) = (temp("busy-cfg"), temp("busy-work"), temp("busy-other"));
     let state = state_at(&config);

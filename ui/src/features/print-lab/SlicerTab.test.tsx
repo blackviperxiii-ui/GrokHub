@@ -660,3 +660,182 @@ describe("AI pre-slice review in SlicerTab", () => {
   });
 });
 
+describe("SlicePlate skipped 3MF fallback", () => {
+  it("reports as-saved untouched, streams custom layouts matching loadMesh, and offers Slice as saved when unmeasurable", async () => {
+    const user = userEvent.setup();
+    const { zipSync } = await import("three/examples/jsm/libs/fflate.module.js");
+    const { disposeMesh, loadMesh } = await import("./loadMesh");
+    const { SlicePlate } = await import("./SlicePlate");
+    const { bedMatrix } = await import("./ViewportScene");
+    const { startPlate, moved, plateReducer, RESTING } = await import("./plateState");
+    const { useState } = await import("react");
+
+    const enc = (text: string) => new TextEncoder().encode(text);
+    const pngBytes = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="), (c) => c.charCodeAt(0));
+    const rels = enc('<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/model.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>');
+    const boxXml = enc(
+      '<?xml version="1.0"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">' +
+        '<resources><object id="1" type="model"><mesh><vertices>' +
+        '<vertex x="0" y="0" z="0"/><vertex x="20" y="0" z="0"/><vertex x="20" y="10" z="0"/><vertex x="0" y="10" z="0"/>' +
+        '<vertex x="0" y="0" z="8"/><vertex x="20" y="0" z="8"/><vertex x="20" y="10" z="8"/><vertex x="0" y="10" z="8"/>' +
+        '</vertices><triangles>' +
+        '<triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="3" v3="2"/>' +
+        '<triangle v1="4" v2="5" v3="6"/><triangle v1="4" v2="6" v3="7"/>' +
+        '</triangles></mesh></object></resources><build><item objectid="1"/></build></model>',
+    );
+    const normalBytes = zipSync({ "_rels/.rels": rels, "3D/model.model": boxXml, "Metadata/plate_1.png": pngBytes }).buffer as ArrayBuffer;
+    const expectedMesh = await loadMesh("3mf", normalBytes);
+
+    const patchModelSize = (data: ArrayBuffer, newSize: number) => {
+      const view = new DataView(data);
+      const decoder = new TextDecoder();
+      for (let off = 0; off < data.byteLength - 46; off++) {
+        if (view.getUint32(off, true) === 0x02014b50) {
+          const nameLen = view.getUint16(off + 28, true);
+          if (decoder.decode(new Uint8Array(data, off + 46, nameLen)) === "3D/model.model") {
+            view.setUint32(off + 24, newSize, true);
+            return;
+          }
+        }
+      }
+      throw new Error("missing model entry");
+    };
+
+    const oversizedBytes = normalBytes.slice(0);
+    patchModelSize(oversizedBytes, 129 * 1024 * 1024);
+
+    // Unmeasurable oversized 3MF (broken XML + declared size > 128 MiB).
+    const unmeasurableBytes = zipSync({
+      "_rels/.rels": rels,
+      "3D/model.model": enc("<model><broken"),
+      "Metadata/plate_1.png": pngBytes,
+    }).buffer as ArrayBuffer;
+    patchModelSize(unmeasurableBytes, 129 * 1024 * 1024);
+
+    const stl = enc("solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 10 5\nendloop\nendfacet\nendsolid t\n").buffer as ArrayBuffer;
+    const expectedStl = await loadMesh("stl", stl);
+    const volume = { machine: K2, model: "K2 Plus", min: [0, 0] as [number, number], size: [350, 350, 350] as [number, number, number] };
+
+    vi.mocked(api.printLabPreview).mockImplementation(async (name) => {
+      if (name === "big.3mf") return oversizedBytes.slice(0);
+      if (name === "unreadable.3mf") return unmeasurableBytes.slice(0);
+      return stl.slice(0);
+    });
+
+    const reports: import("./SlicePlate").PlateReport[] = [];
+    const onReport = (r: import("./SlicePlate").PlateReport) => {
+      reports.push(r);
+    };
+
+    function Harness({ initialPlate }: { initialPlate: import("./plateState").PlateState }) {
+      const [plate, setPlate] = useState(initialPlate);
+      return (
+        <SlicePlate
+          plate={plate}
+          dispatch={(action) => setPlate((p) => plateReducer(p, action))}
+          models={[{ name: "big.3mf", format: "3mf" }, { name: "part.stl", format: "stl" }]}
+          volume={volume}
+          filaments={["1. PLA", "2. PETG"]}
+          colors={["#fff", "#00f"]}
+          bands={[]}
+          onReport={onReport}
+        />
+      );
+    }
+
+    try {
+      // 1. Untouched single oversized 3MF reports as-saved with thumbnail fallback.
+      const { unmount } = render(<Harness initialPlate={startPlate("big.3mf")} />);
+      expect(await screen.findByRole("img", { name: "Preview thumbnail for big.3mf" })).toBeVisible();
+      expect(screen.getByRole("status")).toHaveTextContent("Preview skipped — slicing still works");
+      expect(reports.at(-1)).toEqual({ kind: "as-saved" });
+      unmount();
+
+      // 2. Custom moved + filament-assigned oversized 3MF streams exact bounds and reports ready.
+      reports.length = 0;
+      const customPose = moved(RESTING, 25, -10);
+      const stlPose = moved(RESTING, -40, 20);
+      const movedPlate = {
+        items: [{ id: 1, model: "big.3mf", pose: customPose, filament: 2 }],
+        selected: 1,
+        nextId: 2,
+      };
+      const expectedMatrix = bedMatrix(expectedMesh, customPose, volume);
+      const expectedStlMatrix = bedMatrix(expectedStl, stlPose, volume);
+
+      // Serve valid 3MF XML bytes while openModel throws PreviewTooLargeError so the
+      // streaming measurement path is exercised end-to-end against real XML.
+      vi.mocked(api.printLabPreview).mockImplementation(async (name) => {
+        if (name === "big.3mf") return normalBytes.slice(0);
+        if (name === "unreadable.3mf") return unmeasurableBytes.slice(0);
+        return stl.slice(0);
+      });
+      const openModelMod = await import("./openModel");
+      const realOpenModel = openModelMod.openModel;
+      const { PreviewTooLargeError } = await import("./loadMesh");
+      const openSpy = vi.spyOn(openModelMod, "openModel").mockImplementation(async (format, bytes, signal) => {
+        if (bytes.byteLength === normalBytes.byteLength && format === "3mf") {
+          throw new PreviewTooLargeError({
+            thumbnail: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            source: bytes,
+          });
+        }
+        return realOpenModel(format, bytes, signal);
+      });
+      try {
+        const customView = render(<Harness initialPlate={movedPlate} />);
+        await waitFor(() => expect(reports.at(-1)?.kind).toBe("ready"));
+        const ready = reports.at(-1) as { kind: "ready"; layout: { model: string; matrix: number[]; filament?: number }[] };
+        expect(ready.layout).toHaveLength(1);
+        expect(ready.layout[0].model).toBe("big.3mf");
+        expect(ready.layout[0].filament).toBe(2);
+        ready.layout[0].matrix.forEach((v, i) => expect(Math.abs(v - expectedMatrix[i])).toBeLessThan(1e-6));
+        customView.unmount();
+
+        // 3. Multi-model custom plate (oversized 3MF + normal STL) reports ready with both matrices.
+        reports.length = 0;
+        const multiPlate = {
+          items: [
+            { id: 1, model: "big.3mf", pose: customPose, filament: 2 },
+            { id: 2, model: "part.stl", pose: stlPose, filament: 1 },
+          ],
+          selected: 2,
+          nextId: 3,
+        };
+        const multiView = render(<Harness initialPlate={multiPlate} />);
+        await waitFor(() => expect(reports.at(-1)?.kind).toBe("ready"));
+        const multiReady = reports.at(-1) as { kind: "ready"; layout: { model: string; matrix: number[]; filament?: number }[] };
+        expect(multiReady.layout).toHaveLength(2);
+        expect(multiReady.layout[0].model).toBe("big.3mf");
+        expect(multiReady.layout[0].filament).toBe(2);
+        multiReady.layout[0].matrix.forEach((v, i) => expect(Math.abs(v - expectedMatrix[i])).toBeLessThan(1e-6));
+        expect(multiReady.layout[1].model).toBe("part.stl");
+        expect(multiReady.layout[1].filament).toBe(1);
+        multiReady.layout[1].matrix.forEach((v, i) => expect(Math.abs(v - expectedStlMatrix[i])).toBeLessThan(1e-6));
+        expect(screen.getByTestId("plate-scene")).toBeInTheDocument();
+        expect(screen.getByRole("img", { name: "Preview thumbnail for big.3mf" })).toBeVisible();
+        multiView.unmount();
+
+        // 4. Unmeasurable single-model custom plate offers inline "Slice as saved" recovery.
+        reports.length = 0;
+        const unreadablePlate = {
+          items: [{ id: 1, model: "unreadable.3mf", pose: customPose, filament: null }],
+          selected: 1,
+          nextId: 2,
+        };
+        const recoveryView = render(<Harness initialPlate={unreadablePlate} />);
+        const sliceAsSaved = await screen.findByRole("button", { name: "Slice as saved" });
+        await waitFor(() => expect(reports.at(-1)?.kind).toBe("blocked"));
+        await user.click(sliceAsSaved);
+        await waitFor(() => expect(reports.at(-1)).toEqual({ kind: "as-saved" }));
+        recoveryView.unmount();
+      } finally {
+        openSpy.mockRestore();
+      }
+    } finally {
+      disposeMesh(expectedMesh);
+      disposeMesh(expectedStl);
+    }
+  });
+});
+

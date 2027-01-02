@@ -60,6 +60,25 @@ export function writeComposerDraft(chat: string, draft: ComposerDraft): void {
   store([{ chat, ...draft }, ...load().filter((r) => r.chat !== chat)]);
 }
 
+/** Puts `lines` under the draft `chat` already has. `kept` is the page's own
+ * copy of that draft, which wins over the stored one. */
+export function appendComposerDraft(
+  chat: string,
+  lines: readonly string[],
+  untyped: readonly string[],
+  kept?: { text: string; untyped: string[] },
+): { text: string; untyped: string[] } {
+  const stored = readComposerDraft(chat);
+  const was = kept ?? stored ?? { text: "", untyped: [] };
+  const back = lines.join("\n\n");
+  const next = {
+    text: was.text.trim() ? `${was.text.trimEnd()}\n\n${back}` : back,
+    untyped: [...was.untyped, ...untyped],
+  };
+  writeComposerDraft(chat, { ...next, unsent: stored?.unsent ?? false });
+  return next;
+}
+
 export function clearComposerDrafts(chats: readonly string[]): void {
   const rows = load();
   const kept = rows.filter((r) => !chats.includes(r.chat));

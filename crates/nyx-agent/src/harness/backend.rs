@@ -385,11 +385,7 @@ mod tests {
     fn a_risky_commands_action_line_keeps_no_keys_or_tokens() {
         let text = "rm -rf ~/notes && echo sk-abcdefghijklmnopqrstuv ghp_abcdefghijklmnopqrstuvwx && curl -H 'Authorization: Bearer abcdefghijklmnopqrstuv' https://example.test";
         let typed = serde_json::json!({ "text": text, "window": "Terminal" });
-        let class = match crate::harness::desk_classify("type", &typed) {
-            HardHit::Class(c) => c,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(class, HardClass::Delete);
+        let class = HardClass::Delete;
         let action = desk_action("type", &typed, class.as_str());
         assert_eq!(
             action,

@@ -11,7 +11,7 @@ use std::path::Path;
 use nyx_core::model_registry::cost_class::{probe_class, CostClass};
 use nyx_core::model_registry::profile::{read_profiles, ModelProfile};
 use nyx_core::model_registry::store::{load_registry, save_registry};
-use nyx_core::model_registry::{ModelMeta, ModelState, Registry};
+use nyx_core::model_registry::{ModelMeta, ModelState, Registry, SourceKind};
 
 use crate::harness::append_span;
 
@@ -141,14 +141,33 @@ pub fn model_back(
 
 static RECHECK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Whether a resting model may get a check on xAI: only the plan's own pool.
+pub(super) fn checkable(reg: &Registry, id: &str) -> bool {
+    reg.get(id)
+        .is_some_and(|r| r.sources.contains(&SourceKind::XaiApi))
+        && probe_class(reg, reg.entitlement.credential, id) == CostClass::Included
+}
+
+/// One small call to `meta` on the plan sign-in. `None` when none could be
+/// sent, which says nothing about the model.
+pub fn plan_ping(config_dir: &Path, bearer: Option<&str>, meta: &ModelMeta) -> Option<bool> {
+    let bearer = bearer.map(str::trim).filter(|b| !b.is_empty())?;
+    let req = crate::harness::EgressReq::new(crate::client::RESPONSES_URL, &[]);
+    crate::harness::guard_egress(config_dir, &req)
+        .is_allow()
+        .then(|| super::sources::ping_model(config_dir, bearer, meta))
+}
+
 /// One check: if a model is back already, name it; otherwise ping the resting
 /// models the wait is on (`ping` sends one small call) until one answers.
-/// A model that answers leaves its rest and routes again.
+/// A model that answers leaves its rest and routes again. A model that can't
+/// be pinged (an API key, no sign-in, `ping` says `None`) keeps its backoff
+/// and routes again on trial once that runs out.
 pub fn recheck(
     config_dir: &Path,
     model: &str,
     now_ms: u64,
-    ping: &mut dyn FnMut(&ModelMeta) -> bool,
+    ping: &mut dyn FnMut(&ModelMeta) -> Option<bool>,
 ) -> Option<String> {
     let mut reg = load_registry(config_dir);
     let profiles = read_profiles(config_dir);
@@ -165,9 +184,13 @@ pub fn recheck(
         .collect();
     let mut ping_results = Vec::new();
     for (id, meta) in candidates {
-        let ok = ping(&meta);
+        let ok = if checkable(&reg, &id) {
+            ping(&meta)
+        } else {
+            None
+        };
         ping_results.push((id, ok));
-        if ok {
+        if ok == Some(true) {
             break;
         }
     }
@@ -175,14 +198,26 @@ pub fn recheck(
         let _lock = RECHECK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut fresh = load_registry(config_dir);
         for (id, ok) in ping_results {
-            if fresh
-                .get(&id)
-                .is_some_and(|r| r.state == ModelState::Quarantined)
-            {
-                fresh.mark_half_open(&id);
-                if let Some(ev) = fresh.half_open_result(&id, ok, now_ms) {
-                    let _ = append_span(config_dir, &super::refresh::event_span(&ev));
+            let Some(rec) = fresh
+                .models
+                .get_mut(&id)
+                .filter(|r| r.state == ModelState::Quarantined)
+            else {
+                continue;
+            };
+            let ev = match ok {
+                Some(ok) => {
+                    fresh.mark_half_open(&id);
+                    fresh.half_open_result(&id, ok, now_ms)
                 }
+                None => {
+                    // A check still queued from a plan sign-in won't run now.
+                    rec.breaker.half_open = false;
+                    fresh.start_trial(&id, now_ms)
+                }
+            };
+            if let Some(ev) = ev {
+                let _ = append_span(config_dir, &super::refresh::event_span(&ev));
             }
         }
         let _ = save_registry(config_dir, &fresh);
@@ -331,7 +366,7 @@ mod tests {
         assert_eq!(
             recheck(&dir, "grok-4.7", NOW + 10, &mut |m| {
                 pinged.push(m.id.clone());
-                false
+                Some(false)
             }),
             None
         );
@@ -340,7 +375,7 @@ mod tests {
         let mut pinged = Vec::new();
         let back = recheck(&dir, "grok-4.7", NOW + 20, &mut |m| {
             pinged.push(m.id.clone());
-            m.id == "grok-4.6"
+            Some(m.id == "grok-4.6")
         });
         assert_eq!(back.as_deref(), Some("grok-4.6"));
         assert_eq!(pinged, vec!["grok-4.7", "grok-4.6"]);
@@ -357,7 +392,7 @@ mod tests {
         assert_eq!(
             recheck(&dir, "grok-4.7", NOW + 30, &mut |_| {
                 pings += 1;
-                true
+                Some(true)
             })
             .as_deref(),
             Some("grok-4.6")
@@ -380,12 +415,68 @@ mod tests {
             added.state = ModelState::Live;
             other.models.insert("concurrent-model".into(), added);
             save_registry(&dir_clone, &other).unwrap();
-            true
+            Some(true)
         });
         assert_eq!(back.as_deref(), Some("grok-4.7"));
         let saved = load_registry(&dir);
         assert!(saved.models.contains_key("concurrent-model"));
         assert_eq!(saved.get("grok-4.7").unwrap().state, ModelState::Live);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_api_key_wait_never_pings_and_ends_when_the_rest_does() {
+        let dir = crate::harness::test_dir("route-wait-api-key");
+        let (mut reg, profiles) = fleet();
+        reg.entitlement.credential = nyx_core::model_registry::Credential::ApiKey;
+        for p in profiles.values() {
+            write_profile(&dir, &mut p.clone()).unwrap();
+        }
+        down(&mut reg, &IDS);
+        reg.models
+            .get_mut("grok-4.7")
+            .unwrap()
+            .breaker
+            .open_until_ms = NOW + 60_000;
+        save_registry(&dir, &reg).unwrap();
+        let mut pings = 0;
+        for at in [NOW + 15_000, NOW + 45_000] {
+            let back = recheck(&dir, "grok-4.7", at, &mut |_| {
+                pings += 1;
+                Some(false)
+            });
+            assert_eq!(back, None);
+            let rec = load_registry(&dir).get("grok-4.7").unwrap().clone();
+            assert_eq!((rec.state, rec.breaker.opens), (ModelState::Quarantined, 1));
+        }
+        let back = recheck(&dir, "grok-4.7", NOW + 60_000, &mut |_| {
+            pings += 1;
+            Some(false)
+        });
+        assert_eq!(back.as_deref(), Some("grok-4.7"));
+        assert_eq!(pings, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_skipped_ping_leaves_the_backoff_alone() {
+        let dir = crate::harness::test_dir("route-wait-skipped");
+        let (mut reg, _) = fleet();
+        down(&mut reg, &IDS);
+        for rec in reg.models.values_mut() {
+            rec.breaker.open_until_ms = NOW + 60_000;
+        }
+        save_registry(&dir, &reg).unwrap();
+        let mut ping = |m: &ModelMeta| plan_ping(&dir, None, m);
+        assert_eq!(recheck(&dir, "grok-4.7", NOW + 10, &mut ping), None);
+        let saved = load_registry(&dir);
+        assert!(saved.models.values().all(|r| r.breaker.opens == 1));
+        assert_eq!(
+            recheck(&dir, "grok-4.7", NOW + 60_000, &mut ping).as_deref(),
+            Some("grok-4.7")
+        );
+        let rec = load_registry(&dir).get("grok-4.7").unwrap().clone();
+        assert_eq!((rec.state, rec.breaker.half_open), (ModelState::Live, true));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use nyx_core::temporal_memory::{
-    check_text, format_time, normalize, parse_time, Aspect, Draft, FollowUp, Memory, Query, Store,
+    check_text, format_time, normalize, parse_time, Aspect, Draft, FollowUp, LocalDraft, Memory,
+    Query, Store,
 };
 use nyx_core::update_feed::{UpdateCard, UpdateStatus};
 use serde::{Deserialize, Serialize};
@@ -400,7 +401,10 @@ pub(crate) fn run(ctx: &SelfCtx<'_>, name: &str, args: &Value) -> Result<String,
                 known_at: time_arg(args, "known_at")?,
                 include_history: flag(args, "include_history")?,
             };
-            let memories = store.query(&query, now)?;
+            let mut memories = store.query(&query, now)?;
+            if !memories.is_empty() {
+                Hidden::read(ctx.config_dir, &store, now).retain(&mut memories);
+            }
             let mut out: Vec<Value> = memories.iter().take(20).map(memory_json).collect();
             let legacy = legacy_entries(ctx.config_dir);
             let q = query.text.to_lowercase();
@@ -446,7 +450,10 @@ pub(crate) fn run(ctx: &SelfCtx<'_>, name: &str, args: &Value) -> Result<String,
             }
             "list" => {
                 let followups = store.followups(false)?;
-                let drafts = store.local_drafts()?;
+                let mut drafts = store.local_drafts()?;
+                if !drafts.is_empty() {
+                    Hidden::read(ctx.config_dir, &store, now).retain_drafts(&mut drafts);
+                }
                 let body = render(json!({
                     "follow_ups": followups.iter().map(|f| followup_json(f, now)).collect::<Vec<_>>(),
                     "local_drafts": drafts.iter().map(|d| json!({
@@ -576,6 +583,14 @@ fn legacy_entries(dir: &Path) -> Vec<Legacy> {
     for (i, path) in legacy_files(dir).iter().enumerate() {
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
             if let Ok(text) = std::fs::read_to_string(path) {
+                // The generated USER.md only displays the cards above and may
+                // still list one that was forgotten or paused since.
+                if i == 1
+                    && text.starts_with(nyx_core::amr::USER_MD_HEAD)
+                    && dir.join("amr").is_dir()
+                {
+                    continue;
+                }
                 for line in text.lines() {
                     let content = legacy_line(line);
                     if !content.is_empty() && !content.starts_with('#') {
@@ -1169,6 +1184,266 @@ pub fn wipe(dir: &Path) -> Result<usize, String> {
         .wipe_with_pending(&previous, &pending)
 }
 
+/// The topic a Personal card's copy is stored under.
+fn card_topic(node: &nyx_core::amr::Node) -> Option<String> {
+    nyx_core::amr::node_slot_key(node).map(|key| normalize(&format!("user:{key}")))
+}
+
+/// The texts and topics that tie temporal memories to Personal cards.
+#[derive(Default)]
+struct CardKeys {
+    texts: BTreeSet<String>,
+    topics: BTreeSet<String>,
+}
+
+impl CardKeys {
+    fn of(nodes: &[nyx_core::amr::Node]) -> Self {
+        let mut keys = Self::default();
+        for node in nodes {
+            let text = normalize(&node.body);
+            if !text.is_empty() {
+                keys.texts.insert(text);
+            }
+            keys.topics.extend(card_topic(node));
+        }
+        keys
+    }
+
+    fn matches(&self, m: &Memory) -> bool {
+        self.texts.contains(&normalize(&m.content))
+            || (!m.topic.is_empty() && self.topics.contains(&m.topic))
+    }
+}
+
+/// Memories whose Personal card is forgotten, paused or edited away. Read
+/// from the cards each time, so Undo and resume bring them back.
+#[derive(Default)]
+struct Hidden {
+    keys: CardKeys,
+    ids: BTreeSet<String>,
+    /// The words of every hidden memory, for copies inside longer text.
+    quoted: BTreeSet<String>,
+}
+
+impl Hidden {
+    fn read(dir: &Path, store: &Store<'_>, now: i64) -> Self {
+        if !dir.join("amr").is_dir() {
+            return Self::default();
+        }
+        let (aside, in_use) = crate::memory::amr_store_at(dir).cards_set_aside();
+        if aside.is_empty() {
+            return Self::default();
+        }
+        let mut keys = CardKeys::of(&aside);
+        let kept = CardKeys::of(&in_use);
+        keys.texts.retain(|t| !kept.texts.contains(t));
+        keys.topics.retain(|t| !kept.topics.contains(t));
+        let mut hidden = Self {
+            quoted: keys.texts.clone(),
+            keys,
+            ..Self::default()
+        };
+        let history = Query {
+            include_history: true,
+            ..Query::default()
+        };
+        for m in store.query(&history, now).unwrap_or_default() {
+            if !m.derived && hidden.keys.matches(&m) {
+                hidden.quoted.insert(normalize(&m.content));
+                hidden.ids.insert(m.id);
+            }
+        }
+        hidden
+    }
+
+    fn quotes(&self, text: &str) -> bool {
+        if self.quoted.is_empty() {
+            return false;
+        }
+        let text = normalize(text);
+        self.quoted.iter().any(|q| text.contains(q.as_str()))
+    }
+
+    fn hides(&self, m: &Memory) -> bool {
+        if m.derived {
+            return self.quotes(&m.content);
+        }
+        self.ids.contains(&m.id)
+    }
+
+    fn retain(&self, memories: &mut Vec<Memory>) {
+        memories.retain(|m| !self.hides(m));
+    }
+
+    fn retain_drafts(&self, drafts: &mut Vec<LocalDraft>) {
+        drafts.retain(|d| !self.ids.contains(&d.target) && !self.quotes(&d.content));
+    }
+}
+
+/// Give the temporal copy of an edited Personal card the user's new words.
+/// `old` is the card before the edit. Returns how many memories changed.
+pub fn edit_card(
+    dir: &Path,
+    old: &nyx_core::amr::Node,
+    text: &str,
+    now: u64,
+) -> Result<usize, String> {
+    let vault = LearnedVault::new(dir);
+    let store = Store::at(dir).with_sealer(&vault);
+    if !store.exists() || normalize(&old.body) == normalize(text) {
+        return Ok(0);
+    }
+    let now = now as i64;
+    let keys = CardKeys::of(std::slice::from_ref(old));
+    let current = store.query(&Query::default(), now)?;
+    let mut changed = 0;
+    for m in current.iter().filter(|m| !m.derived && keys.matches(m)) {
+        let mut draft = Draft::new(text, m.sources());
+        draft.explicit = true;
+        draft.aspect = Some(m.aspect_type);
+        draft.private_sensitive = m.is_private_sensitive();
+        draft.topic = card_topic(old).or_else(|| (!m.topic.is_empty()).then(|| m.topic.clone()));
+        draft.replaces = Some(m.id.clone());
+        if m.temporary {
+            draft.valid_to = m.valid_to;
+        }
+        match store.remember(draft, now) {
+            Ok(Some(_)) => changed += 1,
+            Ok(None) => {}
+            // Words this store refuses stay on the card alone; the old copy
+            // is hidden because the edit replaced its card.
+            Err(e) if e.starts_with("nothing was saved") || e.starts_with("memory text") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(changed)
+}
+
+/// Current memories matching `query` (all of them when it is empty), as
+/// `(text, saved at)`, for `/recall` and the Personal export.
+pub fn saved_facts(dir: &Path, query: &str, now: u64) -> Result<Vec<(String, String)>, String> {
+    let vault = LearnedVault::new(dir);
+    let store = Store::at(dir).with_sealer(&vault);
+    if !store.exists() {
+        return Ok(Vec::new());
+    }
+    let now = now as i64;
+    let mut memories = store.query(
+        &Query {
+            text: query.to_string(),
+            ..Query::default()
+        },
+        now,
+    )?;
+    memories.retain(|m| !m.derived);
+    if !memories.is_empty() {
+        Hidden::read(dir, &store, now).retain(&mut memories);
+    }
+    Ok(memories
+        .into_iter()
+        .map(|m| (m.content, format_time(m.recorded_at)))
+        .collect())
+}
+
+/// Memories `/forget <topic>` removes: those that mention the topic, past
+/// ones too, and the copies of the cards in `cards` that go with them.
+fn topic_matches(
+    store: &Store<'_>,
+    topic: &str,
+    cards: &[nyx_core::amr::Node],
+) -> Result<Vec<Memory>, String> {
+    if topic.trim().is_empty() || !store.exists() {
+        return Ok(Vec::new());
+    }
+    let keys = CardKeys::of(cards);
+    let history = store.query(
+        &Query {
+            include_history: true,
+            ..Query::default()
+        },
+        nyx_core::now_ms() as i64,
+    )?;
+    let mut seen = BTreeSet::new();
+    Ok(history
+        .into_iter()
+        .filter(|m| !m.derived && m.recorded_to.is_none())
+        .filter(|m| {
+            keys.matches(m)
+                || m.content
+                    .lines()
+                    .any(|l| nyx_core::redact::mentions_topic(l, topic))
+        })
+        .filter(|m| seen.insert(normalize(&m.content)))
+        .collect())
+}
+
+/// The texts [`forget_topic`] would remove, without changing anything.
+pub fn facts_about(
+    dir: &Path,
+    topic: &str,
+    cards: &[nyx_core::amr::Node],
+) -> Result<Vec<String>, String> {
+    let vault = LearnedVault::new(dir);
+    let store = Store::at(dir).with_sealer(&vault);
+    Ok(topic_matches(&store, topic, cards)?
+        .into_iter()
+        .map(|m| m.content)
+        .collect())
+}
+
+/// Delete the memories [`facts_about`] lists. Returns how many went.
+pub fn forget_topic(
+    dir: &Path,
+    topic: &str,
+    cards: &[nyx_core::amr::Node],
+) -> Result<usize, String> {
+    let vault = LearnedVault::new(dir);
+    let store = Store::at(dir).with_sealer(&vault);
+    let mut gone = 0;
+    for m in topic_matches(&store, topic, cards)? {
+        if !store.forget(&m.id)?.removed.is_empty() {
+            gone += 1;
+        }
+    }
+    Ok(gone)
+}
+
+/// Drop the turns a wipe or a forget covered, so no reflection reads them
+/// again. `chats` holds each session id with its exchanges.
+pub(crate) fn drop_forgotten_turns(
+    dir: &Path,
+    chats: &mut [(&str, &mut Vec<Exchange>)],
+) -> Result<(), String> {
+    let store = Store::at(dir);
+    if !store.exists() {
+        return Ok(());
+    }
+    let wiped = !store.wipe_generation()?.is_empty();
+    let mut sources = Vec::new();
+    for (session, exchanges) in chats.iter() {
+        if wiped {
+            let messages: Vec<(u32, &str)> = exchanges
+                .iter()
+                .map(|ex| (ex.turn, ex.user.as_str()))
+                .collect();
+            store.resolve_pending_wipe(session, &messages)?;
+        }
+        sources.extend(
+            exchanges
+                .iter()
+                .map(|ex| format!("chat:{session}#{}", ex.turn)),
+        );
+    }
+    let forgotten = store.forgotten_sources(&sources)?;
+    if forgotten.is_empty() {
+        return Ok(());
+    }
+    for (session, exchanges) in chats.iter_mut() {
+        exchanges.retain(|ex| !forgotten.contains(&format!("chat:{session}#{}", ex.turn)));
+    }
+    Ok(())
+}
+
 /// Remove forgotten content from a reflection before any legacy store sees it.
 pub(crate) fn filter_forgotten(
     dir: &Path,
@@ -1230,6 +1505,14 @@ pub(crate) fn injection(user_text: &str) -> Vec<String> {
             now,
         )
         .unwrap_or_default();
+    let mut drafts = store.local_drafts().unwrap_or_default();
+    let hidden = if all.is_empty() && drafts.is_empty() {
+        Hidden::default()
+    } else {
+        Hidden::read(&dir, &store, now)
+    };
+    hidden.retain_drafts(&mut drafts);
+    let privacy_ok = |m: &Memory| privacy_ok(m) && !hidden.hides(m);
     let mut chosen: Vec<&Memory> = matching
         .iter()
         .filter(|m| !m.derived && privacy_ok(m))
@@ -1255,7 +1538,7 @@ pub(crate) fn injection(user_text: &str) -> Vec<String> {
         };
         push(format!("Memory [{}]{}: {}", m.id, bounds, m.content));
     }
-    for d in store.local_drafts().unwrap_or_default().into_iter().take(2) {
+    for d in drafts.into_iter().take(2) {
         if text_privacy_ok(&d.content) {
             push(format!(
                 "Local draft (not sent): {}",

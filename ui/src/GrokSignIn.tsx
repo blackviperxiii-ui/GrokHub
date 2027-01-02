@@ -236,7 +236,7 @@ export function GrokSignIn({
   return (
     <div className="grok-sign-in" role="region" aria-label={f.title}>
       <h2>{f.title}</h2>
-      {signedIn ? (
+      {signedIn && !signedIn.expired ? (
         <>
           <p>Signed in as {signedInAs(signedIn)}.</p>
           {billingNote ? <p className="home-muted">{billingNote}</p> : null}
@@ -292,6 +292,18 @@ export function GrokSignIn({
               ? "Still waiting. Couldn't reach x.ai just now, trying again."
               : "Waiting for you to approve it on x.ai…"}
           </p>
+        </>
+      ) : signedIn ? (
+        <>
+          <p>Your Grok sign-in for {signedInAs(signedIn)} ended.</p>
+          <div className="card-buttons">
+            <button type="button" disabled={busy} onClick={() => void start()}>
+              Sign in again
+            </button>
+            <button type="button" className="quiet" onClick={() => void signOut()}>
+              Sign out
+            </button>
+          </div>
         </>
       ) : (
         <>

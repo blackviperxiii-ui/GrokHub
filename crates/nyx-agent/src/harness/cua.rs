@@ -862,6 +862,7 @@ impl<C: CuaChild> CuaProxy<C> {
                     }
                     Ok(manifest)
                         if crate::harness::is_typed_delete_tool(&desk_tool)
+                            && manifest.class == crate::harness::HardClass::Delete.as_str()
                             && manifest.strategy
                                 == crate::harness::BackupStrategy::FileSnapshot =>
                     {

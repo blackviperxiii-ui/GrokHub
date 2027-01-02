@@ -1,0 +1,6 @@
+- Chat: steering a reply no longer repeats the text written before the steer.
+- Chat: Regenerate reruns the message that reply answered, and Regenerate, `/retry` and Send now keep the latest message's files.
+- Chat: opening a chat from Journal, Resume or a Pulse card shows its earlier messages.
+- Chat: follow-ups queued behind a background reply that was stopped or failed wait in that chat's message box.
+- Running now, Objectives and Home follow the chat open in Chat.
+- The command palette finds and opens saved chats.

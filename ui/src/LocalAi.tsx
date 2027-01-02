@@ -289,6 +289,35 @@ export function LocalAi({
     if (!edited) return show(next);
     keepForm(next);
   });
+
+  /** Saves a crash-card fix and loads the model again with it. */
+  function reloadWith(next: LocalAiConfig, said = "") {
+    return runAction("crashFix", async () => {
+      setNote(null);
+      try {
+        const after = await saveLocalAi(next, true);
+        show(after);
+        if (after.loadError) {
+          fail(after.loadError);
+          return;
+        }
+        const result = after.running.loaded ? "The model is loaded." : "The model loads with the next reply.";
+        tell(said ? `${said} ${result}` : result);
+      } catch (err) {
+        fail(cleanBlockedText(err));
+      }
+    });
+  }
+  /** The crash-card action waiting for an engine download to end. */
+  const afterEngine = useRef<"switchToVulkan" | "updateEngine" | null>(null);
+  const engineEnded = useEffectEvent((next: LocalAiView, installed: boolean) => {
+    const waited = afterEngine.current;
+    afterEngine.current = null;
+    if (!waited || !installed) return;
+    // A cancelled download leaves the old engine, and this action, in place.
+    if (waited === "switchToVulkan" && next.crashAdvice?.actions.some((a) => a.kind === waited)) return;
+    void reloadWith(next.config);
+  });
   const checkedEngineOnOpen = useRef(false);
   useEffect(() => {
     let active = true;
@@ -339,8 +368,15 @@ export function LocalAi({
       if (event.message) {
         setNote({ text: event.message, error: event.error !== null, scope: "engine" });
       }
-      if (event.state === "ready" || event.state === "missing") {
-        void getLocalAi().then((next) => refresh(next)).catch(() => undefined);
+      // A background upgrade reports progress as "ready" too; only the end has none.
+      if ((event.state === "ready" || event.state === "missing") && !event.progress) {
+        const installed = event.state === "ready" && !event.error;
+        void getLocalAi().then((next) => {
+          refresh(next);
+          engineEnded(next, installed);
+        }).catch(() => {
+          afterEngine.current = null;
+        });
       }
     }).then((unlisten) => {
       if (dropped) unlisten();
@@ -422,6 +458,8 @@ export function LocalAi({
   }
 
   const config = draft;
+  /** Only the selector and Dynamic change the pin, so the form never holds it. */
+  const pinned = view.config.preferredModel || "";
   const manual = config.manual;
   const set = (over: Partial<LocalAiConfig>) => setDraft({ ...config, ...over });
   const setManual = (over: Partial<LocalManual>) =>
@@ -465,6 +503,7 @@ export function LocalAi({
       show(
         await saveLocalAi({
           ...config,
+          preferredModel: pinned,
           manual: {
             ...manual,
             ngl: numberOrNull(nglText, true),
@@ -543,7 +582,12 @@ export function LocalAi({
   function keepLoaded(on: boolean) {
     return runAction("keepLoaded", async () => {
       try {
-        setView(await setLocalKeepLoaded(on));
+        const next = await setLocalKeepLoaded(on);
+        setView(next);
+        if (next.running.keptLoaded !== on) {
+          fail("Keep loaded didn't change.", "running");
+          return;
+        }
         tell(on ? "Model will stay loaded." : "Model can unload when idle.", "running");
       } catch (err) {
         fail(cleanBlockedText(err), "running");
@@ -615,47 +659,24 @@ export function LocalAi({
   }
 
   function handleCrashAction(kind: CrashActionKind) {
+    const cur = viewRef.current?.config ?? config;
+    const fix = (over: Partial<LocalManual>, said: string) =>
+      void reloadWith({ ...cur, manual: { ...cur.manual, ...over } }, said);
     switch (kind) {
       case "lowerContext":
         if (view?.memoryFix) {
           void fixMemory("lowerContext");
         } else {
-          const cur = viewRef.current?.config;
-          if (!cur) return;
           const nextCtx = Math.max(4096, Math.floor((cur.manual.ctx ?? 16384) / 2));
-          void runAction("crashFix", async () => {
-            try {
-              const next = await saveLocalAi({
-                ...cur,
-                manual: { ...cur.manual, ctx: nextCtx },
-              });
-              show(next);
-              tell(`Context lowered to ${nextCtx}.`);
-            } catch (err) {
-              fail(cleanBlockedText(err));
-            }
-          });
+          fix({ ctx: nextCtx }, `Context lowered to ${nextCtx}.`);
         }
         break;
       case "moreExpertsInRam":
         if (view?.memoryFix) {
           void fixMemory("moreExpertsInRam");
         } else {
-          const cur = viewRef.current?.config;
-          if (!cur) return;
           const nextMoe = (cur.manual.nCpuMoe ?? 0) + 4;
-          void runAction("crashFix", async () => {
-            try {
-              const next = await saveLocalAi({
-                ...cur,
-                manual: { ...cur.manual, nCpuMoe: nextMoe },
-              });
-              show(next);
-              tell(`Moved ${nextMoe} MoE layers to RAM.`);
-            } catch (err) {
-              fail(cleanBlockedText(err));
-            }
-          });
+          fix({ nCpuMoe: nextMoe }, `Moved ${nextMoe} MoE layers to RAM.`);
         }
         break;
       case "switchSmallerModel":
@@ -666,34 +687,14 @@ export function LocalAi({
         }
         break;
       case "switchToVulkan":
-        void getEngine();
-        break;
       case "updateEngine":
-        void updateEngine();
+        void updateEngine(kind);
         break;
-      case "runOnCpu": {
-        const cur = viewRef.current?.config;
-        if (!cur) return;
-        void runAction("crashFix", async () => {
-          try {
-            const next = await saveLocalAi({
-              ...cur,
-              manual: { ...cur.manual, ngl: 0 },
-            });
-            show(next);
-            tell("Switched to CPU mode (GPU layers set to 0).");
-          } catch (err) {
-            fail(cleanBlockedText(err));
-          }
-        });
+      case "runOnCpu":
+        fix({ ngl: 0 }, "Switched to CPU mode (GPU layers set to 0).");
         break;
-      }
       case "retryStart":
-        if (viewRef.current?.config.preferredModel) {
-          void pickModel(viewRef.current.config.preferredModel);
-        } else {
-          void rescan();
-        }
+        void reloadWith(cur);
         break;
       case "rescanHardware":
         void rescan();
@@ -701,6 +702,10 @@ export function LocalAi({
       case "backToAuto":
         void pickModel("");
         break;
+      default: {
+        const unhandled: never = kind;
+        return unhandled;
+      }
     }
   }
 
@@ -748,14 +753,26 @@ export function LocalAi({
     });
   }
 
-  /** Get engine for the crash card: never cancels a download, and says when there is nothing newer. */
-  function updateEngine() {
+  /**
+   * Get engine for the crash card: never cancels a download, reloads the model
+   * once installed, and says when there is nothing newer.
+   */
+  function updateEngine(kind: "switchToVulkan" | "updateEngine") {
     return runAction("engine", async () => {
       try {
-        const started = await startLocalEngineDownload();
+        // Set first: a download can end before this call returns.
+        afterEngine.current = kind;
+        const started = await (kind === "switchToVulkan"
+          ? startLocalEngineDownload(true)
+          : startLocalEngineDownload());
         setEngine(started);
-        if (started.state === "ready" && !started.progress) tell("The engine is already up to date.");
+        if (!started.progress) {
+          afterEngine.current = null;
+          if (started.state === "ready") tell("The engine is already up to date.");
+          else fail(started.error || started.hint);
+        }
       } catch (err) {
+        afterEngine.current = null;
         fail(cleanBlockedText(err));
       }
     });
@@ -925,15 +942,18 @@ export function LocalAi({
             </div>
             {(view.localUse.on || view.running.loaded) && <LocalMetricsPanel />}
             <div className="local-running-actions">
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => void keepLoaded(!view.running.keptLoaded)}
-                disabled={!view.localUse.on || Boolean(pendingActions.keepLoaded)}
-                aria-busy={Boolean(pendingActions.keepLoaded)}
-              >
-                {view.running.keptLoaded ? "Let it unload" : "Keep loaded"}
-              </button>
+              {/* A picked model always stays loaded. */}
+              {!pinned && (
+                <button
+                  type="button"
+                  className="quiet"
+                  onClick={() => void keepLoaded(!view.running.keptLoaded)}
+                  disabled={!view.localUse.on || Boolean(pendingActions.keepLoaded)}
+                  aria-busy={Boolean(pendingActions.keepLoaded)}
+                >
+                  {view.running.keptLoaded ? "Let it unload" : "Keep loaded"}
+                </button>
+              )}
               <button
                 type="button"
                 className="quiet"
@@ -985,15 +1005,15 @@ export function LocalAi({
               Local model
               <select
                 aria-label="Local model"
-                value={pendingPreferred ?? (config.preferredModel || "")}
-                disabled={(!view.localUse.on && !config.preferredModel) || switchingStep !== null}
+                value={pendingPreferred ?? pinned}
+                disabled={(!view.localUse.on && !pinned) || switchingStep !== null}
                 onChange={(e) => void pickModel(e.target.value)}
               >
                 <option value="">Auto</option>
-                {config.preferredModel &&
-                  !view.modelChoices.some((c) => c.id === config.preferredModel) && (
-                    <option value={config.preferredModel}>
-                      {view.forcedLabel || config.preferredModel}
+                {pinned &&
+                  !view.modelChoices.some((c) => c.id === pinned) && (
+                    <option value={pinned}>
+                      {view.forcedLabel || pinned}
                     </option>
                   )}
                 {view.modelChoices.map((choice) => (

@@ -1,5 +1,5 @@
-//! Headless coding-task hand-off for `nyx-hub code-task` and the authenticated
-//! loopback `/remote/v1/code-task` endpoint.
+//! Headless coding-task hand-off. `nyx-hub code-task` is withdrawn until a
+//! real executor exists; [`run`] refuses every request.
 //!
 //! Creates a fresh session bound to a repo path (optionally on a new git
 //! branch), runs the spec through the planner/executor + verify loop, and
@@ -16,6 +16,9 @@ use crate::route::planner_executor::{
 };
 use crate::work_order::{self, WorkOrder};
 use crate::Usage;
+
+/// What every `code-task` request gets until a real executor exists.
+pub const WITHDRAWN: &str = "code-task is unavailable: it has no executor yet, so nothing was run or changed. Attach the project in Chat instead.";
 
 const PROTECTED: &[&str] = &["main", "beta", "master"];
 
@@ -118,9 +121,7 @@ pub fn parse_cli(args: &[String]) -> Result<CodeTaskRequest, CodeTaskError> {
 }
 
 pub fn help() -> &'static str {
-    "nyx-hub code-task --repo <path> --branch <name> --spec <file> [--local-only] [--json]\n\
-     Bind a fresh session to <path>, create <branch> (never main/beta), run the\n\
-     coding loop + edit_verify, and print a JSON result."
+    WITHDRAWN
 }
 
 fn refuse_protected(branch: &str) -> Result<(), CodeTaskError> {
@@ -259,30 +260,6 @@ fn run_verify_command(repo: &Path, command: &str) -> VerifyOutcome {
     }
 }
 
-/// Apply a deterministic local fixture executor: write placeholder content into
-/// each `target.writes` path (creating parents) so verify can pass on temp repos.
-fn fixture_execute(repo: &Path, order: &WorkOrder) -> Result<(), CodeTaskError> {
-    for rel in &order.target.writes {
-        let path = repo.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| CodeTaskError {
-                message: format!("mkdir {}: {e}", parent.display()),
-            })?;
-        }
-        if !path.exists() {
-            let body = format!(
-                "// nyx code-task: {}\n// goal: {}\n",
-                order.title_line(),
-                order.goal.trim()
-            );
-            std::fs::write(&path, body).map_err(|e| CodeTaskError {
-                message: format!("write {}: {e}", path.display()),
-            })?;
-        }
-    }
-    Ok(())
-}
-
 fn commit_changes(repo: &Path, message: &str) -> Result<Vec<String>, CodeTaskError> {
     let files = changed_files(repo)?;
     if files.is_empty() {
@@ -301,12 +278,25 @@ fn commit_changes(repo: &Path, message: &str) -> Result<Vec<String>, CodeTaskErr
     }
 }
 
-/// Run a coding task with the hybrid planner/executor policy. The planner
-/// lane follows cached [`OnlineAvailability`]; the executor always runs locally.
+/// Refuses before touching the repo: there is no real executor to run it.
 pub fn run(
+    _req: &CodeTaskRequest,
+    _config_dir: &Path,
+    _avail: Option<&OnlineAvailability>,
+) -> Result<CodeTaskResult, CodeTaskError> {
+    Err(CodeTaskError {
+        message: WITHDRAWN.into(),
+    })
+}
+
+/// Run a coding task with the hybrid planner/executor policy and `execute`
+/// doing the work in the repo. The planner lane follows cached
+/// [`OnlineAvailability`]; the executor always runs locally.
+pub fn run_with(
     req: &CodeTaskRequest,
     config_dir: &Path,
     avail: Option<&OnlineAvailability>,
+    mut execute: impl FnMut(&Path, &WorkOrder) -> Result<(), CodeTaskError>,
 ) -> Result<CodeTaskResult, CodeTaskError> {
     refuse_protected(&req.branch)?;
     let repo = req
@@ -396,7 +386,7 @@ pub fn run(
         {
             let repo = repo_exec;
             move |wo, strike| {
-                fixture_execute(&repo, wo).map_err(|e| e.message)?;
+                execute(&repo, wo).map_err(|e| e.message)?;
                 Ok(planner_executor::ExecutorCall {
                     model: "local-executor".into(),
                     usage: Usage::default(),
@@ -463,52 +453,9 @@ pub fn run(
 }
 
 /// CLI entry used by `nyx-hub code-task`.
-pub fn run_cli(args: &[String], config_dir: &Path) -> i32 {
-    let req = match parse_cli(args) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("{e}");
-            return if e.message.starts_with("nyx-hub code-task") {
-                0
-            } else {
-                2
-            };
-        }
-    };
-    match run(&req, config_dir, None) {
-        Ok(result) => {
-            if req.json {
-                match serde_json::to_string_pretty(&result) {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("json encode failed: {e}");
-                        return 1;
-                    }
-                }
-            } else {
-                println!(
-                    "status={} branch={} verify_passed={} files={}",
-                    result.status,
-                    result.branch,
-                    result.verify_passed,
-                    result.changed_files.len()
-                );
-                if let Some(pill) = &result.route_pill {
-                    println!("{pill}");
-                }
-                println!("{}", result.summary);
-            }
-            if result.verify_passed {
-                0
-            } else {
-                1
-            }
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
+pub fn run_cli(_args: &[String], _config_dir: &Path) -> i32 {
+    eprintln!("{WITHDRAWN}");
+    1
 }
 
 #[cfg(test)]
@@ -518,6 +465,29 @@ mod tests {
     use crate::route::online_availability::{
         HealthStatus, OnlineAvailability, ProviderAvailability, ProviderTier,
     };
+
+    /// Stands in for an executor: writes each `target.writes` path.
+    fn fixture_execute(repo: &Path, order: &WorkOrder) -> Result<(), CodeTaskError> {
+        for rel in &order.target.writes {
+            let path = repo.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| CodeTaskError {
+                    message: format!("mkdir {}: {e}", parent.display()),
+                })?;
+            }
+            if !path.exists() {
+                let body = format!(
+                    "// nyx code-task: {}\n// goal: {}\n",
+                    order.title_line(),
+                    order.goal.trim()
+                );
+                std::fs::write(&path, body).map_err(|e| CodeTaskError {
+                    message: format!("write {}: {e}", path.display()),
+                })?;
+            }
+        }
+        Ok(())
+    }
 
     fn temp_git(tag: &str) -> PathBuf {
         let dir = crate::harness::test_dir(&format!("code-task-{tag}"));
@@ -590,7 +560,14 @@ mod tests {
             local_only: true,
             json: true,
         };
-        let result = run(&req, &config, None).expect("code-task");
+        let refused = run(&req, &config, None).unwrap_err();
+        assert_eq!(refused.message, WITHDRAWN);
+        assert_eq!(
+            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+            "develop"
+        );
+        assert!(!repo.join("src").exists());
+        let result = run_with(&req, &config, None, fixture_execute).expect("code-task");
         assert_eq!(result.status, "ok");
         assert_eq!(result.branch, "feat/test");
         assert!(result.verify_passed);
@@ -636,7 +613,8 @@ mod tests {
             local_only: false,
             json: true,
         };
-        let result = run(&req, &config, Some(&avail)).expect("offline code-task");
+        let result =
+            run_with(&req, &config, Some(&avail), fixture_execute).expect("offline code-task");
         assert!(result.verify_passed);
         assert_eq!(result.planner_lane.as_deref(), Some("Local"));
         assert!(result

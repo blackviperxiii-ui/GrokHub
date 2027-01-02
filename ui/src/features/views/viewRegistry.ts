@@ -34,6 +34,11 @@ interface ViewSpec {
 const always = () => true;
 const desktopOnly = (caps: Capabilities) => !caps.remote;
 
+/** The app on a computer, which keeps Halt and the browser setting even
+ * where it has no desktop control (macOS without the Cua driver). */
+export const isDesktopApp = (caps: Capabilities) =>
+  Boolean((caps.desktopApp || caps.desktopControl) && !caps.remote);
+
 // Ordered in `pageViews(caps)` order: primary tabs plus `objectives` after
 // `home`, and `updates` right before `settings`.
 const VIEW_SPECS = {

@@ -1,8 +1,8 @@
 // Shared palette/rail shell types, sources, shortcut list, and rail navigation
 // helpers, kept separate from match-sorter / settingsSearchIndex so the lazy
 // Palette chunk stays off the startup critical path.
-import { slashHits, type Capabilities, type QuickChip } from "../../api";
-import { pageViews, type View } from "../views/viewRegistry";
+import { listChats, searchChats, slashHits, type Capabilities, type ChatRow, type QuickChip } from "../../api";
+import { isDesktopApp, pageViews, type View } from "../views/viewRegistry";
 import { RAIL_SECTIONS, type RailPrefs, type RailSectionDef, type RailSectionId } from "../../railPrefs";
 import type { Section } from "../../sections";
 import { keyLabel } from "./keyLabel";
@@ -48,7 +48,7 @@ export const COMMANDS: readonly Command[] = [
     label: "Halt",
     keys: "Ctrl+Alt+H",
     literalKeys: true,
-    shows: (caps) => caps.desktopControl && !caps.remote,
+    shows: isDesktopApp,
   },
   // The web app signs in on the computer, so it has no Sign in row.
   {
@@ -85,8 +85,21 @@ export interface SlashHit {
 /** Slash commands that start with the typed `/` text. */
 export type SlashSource = (query: string) => Promise<SlashHit[]>;
 
-/** Until the shell keeps a chat history, no chat rows. */
+/** No chat rows: the web app has no chat history. */
 export const NO_CHATS: ChatSource = () => Promise.resolve([]);
+
+/** The desktop's saved chats, newest first: recent ones for an empty query,
+ * else those whose title holds it. */
+export const SAVED_CHATS: ChatSource = async (query) => {
+  const q = query.trim();
+  const rows: ChatRow[] = (await (q ? searchChats(q) : listChats())) ?? [];
+  const needle = q.toLowerCase();
+  // Search also matches what was said, and the palette shows title matches only.
+  return rows
+    .filter((row) => row.title.toLowerCase().includes(needle))
+    .sort((a, b) => b.updated - a.updated)
+    .map(({ id, title }) => ({ id, title }));
+};
 
 /** No slash rows. */
 export const NO_SLASH: SlashSource = () => Promise.resolve([]);
