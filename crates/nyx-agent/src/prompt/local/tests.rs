@@ -1385,7 +1385,7 @@ fn every_catalog_family_replays_its_fixture() {
         if constrained {
             assert_eq!(
                 step["content"],
-                r#"{"calls":[{"name":"edit_file","arguments":{"content":"x","line":1,"path":"a.rs"}}]}"#,
+                r#"{"calls":[{"name":"edit_file","arguments":{"path":"a.rs","content":"x","line":1}}]}"#,
                 "{key}"
             );
         }
@@ -1545,6 +1545,17 @@ fn constrained_calls_follow_the_recorded_standing() {
     assert_eq!(schema["properties"]["calls"]["minItems"], 1);
     let raw = raw_completion(&body, &mut prepared).unwrap();
     assert_eq!(&raw["json_schema"], schema);
+    let mut optional = json!({"messages": history(), "tools": tools()});
+    prepare_shaped(&mut optional, &caps, info(), &shape).unwrap();
+    for sent in [&body, &raw, &optional] {
+        let wire = serde_json::to_string(&crate::local_harness::grammar::NameFirst(sent)).unwrap();
+        assert!(
+            wire.contains(r#""properties":{"name":{"#)
+                && !wire.contains(r#""properties":{"arguments":"#),
+            "{wire}"
+        );
+        assert_eq!(&serde_json::from_str::<Value>(&wire).unwrap(), sent);
+    }
     let mut turn = TurnOutput {
         text: r#"{"reply":"Done."}"#.into(),
         ..TurnOutput::default()

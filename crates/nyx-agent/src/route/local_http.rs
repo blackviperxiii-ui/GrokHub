@@ -874,7 +874,11 @@ impl HttpLocalRuntime {
         watchdog: &CallWatchdog,
     ) -> Result<Result<nyx_core::http::Response, StatusBody>, String> {
         self.refuse_drafted(body)?;
-        let raw = match local_prompt_state() {
+        let state = local_prompt_state();
+        let name_first = state
+            .as_ref()
+            .is_some_and(|s| s.prepared.mode == lp::Mode::Constrained);
+        let raw = match state {
             Some(mut state) if state.prepared.raw => {
                 let raw = crate::prompt::local::raw_completion(body, &mut state.prepared)?;
                 store_local_prompt(state);
@@ -888,11 +892,15 @@ impl HttpLocalRuntime {
         };
         super::local_metrics::sent();
         let sent = nyx_core::http::with_stop(stop, || {
-            Self::agent()
+            let post = Self::agent()
                 .post(&format!("{}/v1/{endpoint}", self.base_url))
                 .header("Authorization", &format!("Bearer {}", self.token))
-                .header("Content-Type", "application/json")
-                .send_json(payload)
+                .header("Content-Type", "application/json");
+            if name_first {
+                post.send_json(crate::local_harness::grammar::NameFirst(payload))
+            } else {
+                post.send_json(payload)
+            }
         });
         if sent.is_err() && cancel.is_cancelled() {
             return Err("cancelled".into());

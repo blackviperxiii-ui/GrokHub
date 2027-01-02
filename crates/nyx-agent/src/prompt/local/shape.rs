@@ -242,8 +242,8 @@ pub(super) fn constrained_history(messages: &mut Vec<Value>) {
                 .map(|call| {
                     let f = &call["function"];
                     let arguments = match &f["arguments"] {
-                        Value::String(text) => serde_json::from_str(text).unwrap_or(json!({})),
-                        other => other.clone(),
+                        Value::String(text) => text.as_str(),
+                        other => &other.to_string(),
                     };
                     format!("{{\"name\":{},\"arguments\":{arguments}}}", f["name"])
                 })

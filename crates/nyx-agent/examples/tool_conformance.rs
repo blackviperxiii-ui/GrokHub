@@ -192,10 +192,10 @@ fn main() {
     // A chain of steps: each file names the next one.
     let mut history = vec![said(
         "user",
-        "Follow the chain of files. Read start.txt. While a file says 'next: NAME', read that file too. When a file says 'done: WORD', reply with just WORD.",
+        "Use the read_file tool to read start.txt. Each file tells you which file to read next. Keep reading files with read_file until one gives you the secret word, then tell me that word.",
     )];
     let chain = ["start.txt", "one.txt", "two.txt", "three.txt"];
-    let filler = "This line is filler text that makes the file longer. ".repeat(12);
+    let filler = "The garden behind the house has rows of beans and a low stone wall. In spring the soil is turned and watered before planting. Neighbours share seeds, tools and advice over the fence each weekend. By late summer the baskets are full and the paths are swept clean again.";
     let (mut cached, mut total) = (0, 0);
     for (i, path) in chain.iter().enumerate() {
         let out = run.ask(&request("chain", &history));
@@ -209,8 +209,10 @@ fn main() {
             }
         }
         let result = match next {
-            Some(next) => format!("{filler}\nnext: {next}"),
-            None => format!("{filler}\ndone: lantern"),
+            Some(next) => format!("{filler}\nNow use read_file to read {next}"),
+            None => format!(
+                "{filler}\nThe secret word is lantern. Stop reading files and tell the user this word."
+            ),
         };
         step(&mut history, &model, &format!("call0000{i}"), path, &result);
     }
