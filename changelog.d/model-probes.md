@@ -1,0 +1,2 @@
+- Auto model choice: model checks cut off by quitting the app run again, and switching from a Grok sign-in to an API key no longer leaves models waiting on checks that never run.
+- Auto model choice: a busy server or dropped connection during a model check keeps the model usable and retries in 15 minutes. On-device models are no longer checked against xAI, and a busy on-device model isn't counted as failing.

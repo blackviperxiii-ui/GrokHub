@@ -590,6 +590,7 @@ pub fn never_reached_server(error: &str) -> bool {
     error.starts_with(START_FAILED_HEAD)
         || error.starts_with(LOCAL_PAUSED_MSG)
         || [NO_RUNTIME_MSG, LOCAL_OFF_MSG, UNLOADING_MSG].contains(&error)
+        || error == OTHER_REPLY_MSG
 }
 
 /// The files are on disk but the last start failed: why, for the chat.
@@ -2811,5 +2812,28 @@ mod w3_tests {
             assert!(warm_wanted(), "Local AI on with a runtime stays warm");
         }
         assert_eq!(warm_wanted(), before);
+    }
+
+    #[test]
+    fn a_busy_local_server_is_no_failure_of_the_model() {
+        use crate::route::live::{observation, RouteCall, RouteDone};
+        let call = RouteCall {
+            provider: PROVIDER_LOCAL,
+            class: "chat:default",
+            model: "local:small",
+            ..RouteCall::default()
+        };
+        let seen = |error: &str| {
+            let done = RouteDone::of(
+                &Err(ClientError::Protocol(error.into())),
+                std::time::Duration::from_millis(2),
+            );
+            observation(&call, &done, 1_000).map(|o| o.status)
+        };
+        assert_eq!(seen(OTHER_REPLY_MSG), None);
+        assert_eq!(
+            seen("model stopped responding"),
+            Some(nyx_core::model_registry::CallStatus::Error)
+        );
     }
 }
