@@ -1073,6 +1073,145 @@ fn content_words(text: &str) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+/// True when the user asks to hear back what is saved or known about them,
+/// so an answer drawn from background context is the expected reply.
+fn asks_to_recall_context(user_lower: &str) -> bool {
+    let toks: Vec<&str> = user_lower
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .map(|t| t.trim_matches('\''))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let text = format!(" {} ", toks.join(" "));
+    let has = |phrases: &[&str]| phrases.iter().any(|p| text.contains(&format!(" {p} ")));
+
+    const RECALL_PHRASES: &[&str] = &[
+        "remind me of",
+        "remind me what",
+        "remind me about",
+        "remind me which",
+        "remind me who",
+        "remind me where",
+        "remind me how",
+        "refresh my memory",
+        "recall my",
+        "recall what",
+        "recall the",
+        "can you recall",
+        "could you recall",
+        "please recall",
+        "recap my",
+        "recap what",
+        "do you remember",
+        "can you remember",
+        "anything you remember",
+        "everything you remember",
+        "what you remember",
+        "know about me",
+        "remember about me",
+        "learned about me",
+        "learnt about me",
+        "saved about me",
+        "stored about me",
+        "do you have on me",
+        "have you learned",
+        "have you learnt",
+        "you've learned",
+        "you have learned",
+        "you learned about",
+        "have you saved",
+        "have you stored",
+        "have you remembered",
+        "did you save",
+        "did you store",
+        "you've saved",
+        "you've stored",
+        "you have saved",
+        "you have stored",
+        "what you saved",
+        "what you stored",
+        "that you saved",
+        "you saved about",
+        "did i tell you",
+        "have i told you",
+        "i've told you",
+        "what do i prefer",
+        "what do i like",
+        "who am i",
+    ];
+    if toks.first() == Some(&"recall") || has(RECALL_PHRASES) {
+        return true;
+    }
+
+    const SAVED_THINGS: &[&str] = &[
+        "preference",
+        "preferences",
+        "prefs",
+        "memory",
+        "memories",
+        "settings",
+        "saved info",
+        "saved information",
+        "saved notes",
+        "saved details",
+        "saved facts",
+        "stored info",
+        "stored information",
+        "stored notes",
+        "stored details",
+        "my profile",
+        "my notes",
+        "my info",
+        "my information",
+        "my details",
+        "my interests",
+        "my habits",
+        "my setup",
+        "my environment",
+        "my instructions",
+        "your instructions",
+        "standing rules",
+        "system prompt",
+    ];
+    if !has(SAVED_THINGS) {
+        return false;
+    }
+    const CHANGES: &[&str] = &[
+        "change", "update", "save", "store", "remember", "forget", "delete", "remove", "clear",
+        "reset", "set", "add", "edit", "modify", "erase", "wipe", "generate", "create", "make",
+        "build", "design", "write", "fix",
+    ];
+    if toks.iter().any(|t| CHANGES.contains(t)) {
+        return false;
+    }
+    const ASKS: &[&str] = &[
+        "what",
+        "what's",
+        "whats",
+        "which",
+        "list",
+        "show",
+        "tell",
+        "summarize",
+        "summarise",
+        "summary",
+        "describe",
+        "read",
+        "repeat",
+        "review",
+        "check",
+        "give",
+        "share",
+        "explain",
+        "remind",
+        "display",
+        "see",
+        "know",
+        "everything",
+        "anything",
+    ];
+    toks.iter().any(|t| ASKS.contains(t)) || user_lower.trim_end().ends_with('?')
+}
+
 /// True when `reply` paraphrases the turn's system/environment/learned context
 /// instead of answering the user's latest message.
 pub fn is_prompt_paraphrase(reply: &str, user_text: &str, context_blocks: &[&str]) -> bool {
@@ -1133,7 +1272,7 @@ pub fn is_prompt_paraphrase(reply: &str, user_text: &str, context_blocks: &[&str
 
     // Condition B: high overlap of content words with context notes while
     // ignoring the latest user turn.
-    if user_cw.len() < 3 || reply_cw.len() < 8 {
+    if user_cw.len() < 3 || reply_cw.len() < 8 || asks_to_recall_context(&user_lower) {
         return false;
     }
     let very_low_user_overlap = user_hits == 0 || (user_hits == 1 && user_cw.len() >= 6);
@@ -2266,6 +2405,53 @@ mod tests {
         let idx = prompt_echo_index(&[extra]);
         let copied = "It runs Windows, and the shell tool is Windows PowerShell. Ready to help.";
         assert_eq!(strip_prompt_echo(copied, &idx), "Ready to help.");
+    }
+
+    #[test]
+    fn prompt_paraphrase_keeps_answers_that_recall_saved_context() {
+        let prefs = "What you have learned about them. They prefer concise responses, \
+            dark themes, metric units, and Python examples.";
+        let recall =
+            "You prefer concise responses, dark themes, metric units, and Python examples.";
+        assert!(!is_prompt_paraphrase(
+            recall,
+            "Remind me of my saved preferences.",
+            &[prefs]
+        ));
+        for ask in [
+            "What do you remember about me so far?",
+            "What have you learned about my usual workflow?",
+            "List everything stored in your memory.",
+            "Can you summarize my current settings?",
+            "What exactly are my current preferences?",
+            "Tell me everything you know about me lately.",
+        ] {
+            assert!(
+                !is_prompt_paraphrase(recall, ask, &[prefs]),
+                "recall ask treated as echo: {ask:?}"
+            );
+        }
+
+        let sys_ctx = "It runs Windows, and the shell tool is Windows PowerShell. \
+            Windows Updates and System File Checker troubleshooting.";
+        let echo = "Windows PowerShell runs on this setup, and Windows Updates plus System File Checker are ready.";
+        for ask in [
+            "generate me a detailed 3d printable model of a demon skull using black and red pla",
+            "Remind me to water the tomatoes tomorrow",
+            "Change my settings so the sidebar stays collapsed",
+            "Save my preference for oat milk lattes",
+            "Write a haiku about autumn rain",
+        ] {
+            assert!(
+                is_prompt_paraphrase(echo, ask, &[sys_ctx]),
+                "echo missed on: {ask:?}"
+            );
+        }
+        assert!(is_prompt_paraphrase(
+            "You prefer PowerShell's HOST_CMD, Windows Updates and System File Checker.",
+            "Remind me of my saved preferences.",
+            &[sys_ctx]
+        ));
     }
 
     #[test]

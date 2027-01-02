@@ -502,6 +502,8 @@ pub(crate) struct Kept {
     pub(crate) fresh: crate::checkpoint::Fresh,
     /// The run's tool calls with how each ended, refused ones too.
     pub(crate) ran: Vec<crate::post_check::Ran>,
+    /// A `preference` call stored the user's answer. Those calls stay out of `ran`.
+    pub(crate) preference_saved: bool,
     /// The unchecked changes a helper was already sent back to check.
     pub(crate) noted: Vec<String>,
 }

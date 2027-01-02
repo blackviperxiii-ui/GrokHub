@@ -603,46 +603,246 @@ fn is_printable_3d_model_ask(lower: &str) -> bool {
         return false;
     }
     let toks = words(lower);
-    if toks.is_empty() {
+    requests_3d_work(lower) && names_3d_object(&toks)
+}
+
+const MAKE_3D_VERBS: &[&str] = &[
+    "generate", "make", "create", "design", "build", "sculpt", "craft", "render", "produce",
+    "export",
+];
+
+/// Words that open a message before the request itself.
+const REQUEST_LEAD_INS: &[&str] = &[
+    "hey", "hi", "hello", "yo", "nyx", "grok", "ok", "okay", "alright", "so", "now", "then",
+    "next", "first", "also", "and", "but", "please", "pls", "plz", "kindly", "just", "quickly",
+    "actually", "well", "yes", "yeah", "sure", "thanks", "great", "cool", "maybe", "instead",
+    "possibly", "really", "today", "tonight", "again",
+];
+
+/// Frames after which a making verb is a request to do the work.
+const REQUEST_FRAMES: &[&str] = &[
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "can u",
+    "could u",
+    "can we",
+    "could we",
+    "shall we",
+    "let's",
+    "lets",
+    "let us",
+    "help me",
+    "help me to",
+    "help us",
+    "i need you to",
+    "i want you to",
+    "i'd like you to",
+    "id like you to",
+    "i would like you to",
+    "i'd love for you to",
+    "i would love for you to",
+    "need you to",
+    "want you to",
+    "i want to",
+    "i wanna",
+    "wanna",
+    "i need to",
+    "need to",
+    "want to",
+    "i'd like to",
+    "id like to",
+    "i would like to",
+    "i'd love to",
+    "i would love to",
+    "we need to",
+    "we want to",
+    "i really want to",
+    "i really need to",
+    "i really need you to",
+    "i really want you to",
+    "try to",
+    "go ahead and",
+    "would you be able to",
+    "are you able to",
+    "i was wondering if you could",
+    "i was wondering if you can",
+    "wondering if you could",
+    "wondering if you can",
+];
+
+/// Frames after which a named 3D object is itself the request.
+const OBJECT_FRAMES: &[&str] = &[
+    "i need",
+    "i want",
+    "we need",
+    "we want",
+    "need",
+    "want",
+    "i'd like",
+    "id like",
+    "i would like",
+    "i'd love",
+    "i would love",
+    "i could use",
+    "give me",
+    "get me",
+    "gimme",
+    "can i get",
+    "can i have",
+    "could i get",
+    "could i have",
+    "may i have",
+    "i really need",
+    "i really want",
+    "i'd really like",
+];
+
+const OBJECT_OPENERS: &[&str] = &[
+    "a",
+    "an",
+    "the",
+    "this",
+    "that",
+    "these",
+    "those",
+    "some",
+    "another",
+    "my",
+    "our",
+    "me",
+    "us",
+    "it",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "new",
+    "custom",
+    "3d",
+    "printable",
+];
+
+fn opens_object(word: &str) -> bool {
+    OBJECT_OPENERS.contains(&word) || (!word.is_empty() && word.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn after_frame<'t, 'a>(toks: &'t [&'a str], frames: &[&str]) -> Option<&'t [&'a str]> {
+    frames
+        .iter()
+        .filter_map(|frame| {
+            let len = frame.split(' ').count();
+            (toks.len() > len && frame.split(' ').eq(toks[..len].iter().copied()))
+                .then_some(&toks[len..])
+        })
+        .min_by_key(|rest| rest.len())
+}
+
+fn skip_lead_ins<'t, 'a>(mut toks: &'t [&'a str]) -> &'t [&'a str] {
+    while let Some((first, rest)) = toks.split_first() {
+        if !REQUEST_LEAD_INS.contains(first) {
+            break;
+        }
+        toks = rest;
+    }
+    toks
+}
+
+/// True when `toks` opens with a verb that asks for a model to be made.
+fn opens_with_make_verb(toks: &[&str]) -> bool {
+    let next = toks.get(1).copied().unwrap_or("");
+    match toks.first().copied() {
+        Some(verb) if MAKE_3D_VERBS.contains(&verb) => {
+            !matches!(next, "" | "of" | "is" | "was" | "are" | "were" | "has")
+        }
+        Some("model" | "print") => opens_object(next),
+        Some("3d") => {
+            matches!(next, "print" | "model")
+                && toks
+                    .get(2)
+                    .is_some_and(|w| !matches!(*w, "is" | "was" | "quality" | "settings" | "of"))
+        }
+        _ => false,
+    }
+}
+
+/// True when a request that opened with another verb goes on to make
+/// something: "use blender to create ...", "take this sketch and model ...".
+fn continues_into_make_verb(toks: &[&str]) -> bool {
+    toks.windows(2).enumerate().any(|(i, pair)| {
+        let joins = match pair[0] {
+            "and" | "then" => true,
+            "to" => matches!(toks[0], "use" | "open" | "start"),
+            _ => false,
+        };
+        joins && opens_with_make_verb(skip_lead_ins(&toks[i + 1..]))
+    })
+}
+
+/// True when `toks` names the 3D object wanted, before any other purpose
+/// ("a detailed 3d model of a fox", not "a nozzle for my 3d printer").
+fn names_wanted_3d_object(toks: &[&str]) -> bool {
+    if !toks.first().is_some_and(|w| opens_object(w)) {
         return false;
     }
+    let end = toks
+        .iter()
+        .skip(1)
+        .position(|w| {
+            matches!(
+                *w,
+                "for" | "about" | "on" | "with" | "regarding" | "from" | "that" | "who"
+            )
+        })
+        .map_or(toks.len(), |i| i + 1);
+    names_3d_object(&toks[..end])
+}
 
-    const STRONG_VERBS: &[&str] = &[
-        "generate", "make", "create", "design", "build", "sculpt", "craft", "render", "produce",
-        "export",
+/// True when `toks` asks for the work itself, once any request frame is off.
+fn asks_for_3d_work(toks: &[&str]) -> bool {
+    const OTHER_IMPERATIVES: &[&str] = &[
+        "use", "take", "open", "grab", "load", "import", "find", "look", "check", "start",
+        "download", "go", "fix", "repair", "edit", "modify", "resize", "scale",
     ];
-    let has_strong_verb = toks.iter().any(|w| STRONG_VERBS.contains(w));
-
-    let clause_starts: Vec<&str> = lower
-        .split([',', '.', ';', '\n'])
-        .filter_map(|c| words(c).into_iter().next())
-        .collect();
-    const REQUEST_FRAMING: &[&str] = &[
-        "to print",
-        "to model",
-        "3d print",
-        "print me",
-        "print a",
-        "model me",
-        "model a",
-        "want to print",
-        "need to print",
-        "want to model",
-        "need to model",
-        "want a 3d",
-        "need a 3d",
-    ];
-    let has_ambiguous_verb = (toks.contains(&"model") || toks.contains(&"print"))
-        && (clause_starts
+    if opens_with_make_verb(toks) {
+        return true;
+    }
+    match toks {
+        ["give" | "get", "me" | "us", rest @ ..] => names_wanted_3d_object(rest),
+        ["turn" | "convert" | "transform", rest @ ..] => rest
             .iter()
-            .any(|w| *w == "model" || *w == "print")
-            || looks_like_action_ask(lower)
-            || REQUEST_FRAMING.iter().any(|p| lower.contains(p)));
-
-    if !has_strong_verb && !has_ambiguous_verb {
-        return false;
+            .position(|w| matches!(*w, "into" | "to"))
+            .is_some_and(|i| names_3d_object(&rest[i + 1..])),
+        [first, ..] if OTHER_IMPERATIVES.contains(first) => continues_into_make_verb(toks),
+        _ => false,
     }
+}
 
+/// True when some clause of `lower` asks for a 3D model to be made, as an
+/// imperative, a polite request, or a stated need for the object.
+fn requests_3d_work(lower: &str) -> bool {
+    lower
+        .replace(". ", "\n")
+        .split([',', ';', ':', '!', '?', '\n', '\u{2014}'])
+        .any(|clause| {
+            let toks = words(clause);
+            let toks = skip_lead_ins(&toks);
+            if let Some(rest) = after_frame(toks, REQUEST_FRAMES) {
+                let rest = skip_lead_ins(rest);
+                let rest = after_frame(rest, REQUEST_FRAMES).map_or(rest, skip_lead_ins);
+                return asks_for_3d_work(rest);
+            }
+            if let Some(rest) = after_frame(toks, OBJECT_FRAMES) {
+                return names_wanted_3d_object(rest);
+            }
+            asks_for_3d_work(toks)
+        })
+}
+
+/// True when `toks` names a 3D model, print, mesh, or figurine.
+fn names_3d_object(toks: &[&str]) -> bool {
     const PHRASES: &[&str] = &[
         "3d printable",
         "3d model",
@@ -667,7 +867,7 @@ fn is_printable_3d_model_ask(lower: &str) -> bool {
         "multi color print",
         "multicolor print",
     ];
-    if PHRASES.iter().any(|p| contains_word_phrase(&toks, p)) {
+    if PHRASES.iter().any(|p| contains_word_phrase(toks, p)) {
         return true;
     }
 
@@ -757,9 +957,7 @@ fn is_printable_3d_model_ask(lower: &str) -> bool {
         "openscad",
         "slicer",
     ];
-    if (toks.contains(&"figurine") || toks.contains(&"figurines"))
-        && (has_strong_verb || has_ambiguous_verb || toks.iter().any(|w| PRINT_CONTEXT.contains(w)))
-    {
+    if toks.contains(&"figurine") || toks.contains(&"figurines") {
         return true;
     }
 
@@ -1254,6 +1452,58 @@ mod tests {
                 inherits_prior: true,
             })
         );
+    }
+
+    #[test]
+    fn printable_3d_model_detector_requires_request_framing() {
+        for chat in [
+            "I used to design 3d models.",
+            "I love to make 3d models in my spare time.",
+            "My brother and I make 3d prints on weekends.",
+            "I like to 3d print little toys.",
+            "It's fun to design a 3d model, honestly.",
+            "People who design 3d models are patient.",
+            "I don't want to make a 3d model today.",
+            "Can you tell me why people make 3d models?",
+            "Design of 3d models is an underrated art.",
+            "I need a break from 3d models.",
+        ] {
+            assert!(!is_printable_3d_model_request(chat), "casual: {chat:?}");
+        }
+        for chat in [
+            "I used to design 3d models.",
+            "I love to make 3d models in my spare time.",
+        ] {
+            assert_eq!(classify(chat, &[]), None, "{chat:?}");
+        }
+
+        for ask in [
+            "generate me a detailed 3d printable model of a demon skull using black and red pla",
+            "make a 3d model of a lighthouse",
+            "can you make a 3d model of a lighthouse?",
+            "Could you please design a 3d printable hook for me?",
+            "I need a 3d printable model of a cable clip",
+            "I'd like a detailed 3d model of a fox",
+            "hey nyx, generate a 3d model of a castle",
+            "ok now make me an stl of a gear",
+            "I have a wobbly shelf. Design a 3d printable bracket for it.",
+            "I want you to sculpt a 3d model of an owl",
+            "help me design a 3d model of a vase",
+            "can you help me make a 3d model of a vase?",
+            "let's build a 3d model of a rocket",
+            "use blender to create a 3d model of a chair",
+            "3d print a phone stand",
+            "I want to 3d print a chess set",
+            "give me a 3d printable model of a whistle",
+            "turn this sketch into a 3d printable model",
+        ] {
+            assert!(is_printable_3d_model_request(ask), "request: {ask:?}");
+            assert_eq!(
+                classify(ask, &[]).map(|i| i.kind),
+                Some(ActionKind::Agentic),
+                "{ask:?}"
+            );
+        }
     }
 
     #[test]

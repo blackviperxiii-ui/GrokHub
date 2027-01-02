@@ -961,34 +961,36 @@ fn demon_skull_3d_prompt_routes_to_capable_local_model_and_casual_stays_light() 
         (capable_model, capable_path.clone()),
         (light_model, light_path.clone()),
     ];
-    let start = start_for(classified, Pressure::Normal, false, false, 120, 1);
     let marks = super::super::local_task::Marks::new();
-    let p = local_swap::plan(local_swap::Now {
-        home: &capable_path,
-        loaded: Some((&light_path, Some(local_swap::StandIn::StartLight))),
-        on_disk: &disk,
-        loaded_paired: false,
-        refused: &[],
-        low_battery: false,
-        kept_loaded: false,
-        forced: false,
-        in_flight: 0,
-        background_in_flight: 0,
-        secs_since_swap: u64::MAX,
-        need: local_scale::Need::Normal,
-        scale: local_scale::Scale::default(),
-        task: None,
-        dynamic: true,
-        marks: &marks,
-        chat: None,
-        explicit_pick: false,
-        start: Some(start),
-        secs_since_use: u64::MAX,
-        load_ms_per_gb: None,
-        tier_model: None,
-        engine_build: None,
-        residency_lock: false,
-    });
+    let plan_for = |c: Classified| {
+        local_swap::plan(local_swap::Now {
+            home: &capable_path,
+            loaded: Some((&light_path, Some(local_swap::StandIn::StartLight))),
+            on_disk: &disk,
+            loaded_paired: false,
+            refused: &[],
+            low_battery: false,
+            kept_loaded: false,
+            forced: false,
+            in_flight: 0,
+            background_in_flight: 0,
+            secs_since_swap: u64::MAX,
+            need: local_scale::Need::Normal,
+            scale: local_scale::Scale::default(),
+            task: None,
+            dynamic: true,
+            marks: &marks,
+            chat: None,
+            explicit_pick: false,
+            start: Some(start_for(c, Pressure::Normal, false, false, 120, 1)),
+            secs_since_use: u64::MAX,
+            load_ms_per_gb: None,
+            tier_model: None,
+            engine_build: None,
+            residency_lock: false,
+        })
+    };
+    let p = plan_for(classified);
     match p {
         local_swap::Plan::Load { model, stand_in } => {
             assert_eq!(model, capable_path, "must load the capable local model");
@@ -1012,4 +1014,20 @@ fn demon_skull_3d_prompt_routes_to_capable_local_model_and_casual_stays_light() 
     let read_casual = ask::read(casual_prompt, &ask::AskContext::default());
     assert!(read_casual.light_chat(), "{read_casual:?}");
     assert!(!read_casual.kind.online_only(), "{read_casual:?}");
+
+    for hobby in [
+        "I used to design 3d models.",
+        "I love to make 3d models in my spare time.",
+    ] {
+        let c = classify(&turn("chat:default", hobby));
+        assert_eq!(c.class, TaskClass::Casual, "{hobby:?}");
+        assert_eq!(
+            tier_for(c.class, Pressure::Normal),
+            Tier::Light,
+            "{hobby:?}"
+        );
+        let read = ask::read(hobby, &ask::AskContext::default());
+        assert!(read.light_chat(), "{hobby:?}: {read:?}");
+        assert_eq!(plan_for(c), local_swap::Plan::Keep, "{hobby:?}");
+    }
 }

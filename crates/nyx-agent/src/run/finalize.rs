@@ -572,7 +572,9 @@ pub(super) fn handle_empty_reply(
 
         // (d) Unbacked memory-claim guard
         if !honesty_replaced {
-            if let Some(finding) = crate::post_check::memory_claim(last_assistant, &kept.ran) {
+            if let Some(finding) =
+                crate::post_check::memory_claim(last_assistant, &kept.ran, kept.preference_saved)
+            {
                 if !state.memory_claim_retried && can_retry {
                     state.memory_claim_retried = true;
                     crate::route::ladder::note_low_check();

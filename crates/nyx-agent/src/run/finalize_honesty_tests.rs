@@ -1,13 +1,13 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use nyx_core::chips::{build_quick_chips, ChipInput, ChipMemory, ChipSignals};
 
 use super::super::{
     run_loop, EndCause, HaltCheck, LoopEvent, LoopIn, LoopOut, SteerQueue, StopReason,
 };
-use super::PARAPHRASE_RETRY_NOTE;
+use super::{ALL_FAILED_RETRY_NOTE, PARAPHRASE_RETRY_NOTE};
 use crate::gate::{Gate, PermAnswer, PermMode, PermitWait, Waited};
 use crate::{
     CancelToken, ClientError, ContentPart, FunctionCall, InputItem, ModelClient, ResponsesRequest,
@@ -211,56 +211,8 @@ fn run_turn(
     (out, events)
 }
 
-#[test]
-fn demon_skull_all_four_tools_failed_paraphrase_and_memory_claim_is_replaced() {
-    let dir = temp_ws("demon-skull-4fail");
-    let _cfg = crate::perm::ConfigGuard::set(dir.join("config"));
-    let conv = "honesty-demon-skull";
-    let prompt =
-        "generate me a detailed 3d printable model of a demon skull using black and red pla";
-    let system = "It runs Windows, and the shell tool is Windows PowerShell. \
-        What you have learned about them. Use it. Do not recite it. \
-        Windows Updates and System File Checker troubleshooting notes.";
-    let bad_reply = "I see what you've laid out regarding your environment. \
-        You prefer PowerShell's HOST_CMD, Windows Updates and System File Checker. \
-        I have logged these preferences and system details.";
-
-    let client = ScriptClient::new(vec![
-        ScriptTurn {
-            text: String::new(),
-            calls: vec![
-                call("c1", "read_file", r#"{"target_file":"missing-1.stl"}"#),
-                call("c2", "read_file", r#"{"target_file":"missing-2.stl"}"#),
-                call("c3", "read_file", r#"{"target_file":"missing-3.stl"}"#),
-                call("c4", "read_file", r#"{"target_file":"missing-4.stl"}"#),
-            ],
-        },
-        ScriptTurn {
-            text: bad_reply.into(),
-            calls: Vec::new(),
-        },
-        ScriptTurn {
-            text: bad_reply.into(),
-            calls: Vec::new(),
-        },
-    ]);
-
-    let (out, events) = run_turn(&client, &dir, conv, system, prompt);
-    assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(out.cause, EndCause::Finished);
-    assert!(out.completion_failed);
-    assert!(events.iter().any(|e| matches!(e, LoopEvent::DraftDropped)));
-
-    let shown = visible_reply(&events);
-    assert!(
-        shown.contains("All 4 steps I tried") && shown.contains("demon skull"),
-        "expected plain failure reply, got: {shown:?}"
-    );
-    assert!(!shown.contains("laid out regarding"));
-    assert!(!shown.contains("HOST_CMD"));
-    assert!(!shown.contains("logged these preferences"));
-
-    // Verify last completed tool event failed so chips offer "Fix the failed step".
+/// The last tool row counts as failed and the chips offer "Fix the failed step".
+fn assert_fix_failed_step_chip(events: &[LoopEvent], prompt: &str, shown: String) {
     let last_tool = events
         .iter()
         .rev()
@@ -319,6 +271,58 @@ fn demon_skull_all_four_tools_failed_paraphrase_and_memory_claim_is_replaced() {
         "expected Fix the failed step chip, got: {:?}",
         chips.iter().map(|c| &c.label).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn demon_skull_all_four_tools_failed_paraphrase_and_memory_claim_is_replaced() {
+    let dir = temp_ws("demon-skull-4fail");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("config"));
+    let conv = "honesty-demon-skull";
+    let prompt =
+        "generate me a detailed 3d printable model of a demon skull using black and red pla";
+    let system = "It runs Windows, and the shell tool is Windows PowerShell. \
+        What you have learned about them. Use it. Do not recite it. \
+        Windows Updates and System File Checker troubleshooting notes.";
+    let bad_reply = "I see what you've laid out regarding your environment. \
+        You prefer PowerShell's HOST_CMD, Windows Updates and System File Checker. \
+        I have logged these preferences and system details.";
+
+    let client = ScriptClient::new(vec![
+        ScriptTurn {
+            text: String::new(),
+            calls: vec![
+                call("c1", "read_file", r#"{"target_file":"missing-1.stl"}"#),
+                call("c2", "read_file", r#"{"target_file":"missing-2.stl"}"#),
+                call("c3", "read_file", r#"{"target_file":"missing-3.stl"}"#),
+                call("c4", "read_file", r#"{"target_file":"missing-4.stl"}"#),
+            ],
+        },
+        ScriptTurn {
+            text: bad_reply.into(),
+            calls: Vec::new(),
+        },
+        ScriptTurn {
+            text: bad_reply.into(),
+            calls: Vec::new(),
+        },
+    ]);
+
+    let (out, events) = run_turn(&client, &dir, conv, system, prompt);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::Finished);
+    assert!(out.completion_failed);
+    assert!(events.iter().any(|e| matches!(e, LoopEvent::DraftDropped)));
+
+    let shown = visible_reply(&events);
+    assert!(
+        shown.contains("All 4 steps I tried") && shown.contains("demon skull"),
+        "expected plain failure reply, got: {shown:?}"
+    );
+    assert!(!shown.contains("laid out regarding"));
+    assert!(!shown.contains("HOST_CMD"));
+    assert!(!shown.contains("logged these preferences"));
+
+    assert_fix_failed_step_chip(&events, prompt, shown);
 
     crate::voice_session::forget(conv);
     let _ = std::fs::remove_dir_all(dir);
@@ -556,5 +560,131 @@ fn memory_claim_without_write_strips_sentence_and_with_remember_keeps_it() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[allow(dead_code)]
-fn _assert_arc(_: Arc<ScriptClient>) {}
+fn says(text: &str) -> ScriptTurn {
+    ScriptTurn {
+        text: text.into(),
+        calls: Vec::new(),
+    }
+}
+
+fn calls(id: &str, name: &str, arguments: &str) -> ScriptTurn {
+    ScriptTurn {
+        text: String::new(),
+        calls: vec![call(id, name, arguments)],
+    }
+}
+
+#[test]
+fn recalled_preferences_are_kept_without_retry() {
+    let dir = temp_ws("recall");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("config"));
+    let system = "What you have learned about them. They prefer concise responses, \
+        dark themes, metric units, and Python examples.";
+    let reply = "You prefer concise responses, dark themes, metric units, and Python examples.";
+    let client = ScriptClient::new(vec![says(reply), says(reply)]);
+    let (out, events) = run_turn(
+        &client,
+        &dir,
+        "honesty-recall",
+        system,
+        "Remind me of my saved preferences.",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(client.seen_count(), 1);
+    assert!(!out.completion_failed);
+    assert_eq!(visible_reply(&events), reply);
+
+    crate::voice_session::forget("honesty-recall");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn success_claim_with_no_missing_faces_after_all_failed_is_replaced() {
+    let dir = temp_ws("no-missing");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("config"));
+    let prompt = "inspect nope.stl";
+    let claim = "The model is ready to print, with no missing faces.";
+    let client = ScriptClient::new(vec![
+        calls("c1", "read_file", r#"{"target_file":"nope.stl"}"#),
+        says(claim),
+        says(claim),
+    ]);
+    let (out, events) = run_turn(&client, &dir, "honesty-no-missing", "", prompt);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(client.seen_count(), 3);
+    assert!(client
+        .seen_texts(2)
+        .iter()
+        .any(|t| t.contains(ALL_FAILED_RETRY_NOTE)));
+    assert!(out.completion_failed);
+    let shown = visible_reply(&events);
+    assert_eq!(
+        shown,
+        "The step I tried for \"inspect nope.stl\" failed, so I couldn't finish it yet. \
+         Use Fix the failed step to retry, or tell me how you'd like to proceed."
+    );
+    assert_fix_failed_step_chip(&events, prompt, shown);
+
+    crate::voice_session::forget("honesty-no-missing");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_a_persisted_preference_backs_a_memory_claim() {
+    const CLAIM: &str = "Carrying on. I have saved your preferences.";
+    const YES: &str =
+        r#"{"op":"answer","kind":"empty-trash","doing":"empty the Trash","answer":"yes"}"#;
+    const SECRET: &str = r#"{"op":"answer","kind":"log-in","doing":"log in to the router","answer":"how","how":"use password hunter2"}"#;
+
+    let run = |label: &str, conv: &str, writes: bool, args: &str| {
+        let dir = temp_ws(label);
+        let _cfg = crate::perm::ConfigGuard::set(dir.join("config"));
+        crate::memory::set_memory_writes(writes).unwrap();
+        let client = ScriptClient::new(vec![
+            calls("p1", "preference", args),
+            says(CLAIM),
+            says(CLAIM),
+        ]);
+        let (out, events) = run_turn(&client, &dir, conv, "", "yes, go on with that");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let tool_out = events
+            .iter()
+            .find_map(|e| match e {
+                LoopEvent::Tool {
+                    name,
+                    status,
+                    detail,
+                    ..
+                } if name == "preference" && status == "completed" => Some(detail.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label}: preference call did not complete: {events:?}"));
+        crate::voice_session::forget(conv);
+        let _ = std::fs::remove_dir_all(dir);
+        (tool_out, client.seen_count(), visible_reply(&events))
+    };
+
+    let off =
+        "Not saved: learning from chats is off here. Carry on with empty the Trash this once.";
+    let stripped = |tool_out: &str| (tool_out.to_string(), 3, "Carrying on.".to_string());
+    assert_eq!(
+        run("pref-scratch", "shell-scratch-honesty", true, YES),
+        stripped(off)
+    );
+    assert_eq!(
+        run("pref-off", "honesty-pref-off", false, YES),
+        stripped(off)
+    );
+    assert_eq!(
+        run("pref-secret", "honesty-pref-secret", true, SECRET),
+        stripped("Not saved: that answer holds something never kept, like a password. Carry on with log in to the router this once.")
+    );
+    assert_eq!(
+        run("pref-saved", "honesty-pref-saved", true, YES),
+        (
+            "Saved. Carry on with empty the Trash.".to_string(),
+            2,
+            CLAIM.to_string()
+        )
+    );
+}

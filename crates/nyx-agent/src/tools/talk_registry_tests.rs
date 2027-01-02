@@ -362,3 +362,22 @@ fn main_chat_3d_model_ask_loads_cad_and_prep_tools_up_front() {
         );
     }
 }
+
+#[test]
+fn casual_talk_about_3d_models_loads_no_cad_tools() {
+    for (s, text) in [
+        ("shell-main-chat-3d-hobby-1", "I used to design 3d models."),
+        (
+            "shell-main-chat-3d-hobby-2",
+            "I love to make 3d models in my spare time.",
+        ),
+    ] {
+        ensure_media_tools(s, text);
+        assert_eq!(pinned_tools(s), Vec::<&str>::new(), "{text:?}");
+        let sent = names(&turn(s, &chat(), ON));
+        assert!(
+            !sent.iter().any(|n| n == "cad_compile"),
+            "{text:?}: {sent:?}"
+        );
+    }
+}
