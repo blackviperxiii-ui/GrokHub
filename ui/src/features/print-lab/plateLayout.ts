@@ -132,6 +132,36 @@ export function beside(pose: ModelPose, box: Footprint, others: Footprint[], vol
   return null;
 }
 
+/** Whether two models share bed space. Edges that only touch don't count. */
+export function collides(a: Footprint, b: Footprint): boolean {
+  return overlaps(a, b, -ROUNDING_MM);
+}
+
+/** `beside`, and when its grid finds nothing, the nearest free place next to
+ * another model or the edge of the bed. */
+export function clearSpot(pose: ModelPose, box: Footprint, others: Footprint[], volume: BuildVolume): ModelPose | null {
+  const near = beside(pose, box, others, volume);
+  if (near) return near;
+  const [w, d, h] = sizeOf(box);
+  const cx = (box.min[0] + box.max[0]) / 2;
+  const cy = (box.min[1] + box.max[1]) / 2;
+  const gap = ARRANGE_GAP_MM / 2;
+  const along = (axis: 0 | 1, size: number, here: number) => {
+    const reach = (volume.size[axis] - size) / 2;
+    return [here, reach, -reach, ...others.flatMap((o) => [o.max[axis] + gap + size / 2, o.min[axis] - gap - size / 2])];
+  };
+  const ys = along(1, d, cy);
+  const spots = along(0, w, cx).flatMap((x) => ys.map((y): [number, number] => [x, y]));
+  spots.sort((a, b) => Math.hypot(a[0] - cx, a[1] - cy) - Math.hypot(b[0] - cx, b[1] - cy) || b[0] - a[0] || b[1] - a[1]);
+  for (const [x, y] of spots) {
+    const spot: Footprint = { min: [x - w / 2, y - d / 2, 0], max: [x + w / 2, y + d / 2, h] };
+    if (checkBounds(spot, volume) === "fits" && !others.some((o) => overlaps(spot, o, gap - ROUNDING_MM))) {
+      return centerOn(pose, box, x, y);
+    }
+  }
+  return null;
+}
+
 /** What the slicer needs to put each model where the plate shows it. */
 export function layoutOf(
   items: PlateItem[],
