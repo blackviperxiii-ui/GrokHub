@@ -139,7 +139,7 @@ impl NestedAgents {
                     if !self.seen.insert(key) {
                         continue;
                     }
-                    let Some(text) = read_capped(&path) else {
+                    let Some((text, cut)) = read_capped(&path) else {
                         continue;
                     };
                     let text = text.trim();
@@ -161,7 +161,13 @@ impl NestedAgents {
                     }
                     let body_room = room.saturating_sub(header.len()).saturating_sub(8);
                     let body = clip_bytes(text, body_room);
-                    let note = format!("```\n{header}{body}\n```");
+                    let mut note = format!("```\n{header}{body}\n```");
+                    if cut || body.len() < text.len() {
+                        let notice = clip_notice(&[rel.as_str()]);
+                        let body = clip_bytes(text, body_room.saturating_sub(notice.len()));
+                        note = format!("```\n{header}{body}{notice}\n```");
+                        self.used = AGENTS_CAP;
+                    }
                     self.used = self.used.saturating_add(note.len());
                     notes.push(note);
                     if self.used >= AGENTS_CAP {
@@ -1198,43 +1204,85 @@ fn layered_agents(workspace: &Path, home: Option<&Path>) -> Option<String> {
 }
 
 fn layered_agents_uncached(workspace: &Path, home: Option<&Path>) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
+    let mut joined = String::new();
+    // Each file's name, where its text ends in `joined`, and whether the
+    // read itself stopped early.
+    let mut files: Vec<(String, usize, bool)> = Vec::new();
     for path in agents_paths(workspace, home) {
-        push_md(&mut parts, &path);
+        if !regular_file(&path) {
+            continue;
+        }
+        let Some((text, cut)) = read_capped(&path) else {
+            continue;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push_str("\n\n");
+        }
+        let name = path.display().to_string();
+        joined.push_str(&format!("# {name}\n{text}"));
+        files.push((name, joined.len(), cut));
     }
-    if parts.is_empty() {
+    if files.is_empty() {
         return None;
     }
-    Some(clip_bytes(&parts.join("\n\n"), AGENTS_CAP).to_string())
+    if joined.len() <= AGENTS_CAP && !files.iter().any(|f| f.2) {
+        return Some(joined);
+    }
+    // The notice fits inside the cap. Naming more files moves the cut up,
+    // which can cut one more file.
+    let mut notice = String::new();
+    loop {
+        let kept = clip_bytes(&joined, AGENTS_CAP.saturating_sub(notice.len()));
+        let cut: Vec<&str> = files
+            .iter()
+            .filter(|(_, end, cut)| *cut || *end > kept.len())
+            .map(|(name, _, _)| name.as_str())
+            .collect();
+        let next = clip_notice(&cut);
+        if next.len() <= notice.len() {
+            return Some(format!("{kept}{next}"));
+        }
+        notice = next;
+    }
 }
 
-fn push_md(out: &mut Vec<String>, path: &Path) {
-    if !regular_file(path) {
-        return;
+/// The line that ends clipped rules and names the files left incomplete.
+fn clip_notice(files: &[&str]) -> String {
+    const NAMED: usize = 3;
+    let mut names = files
+        .iter()
+        .take(NAMED)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > NAMED {
+        names.push_str(&format!(" and {} more", files.len() - NAMED));
     }
-    let Some(text) = read_capped(path) else {
-        return;
-    };
-    let text = text.trim();
-    if text.is_empty() {
-        return;
-    }
-    out.push(format!("# {}\n{text}", path.display()));
+    format!(
+        "\n[Rules truncated at {} KiB. Read the rest with read_file: {names}]",
+        AGENTS_CAP / 1024
+    )
 }
 
-fn read_capped(path: &Path) -> Option<String> {
+/// The first [`AGENTS_CAP`] bytes of `path`, and whether more followed.
+fn read_capped(path: &Path) -> Option<(String, bool)> {
     let file = File::open(path).ok()?;
     let mut limited = file.take((AGENTS_CAP as u64).saturating_add(1));
     let mut buf = Vec::new();
     limited.read_to_end(&mut buf).ok()?;
-    if buf.len() > AGENTS_CAP {
+    let cut = buf.len() > AGENTS_CAP;
+    if cut {
         let mut cut = AGENTS_CAP;
         while cut > 0 && buf[cut] & 0xC0 == 0x80 {
             cut -= 1;
         }
         buf.truncate(cut);
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    Some((String::from_utf8_lossy(&buf).into_owned(), cut))
 }
 
 fn regular_file(path: &Path) -> bool {

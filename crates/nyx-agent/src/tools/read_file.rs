@@ -173,7 +173,17 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     } else {
         match String::from_utf8(bytes) {
             Ok(t) => t,
-            Err(_) => return ToolOutput::err("file is binary and not a PDF, PNG or JPEG"),
+            Err(err) => {
+                let legacy = session
+                    .filter(|s| crate::code_guard::is_project_chat(s))
+                    .and_then(|_| legacy_encoding(err.as_bytes()));
+                return ToolOutput::err(match legacy {
+                    Some(kind) => format!(
+                        "this text file is not UTF-8 (it looks like {kind}), so read_file can't show it. Convert a copy to UTF-8 to read it, and leave the original as it is."
+                    ),
+                    None => "file is binary and not a PDF, PNG or JPEG".to_string(),
+                });
+            }
         }
     };
     let offset = u32_field(args, "offset").unwrap_or(1).max(1);
@@ -224,6 +234,34 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         "read_file",
         &out,
     ))
+}
+
+/// The likely encoding of text that isn't UTF-8, or `None` for binary data.
+fn legacy_encoding(bytes: &[u8]) -> Option<&'static str> {
+    if (bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]))
+        && bytes.len().is_multiple_of(2)
+    {
+        return Some("UTF-16");
+    }
+    let head = &bytes[..bytes.len().min(64 * 1024)];
+    let control =
+        |b: &u8| (*b < 0x20 && !matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | 0x1B)) || *b == 0x7F;
+    if head.iter().any(control) {
+        return None;
+    }
+    let high = head.iter().filter(|b| **b >= 0x80).count();
+    if high * 2 > head.len() {
+        return None;
+    }
+    let valid: usize = head
+        .utf8_chunks()
+        .map(|c| c.valid().bytes().filter(|b| *b >= 0x80).count())
+        .sum();
+    Some(if valid * 2 > high {
+        "UTF-8 with a few stray bytes"
+    } else {
+        "Windows-1252 or Latin-1"
+    })
 }
 
 /// `n|line` rows from `start` to `end`, stopping early at [`READ_CHARS`] with a

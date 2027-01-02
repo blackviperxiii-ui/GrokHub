@@ -1,0 +1,1 @@
+- Coding: failed reads in project chats suggest looking for the path only when the path is wrong, non-UTF-8 text is no longer called binary, and clipped project rules say which file was cut.
