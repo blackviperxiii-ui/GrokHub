@@ -185,6 +185,8 @@ Todos closed together in a project chat take their evidence in the order the wor
 
 In a project chat, a passing automatic check or a helper's passing acceptance command counts as verification. `git add`, `git commit`, `git switch`, `chmod` and writes to log or temp files need no follow-up check, and source files changed by a shell command are verified automatically.
 
+In project chats a test command the model runs counts only when tests ran and passed: a piped, `|| true` or `;`-chained command needs a recognizable pass in its output, a build alone or a run of zero tests does not count, background runs are waited for, and a later failure clears an earlier pass.
+
 **What Ship checks.** The card lists what is in the way of a commit. The main ones:
 
 - A reply is running, helper work is open, or the project is in the middle of a merge.

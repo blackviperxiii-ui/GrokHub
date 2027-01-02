@@ -175,7 +175,7 @@ pub(crate) fn chose_nothing(cmd: &VerifyCommand, output: &str) -> bool {
 
 /// True when every test count in the output is zero, from the test harness
 /// (`running 0 tests`) or nextest (`0 tests run`).
-fn ran_no_rust_test(output: &str) -> bool {
+pub(super) fn ran_no_rust_test(output: &str) -> bool {
     let counts: Vec<&str> = output
         .lines()
         .filter_map(|line| {
