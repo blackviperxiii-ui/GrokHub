@@ -32,8 +32,6 @@ type Step = (&'static str, Value);
 struct Script {
     lead: VecDeque<Step>,
     helper: VecDeque<Step>,
-    /// Before its last reply the lead waits for a queued notice.
-    await_notice: bool,
     lead_saw: String,
     calls: u32,
 }
@@ -100,15 +98,6 @@ impl ModelClient for Fake {
         }
         if !lead {
             return Ok(say(&format!("Found {MARKER} in the build."), sink));
-        }
-        if std::mem::take(&mut script.await_notice)
-            && !script.lead_saw.contains("<background-notice>")
-        {
-            let hub = crate::tasks::hub_for(&self.id);
-            let until = Instant::now() + Duration::from_secs(20);
-            while !hub.has_notices() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(20));
-            }
         }
         Ok(say("That covers it.", sink))
     }
@@ -178,6 +167,19 @@ impl Chat {
         self.engine.prompt(ask, None, &mut |_| {}).unwrap();
         self.fake.script.lock().unwrap().lead_saw.clone()
     }
+
+    /// One turn, a wait for the notice it left behind, and a second turn.
+    fn turn_then_notice(&mut self) -> String {
+        let saw = self.turn(ASK);
+        if !saw.contains("<background-notice>") {
+            let hub = crate::tasks::hub_for(&self.id);
+            let until = Instant::now() + Duration::from_secs(20);
+            while !hub.has_notices() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        self.turn("thanks")
+    }
 }
 
 impl Drop for Chat {
@@ -229,9 +231,7 @@ fn a_background_helper_nobody_read_still_sends_its_notice() {
         json!({"type": "explore", "prompt": "Look into the build", "background": true}),
     );
     let mut chat = Chat::new("bg", vec![spawn], vec![]);
-    chat.fake.script.lock().unwrap().await_notice = true;
-    chat.turn(ASK);
-    let saw = chat.turn("thanks");
+    let saw = chat.turn_then_notice();
     assert!(saw.contains("Subagent s1 finished."), "{saw}");
     assert_eq!(saw.matches(MARKER).count(), 1, "{saw}");
 }
@@ -259,9 +259,7 @@ fn fully_read_background_commands_read_together_are_not_repeated() {
 #[test]
 fn an_unread_background_command_still_sends_its_notice() {
     let mut chat = Chat::new("unread", vec![background("CMD-MARKER-8854")], vec![]);
-    chat.fake.script.lock().unwrap().await_notice = true;
-    chat.turn(ASK);
-    let saw = chat.turn("thanks");
+    let saw = chat.turn_then_notice();
     assert!(
         saw.contains("Background task t1 finished with exit 0."),
         "{saw}"
