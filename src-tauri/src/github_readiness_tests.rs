@@ -338,7 +338,7 @@ impl SeqRunner {
             st.global_name = Some("Existing".into());
             st.global_email = Some("existing@example.com".into());
             st.helpers =
-                "global\tfile:/tmp/.gitconfig\tcredential.https://github.com.helper\nmanager\0"
+                "global\tfile:/home/user/.gitconfig\tcredential.https://github.com.helper\nmanager\0"
                     .into();
             st.gh_auth = "logged in";
         }
@@ -424,7 +424,7 @@ impl Runner for SeqRunner {
                 return ok("");
             }
             if args.starts_with(&["auth", "setup-git"]) {
-                st.helpers = "global\tfile:/tmp/.gitconfig\tcredential.https://github.com.helper\n!gh auth git-credential\0".into();
+                st.helpers = "global\tfile:/home/user/.gitconfig\tcredential.https://github.com.helper\n!gh auth git-credential\0".into();
                 return ok("");
             }
         }
@@ -629,8 +629,11 @@ fn linux_runs_no_powershell() {
     );
 }
 
+static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn discard_clears_cache_without_undoing_git() {
+    let _lock = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     discard();
     let v = cached().expect("disconnected cache");
     assert_eq!(v.state, ItemState::Disconnected);
@@ -639,8 +642,240 @@ fn discard_clears_cache_without_undoing_git() {
 #[test]
 fn helper_empty_reset_clears_chain() {
     let entries = parse_helper_z(
-        b"global\tfile:/tmp/.gitconfig\tcredential.helper\nmanager\0global\tfile:/tmp/.gitconfig\tcredential.helper\n\0",
+        b"global\tfile:/home/user/.gitconfig\tcredential.helper\nmanager\0global\tfile:/home/user/.gitconfig\tcredential.helper\n\0",
     );
     let helpers = effective_github_helpers(&entries);
     assert!(helpers.is_empty(), "{helpers:?}");
+}
+
+struct BlockingRunner {
+    started: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    signaled: AtomicBool,
+    which: HashMap<String, PathBuf>,
+}
+
+impl Runner for BlockingRunner {
+    fn run(
+        &self,
+        _program: &str,
+        _args: &[&str],
+        _cwd: &Path,
+        _stdin: Option<&str>,
+        _timeout: Duration,
+    ) -> RunOutcome {
+        fail(1)
+    }
+
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        if name == "git" && !self.signaled.swap(true, Ordering::SeqCst) {
+            let _ = self.started.send(());
+            let _ = self
+                .release
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv();
+        }
+        self.which.get(name).cloned()
+    }
+}
+
+fn ready_snap(summary: &str) -> Readiness {
+    Readiness {
+        state: ItemState::Ready,
+        summary: summary.into(),
+        git: Item {
+            state: ItemState::Ready,
+            message: "Git is installed.".into(),
+        },
+        gh: Item {
+            state: ItemState::Ready,
+            message: "GitHub CLI is signed in.".into(),
+        },
+        identity: Item {
+            state: ItemState::Ready,
+            message: "Git identity is set.".into(),
+        },
+        push: Item {
+            state: ItemState::Ready,
+            message: "HTTPS push credentials are ready.".into(),
+        },
+        windows_shell: None,
+        name: Some("octo".into()),
+        email: Some("1+octo@users.noreply.github.com".into()),
+        details: Vec::new(),
+        checking: false,
+    }
+}
+
+#[test]
+fn get_uses_cache_while_refresh_detects_newly_installed_git_read_only() {
+    let _lock = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_cache_for_test();
+
+    let runner = MockRunner::new();
+    runner.set(
+        "git",
+        &["config", "--global", "--get", "user.name"],
+        fail(1),
+    );
+    runner.set(
+        "git",
+        &["config", "--global", "--get", "user.email"],
+        fail(1),
+    );
+    runner.set("git", &["config", "--get", "user.name"], fail(1));
+    runner.set("git", &["config", "--get", "user.email"], fail(1));
+    let api = MockApi::new();
+    api.set(
+        "/user",
+        HttpAnswer {
+            status: 200,
+            scopes: "repo".into(),
+            body: br#"{"id":99,"login":"octo-user","name":"Robin Lee"}"#.to_vec(),
+        },
+    );
+    api.set(
+        "/user/emails",
+        HttpAnswer {
+            status: 404,
+            scopes: String::new(),
+            body: br#"{"message":"Not Found"}"#.to_vec(),
+        },
+    );
+    let dir = temp_cfg("refresh-ro");
+    use nyx_agent::route::providers::{set_named_key, use_vault_for, MemoryVault, NamedKey};
+    use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    set_named_key(&dir, NamedKey::GithubToken, "sk-abcdefghijklmnopqrstuv").unwrap();
+
+    // Even if a caller passes apply: true, get_with_deps must force read-only mode.
+    let deps = Deps {
+        runner: &runner,
+        api: &api,
+        platform: Platform::Linux,
+        apply: true,
+    };
+
+    let first = get_with_deps(&dir, &deps, false);
+    assert_eq!(first.git.state, ItemState::Missing);
+
+    runner.set_which("git", "/usr/bin/git");
+
+    let still_cached = get_with_deps(&dir, &deps, false);
+    assert_eq!(still_cached.git.state, ItemState::Missing);
+
+    let refreshed = get_with_deps(&dir, &deps, true);
+    assert_eq!(refreshed.git.state, ItemState::Ready);
+
+    let after_cache = get_with_deps(&dir, &deps, false);
+    assert_eq!(after_cache.git.state, ItemState::Ready);
+
+    let writes: Vec<_> = runner
+        .calls()
+        .into_iter()
+        .filter(|c| {
+            c.contains("config --global user.")
+                || c.contains("setup-git")
+                || c.contains("auth login")
+                || c.contains("Set-ExecutionPolicy")
+        })
+        .collect();
+    assert!(
+        writes.is_empty(),
+        "refresh must not write settings: {writes:?}"
+    );
+}
+
+#[test]
+fn older_refresh_cannot_overwrite_newer_ensure_or_discard_and_avoids_flight_deadlock() {
+    let _lock = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_cache_for_test();
+
+    // 1. Older refresh must not overwrite a newer ensure result.
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let runner = Arc::new(BlockingRunner {
+        started: started_tx,
+        release: Mutex::new(release_rx),
+        signaled: AtomicBool::new(false),
+        which: HashMap::new(),
+    });
+    let dir = temp_cfg("refresh-gen-ensure");
+    let runner_t = Arc::clone(&runner);
+    let dir_t = dir.clone();
+    let handle = std::thread::spawn(move || {
+        let api = MockApi::new();
+        let deps = Deps {
+            runner: runner_t.as_ref(),
+            api: &api,
+            platform: Platform::Linux,
+            apply: false,
+        };
+        get_with_deps(&dir_t, &deps, true)
+    });
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("refresh entered which(git)");
+    let newer_gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let newer = ready_snap("newer ensure snapshot");
+    store(newer_gen, newer.clone());
+    release_tx.send(()).unwrap();
+
+    let older_out = handle.join().unwrap();
+    assert_eq!(older_out.git.state, ItemState::Missing);
+    let after = cached().expect("cache populated");
+    assert_eq!(after.summary, newer.summary);
+    assert_eq!(after.state, ItemState::Ready);
+
+    // 2. Older refresh must not overwrite discard().
+    let (started_tx2, started_rx2) = std::sync::mpsc::channel();
+    let (release_tx2, release_rx2) = std::sync::mpsc::channel();
+    let mut which_git = HashMap::new();
+    which_git.insert("git".into(), PathBuf::from("/usr/bin/git"));
+    let runner2 = Arc::new(BlockingRunner {
+        started: started_tx2,
+        release: Mutex::new(release_rx2),
+        signaled: AtomicBool::new(false),
+        which: which_git,
+    });
+    let runner2_t = Arc::clone(&runner2);
+    let dir2_t = dir.clone();
+    let handle2 = std::thread::spawn(move || {
+        let api = MockApi::new();
+        let deps = Deps {
+            runner: runner2_t.as_ref(),
+            api: &api,
+            platform: Platform::Linux,
+            apply: false,
+        };
+        get_with_deps(&dir2_t, &deps, true)
+    });
+
+    started_rx2
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second refresh entered which(git)");
+    discard();
+    release_tx2.send(()).unwrap();
+
+    let older_out2 = handle2.join().unwrap();
+    assert_eq!(older_out2.git.state, ItemState::Ready);
+    assert_eq!(
+        cached().expect("disconnected cache").state,
+        ItemState::Disconnected
+    );
+
+    // 3. Holding flight() lock must not deadlock get_with_deps(..., true).
+    let _flight_guard = flight().lock().unwrap_or_else(|e| e.into_inner());
+    let fast_runner = MockRunner::new();
+    fast_runner.set_which("git", "/usr/bin/git");
+    let fast_api = MockApi::new();
+    let fast_deps = Deps {
+        runner: &fast_runner,
+        api: &fast_api,
+        platform: Platform::Linux,
+        apply: false,
+    };
+    let out = get_with_deps(&dir, &fast_deps, true);
+    assert_eq!(out.git.state, ItemState::Ready);
 }
