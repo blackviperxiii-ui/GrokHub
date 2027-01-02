@@ -4,6 +4,8 @@
 //! the file, and `read_file` reads it back, but only from its own
 //! workspace's folder ([`find`]). Nothing is written in the workspace, so a
 //! helper's sealed work and the project's git status never see these files.
+//! The full text behind a summarized or aged-out tool result is kept in the
+//! same folder ([`save_kept`]), with a larger pool of its own.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -16,7 +18,11 @@ const SPOOL_DIR: &str = "tool-output";
 /// Saved outputs kept, newest first, across every workspace's folder. Each
 /// file holds the whole output of its command.
 pub(crate) const SPOOL_KEEP: usize = 20;
+/// Full texts of summarized and aged-out results kept, newest first. One trim
+/// pass can save dozens, so they have a pool apart from [`SPOOL_KEEP`].
+pub(crate) const KEPT_KEEP: usize = 500;
 const PREFIX: &str = "shell-";
+const KEPT_PREFIX: &str = "kept-";
 const SUFFIX: &str = ".txt";
 /// Tags the output of a command that fetched from outside: it reads back fenced.
 const FETCHED: &str = "-fetched";
@@ -114,6 +120,25 @@ fn is_spool_name(name: &str) -> bool {
     name.starts_with(PREFIX) && name.ends_with(SUFFIX)
 }
 
+fn is_kept_name(name: &str) -> bool {
+    name.starts_with(KEPT_PREFIX) && name.ends_with(SUFFIX)
+}
+
+/// Whether [`save_kept`] wrote the saved output at `path`.
+pub(crate) fn is_kept(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_kept_name)
+}
+
+fn is_saved_name(name: &str) -> bool {
+    is_spool_name(name) || is_kept_name(name)
+}
+
+fn is_fetched_name(name: &str) -> bool {
+    name.ends_with(&format!("{FETCHED}{SUFFIX}"))
+}
+
 fn strip_verbatim(raw: &str) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = raw
         .strip_prefix(r"\\?\UNC\")
@@ -135,10 +160,64 @@ fn strip_verbatim(raw: &str) -> std::borrow::Cow<'_, str> {
 /// names still hold), owner-only on unix. The path, with `/`
 /// separators, or `None` when it could not be written.
 pub(crate) fn save(keep: &Keep<'_>, text: &str) -> Option<String> {
+    let path = write(keep, PREFIX, "", text)?;
+    prune(&root());
+    Some(path)
+}
+
+/// Save `text` as [`save`] does, under `key` (a chat and a handle, with no
+/// path separators) so [`kept_path`] finds it again. A second save under the
+/// same key replaces the first.
+pub(crate) fn save_kept(keep: &Keep<'_>, key: &str, text: &str) -> Option<String> {
+    let old = kept_path(keep.workspace, key);
+    let path = write(keep, KEPT_PREFIX, &format!(".{key}."), text)?;
+    if let Some(old) = old {
+        if remove_file_with_retry(&old).is_err() {
+            enqueue_pending_delete(old);
+        }
+    }
+    prune_pool(&root(), is_kept_name, KEPT_KEEP);
+    Some(path)
+}
+
+/// The file [`save_kept`] wrote under `key` for `workspace`.
+pub(crate) fn kept_path(workspace: &Path, key: &str) -> Option<PathBuf> {
+    let marker = format!(".{key}.");
+    std::fs::read_dir(spool_dir(workspace))
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            is_kept_name(&name) && name.contains(&marker)
+        })
+        .map(|entry| entry.path())
+        .max()
+}
+
+/// Whether `path` has the shape of a saved output that holds outside text.
+/// Read from the path alone, so it holds on any thread and for any workspace.
+pub(crate) fn holds_outside(path: &Path) -> bool {
+    let name = |p: Option<&Path>| {
+        p.and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let file = name(Some(path));
+    if !is_saved_name(&file) || !is_fetched_name(&file) {
+        return false;
+    }
+    let folder = name(path.parent());
+    folder.len() == 16
+        && folder.bytes().all(|b| b.is_ascii_hexdigit())
+        && name(path.parent().and_then(Path::parent)) == SPOOL_DIR
+}
+
+fn write(keep: &Keep<'_>, prefix: &str, key: &str, text: &str) -> Option<String> {
     let seq = SEQ.fetch_add(1, Ordering::Relaxed) % 10_000;
     let tag = if keep.outside { FETCHED } else { "" };
     let name = format!(
-        "{PREFIX}{:013}-{}-{seq:04}{tag}{SUFFIX}",
+        "{prefix}{:013}-{}-{seq:04}{key}{tag}{SUFFIX}",
         nyx_core::now_ms(),
         std::process::id()
     );
@@ -148,7 +227,6 @@ pub(crate) fn save(keep: &Keep<'_>, text: &str) -> Option<String> {
         body = crate::held::redact(session, &body);
     }
     crate::harness::private_write(&path, body.as_bytes()).ok()?;
-    prune(&root());
     let display = path.to_string_lossy();
     let clean = strip_verbatim(&display);
     Some(clean.replace('\\', "/"))
@@ -239,6 +317,10 @@ pub(crate) fn gc_pending() -> usize {
 /// errors (such as Windows sharing violations) retry briefly and fall back to
 /// a deferred GC queue retried on subsequent prunes.
 fn prune(root: &Path) {
+    prune_pool(root, is_spool_name, SPOOL_KEEP);
+}
+
+fn prune_pool(root: &Path, in_pool: fn(&str) -> bool, keep: usize) {
     gc_pending();
     let Ok(folders) = std::fs::read_dir(root) else {
         return;
@@ -253,7 +335,7 @@ fn prune(root: &Path) {
         for entry in entries.flatten() {
             folder_count += 1;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if is_spool_name(&name) {
+            if in_pool(&name) {
                 files.push((name, entry.path()));
             }
         }
@@ -261,11 +343,11 @@ fn prune(root: &Path) {
             let _ = std::fs::remove_dir(&folder_path);
         }
     }
-    if files.len() <= SPOOL_KEEP {
+    if files.len() <= keep {
         return;
     }
     files.sort();
-    let old = files.len() - SPOOL_KEEP;
+    let old = files.len() - keep;
     for (_, path) in files.into_iter().take(old) {
         if remove_file_with_retry(&path).is_err() {
             enqueue_pending_delete(path);
@@ -280,13 +362,13 @@ fn prune(root: &Path) {
 
 /// The saved output `raw` names, when it is one of `workspace`'s: the real
 /// path, and whether it was fetched from outside. `raw` must be absolute and
-/// name a `shell-*.txt` file whose real parent is this workspace's folder,
+/// name a `shell-*.txt` or `kept-*.txt` file whose real parent is this workspace's folder,
 /// so a link out of the folder, another project's outputs and every other
 /// config file stay out of reach.
 pub(crate) fn find(workspace: &Path, raw: &str) -> Option<(PathBuf, bool)> {
     let cleaned = strip_verbatim(raw.trim());
     let path = Path::new(cleaned.as_ref());
-    if !path.is_absolute() || !is_spool_name(path.file_name()?.to_str()?) {
+    if !path.is_absolute() || !is_saved_name(path.file_name()?.to_str()?) {
         return None;
     }
     let real = path.canonicalize().ok()?;
@@ -295,10 +377,10 @@ pub(crate) fn find(workspace: &Path, raw: &str) -> Option<(PathBuf, bool)> {
         return None;
     }
     let name = real.file_name()?.to_str()?;
-    if !is_spool_name(name) {
+    if !is_saved_name(name) {
         return None;
     }
-    let fetched = name.ends_with(&format!("{FETCHED}{SUFFIX}"));
+    let fetched = is_fetched_name(name);
     Some((real, fetched))
 }
 
@@ -414,6 +496,36 @@ mod tests {
         let other = root.join("other");
         std::fs::create_dir_all(&other).unwrap();
         assert_eq!(find(&other, &plain), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kept_texts_have_their_own_pool_and_replace_by_key() {
+        let root = crate::harness::test_dir("spool-kept");
+        let cfg = root.join("cfg");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let shell = save(&keep(&ws, false), "shell").expect("saved");
+        let first = save_kept(&keep(&ws, false), "s.to-c1", "one").expect("saved");
+        let second = save_kept(&keep(&ws, true), "s.to-c1", "two").expect("saved");
+        for i in 0..30 {
+            save_kept(&keep(&ws, false), &format!("s.to-x{i}"), "x").expect("saved");
+        }
+        assert!(!Path::new(&first).exists());
+        assert!(Path::new(&shell).exists());
+        assert_eq!(saved_files(&cfg).len(), 32);
+        let found = kept_path(&ws, "s.to-c1").expect("kept");
+        assert_eq!(std::fs::read_to_string(&found).unwrap(), "two");
+        assert_eq!(find(&ws, &second).map(|(_, outside)| outside), Some(true));
+        assert!(holds_outside(&found));
+        assert!(!holds_outside(Path::new(&shell)));
+        assert!(!holds_outside(&ws.join("kept-1-fetched.txt")));
+
+        prune_pool(&cfg.join(SPOOL_DIR), is_kept_name, 10);
+        assert_eq!(saved_files(&cfg).len(), 11);
+        assert_eq!(kept_path(&ws, "s.to-c1"), None);
+        assert!(kept_path(&ws, "s.to-x29").is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 

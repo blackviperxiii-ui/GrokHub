@@ -108,8 +108,8 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     if raw.is_empty() {
         return ToolOutput::err("target_file is required");
     }
-    // A long shell output this workspace's command saved, named in its
-    // answer's marker. Everything else stays inside the workspace.
+    // A long shell output or the full text of a summarized result this
+    // workspace's chat saved, named in its answer's marker. Everything else stays inside the workspace.
     let spooled = super::spool::find(workspace, &raw).or_else(|| {
         session
             .and_then(super::project_folder::initial_workspace)
@@ -199,11 +199,16 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
             .then(|| crate::local_harness::hashline::Labels::for_session(session));
         numbered_lines(&lines, start, end, sparse)
     };
-    // A saved output reads back as the command's answer did: plain, or
-    // fenced when the command fetched from outside.
-    if let Some((_, fetched)) = spooled {
-        if fetched {
-            return ToolOutput::ok(super::fence::fence("read_file:shell", &out));
+    // A saved output reads back as the tool's answer did: plain, or fenced
+    // when it held outside text.
+    if let Some((saved, fetched)) = &spooled {
+        if *fetched {
+            let source = if super::spool::is_kept(saved) {
+                "read_file:stored"
+            } else {
+                "read_file:shell"
+            };
+            return ToolOutput::ok(super::fence::fence(source, &out));
         }
         return ToolOutput::ok(out);
     }
@@ -609,6 +614,34 @@ mod tests {
     fn check_read_size_enforces_cap() {
         assert!(check_read_size(MAX_READ_BYTES).is_ok());
         assert!(check_read_size(MAX_READ_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn a_kept_result_reads_back_as_it_was_saved_even_after_a_switch() {
+        let root = crate::harness::test_dir("read-kept");
+        let _cfg = crate::perm::ConfigGuard::set(root.join("cfg"));
+        let (initial_ws, bound_ws) = (root.join("initial"), root.join("bound"));
+        fs::create_dir_all(&initial_ws).unwrap();
+        fs::create_dir_all(&bound_ws).unwrap();
+        let session = format!("read-kept-{}", std::process::id());
+        super::super::project_folder::set_initial_workspace(&session, &initial_ws);
+        let save = |key: &str, outside: bool| {
+            let keep = super::super::spool::Keep {
+                workspace: &initial_ws,
+                session: Some(&session),
+                outside,
+            };
+            super::super::spool::save_kept(&keep, key, "saved line\n").unwrap()
+        };
+        let read = |path: String| run(&bound_ws, Some(&session), &json!({"target_file": path}));
+        assert_eq!(read(save("s.to-a", false)).text, "1|saved line\n");
+        let fenced = read(save("s.to-b", true)).text;
+        assert!(
+            fenced.starts_with("<<<UNTRUSTED source=read_file:stored "),
+            "{fenced}"
+        );
+        super::super::fence::reset_run_nonce_for_tests();
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
