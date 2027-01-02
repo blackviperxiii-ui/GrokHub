@@ -31,6 +31,9 @@ struct Sets {
     trusted_hosts: HashSet<String>,
     /// What the person wrote for this turn, without attached or app-supplied text.
     ask: String,
+    /// Calls refused for want of consent on the turn before this one, as
+    /// [`call_key`] gives them. A "yes" now agrees to those calls.
+    refused: Vec<(String, String)>,
 }
 
 /// One run's value sets, shared with its batch workers and subagents.
@@ -129,6 +132,7 @@ pub fn begin(history: &[InputItem], recall: &[String], workspace: &Path, depth: 
                         _ => None,
                     })
                     .unwrap_or_default();
+                sets.refused = refused_before(history);
             }
         }
         for item in history {
@@ -158,6 +162,96 @@ fn own_ask(text: &str) -> String {
         return String::new();
     }
     own
+}
+
+/// What makes two calls the same action: the command and where it runs for
+/// a shell call, every argument for any other.
+fn call_key(name: &str, arguments: &str) -> (String, String) {
+    let (name, arguments) = unwrap_use_tool(name, arguments);
+    let parsed: serde_json::Value = serde_json::from_str(&arguments).unwrap_or_default();
+    let line = matches!(name.as_str(), "run_terminal_command" | "monitor")
+        .then(|| crate::tools::shell::command_with_dir(&parsed))
+        .flatten();
+    let what = match line {
+        Some(line) => line.trim().to_string(),
+        None if parsed.is_null() => arguments,
+        None => parsed.to_string(),
+    };
+    (name, what)
+}
+
+/// Whether `item` is a message the person sent, not a note the app added.
+fn from_person(item: &InputItem) -> bool {
+    let InputItem::Message { role, content } = item else {
+        return false;
+    };
+    if role != "user" || crate::compact::is_app_note(item) {
+        return false;
+    }
+    let Some(text) = content.iter().find_map(|part| match part {
+        ContentPart::InputText(text) => Some(text.as_str()),
+        _ => None,
+    }) else {
+        return true;
+    };
+    let visible = crate::prefix_cache::visible_user_text(text);
+    let tool_image = text.starts_with("image from ")
+        && content
+            .iter()
+            .any(|part| matches!(part, ContentPart::InputImage(_)));
+    !tool_image && !crate::brain::is_app_written(visible)
+}
+
+/// The calls refused for want of consent between the person's last two
+/// messages. `history` ends with this turn's message.
+fn refused_before(history: &[InputItem]) -> Vec<(String, String)> {
+    let mut turns = history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, item)| from_person(item))
+        .map(|(i, _)| i);
+    let Some(now) = turns.next() else {
+        return Vec::new();
+    };
+    let before = &history[turns.next().map_or(0, |i| i + 1)..now];
+    before
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::FunctionCallOutput { call_id, output }
+                if crate::harness::is_missing_consent(
+                    crate::tools::without_error_line(output).trim_start(),
+                ) =>
+            {
+                Some(call_id)
+            }
+            _ => None,
+        })
+        .filter_map(|id| {
+            before.iter().find_map(|item| match item {
+                InputItem::FunctionCall {
+                    call_id,
+                    name,
+                    arguments,
+                } if call_id == id => Some(call_key(name, arguments)),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+/// Whether this turn's message says yes to `name` with `arguments`, a call
+/// refused on the turn before.
+pub(crate) fn agreed_to(name: &str, arguments: &str) -> bool {
+    let Some(trace) = current() else {
+        return false;
+    };
+    let ask = current_ask();
+    let sets = trace.lock();
+    !sets.refused.is_empty()
+        && sets.ask == ask
+        && crate::harness::asked::affirms(&ask)
+        && sets.refused.contains(&call_key(name, arguments))
 }
 
 /// Record the current turn's own words. A subagent keeps its parent's.

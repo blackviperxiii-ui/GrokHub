@@ -1,14 +1,18 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   codeNewBranch,
   codeShipPlan,
   codeShipRun,
+  getQueue,
   shipCommit,
   shipStatus,
+  shipWaive,
   type CodeShipAction,
   type CodeShipPlan,
   type CodeShipped,
+  type Review,
   type ReviewFinding,
+  type ShipDraft,
   type ShipStatus,
 } from "../../api";
 import { errorText } from "../../errorText";
@@ -16,6 +20,7 @@ import { ConfirmRow } from "../../ui";
 import { ChangesCard } from "./ChangesCard";
 import { ConflictFiles, conflictCount } from "./ConflictFiles";
 import { RevertCommits } from "./RevertCommits";
+import { FlaggedPlaces, WaiveBlockers, onlyMessageBlocks } from "./ShipFixes";
 import { chatConflicts, type Conflicts } from "./api";
 import {
   CHAT_ACTIONS,
@@ -283,7 +288,18 @@ function ShipCard({ conversationId, busy }: { conversationId: string; busy: bool
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [reverting, setReverting] = useState(false);
   const [reverted, setReverted] = useState<string | null>(null);
-  const committed = status?.shipped ?? null;
+  const [message, setMessage] = useState<string | null>(null);
+  const [allowed, setAllowed] = useState<string[]>([]);
+  const [review, setReview] = useState<Review | null>(null);
+  // What the next read of the status asks for; none until the person edits.
+  const draft = useRef<ShipDraft | null>(null);
+  const clean = !!status?.commit && status.commit.files.length + status.commit.more === 0;
+  // Commits made outside the card ship too, from a branch that takes them.
+  const outside =
+    !!status?.commit && !status.checks?.newBranch && (clean || status.commit.commits.length > 0);
+  const committed = status?.shipped ?? (outside ? status!.commit!.head : null);
+  const reviewState = status?.checks?.review.state;
+  const waivable = reviewState === "blockers" || (reviewState === "stale" && outside);
 
   useEffect(() => {
     let cancelled = false;
@@ -329,7 +345,7 @@ function ShipCard({ conversationId, busy }: { conversationId: string; busy: bool
 
   useEffect(() => {
     let cancelled = false;
-    shipStatus(conversationId).then(
+    (draft.current ? shipStatus(conversationId, draft.current) : shipStatus(conversationId)).then(
       (next) => {
         if (cancelled) return;
         setStatus(next);
@@ -343,6 +359,22 @@ function ShipCard({ conversationId, busy }: { conversationId: string; busy: bool
       cancelled = true;
     };
   }, [conversationId, reads]);
+
+  useEffect(() => {
+    if (!waivable) return;
+    let cancelled = false;
+    getQueue(conversationId).then(
+      (queue) => {
+        if (!cancelled) setReview(queue.review ?? null);
+      },
+      (err) => {
+        if (!cancelled) setError(errorText(err));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [conversationId, waivable, status]);
 
   async function step(run: () => Promise<void>) {
     setWorking(true);
@@ -367,6 +399,55 @@ function ShipCard({ conversationId, busy }: { conversationId: string; busy: bool
   const checks = status.checks;
   const inConflict = conflicts?.files.length ?? 0;
   const blocks = shipBlocks(plans);
+  const text = message ?? commit?.message ?? "";
+  const edited = message !== null && message !== commit?.message;
+
+  const reread = async (next: ShipDraft) => {
+    draft.current = next;
+    const read = await shipStatus(conversationId, next);
+    setStatus(read);
+    return read;
+  };
+
+  const askCommit = () => {
+    if (!edited) {
+      setAsking("commit");
+      return;
+    }
+    void step(async () => {
+      const read = await reread({ message: text, allowed });
+      if (read.commit?.confirm) setAsking("commit");
+    });
+  };
+
+  const allow = (next: string[]) =>
+    void step(async () => {
+      setAsking(null);
+      await reread({ message, allowed: next });
+      setAllowed(next);
+    });
+
+  const waive = (shown: Review, index: number) =>
+    void step(async () => {
+      const queue = await shipWaive(conversationId, shown.tree, shown.atMs, index);
+      setReview(queue.review ?? null);
+      setReads((n) => n + 1);
+    });
+
+  const fixes = commit && !status.shipped && !checks?.newBranch && (
+    <>
+      {waivable && review && review.tree === commit.tree && (
+        <WaiveBlockers review={review} busy={busy || working} onWaive={(index) => waive(review, index)} />
+      )}
+      <FlaggedPlaces
+        hits={checks?.secrets ?? []}
+        tree={commit.tree}
+        allowed={allowed}
+        busy={working}
+        onAllow={clean ? undefined : allow}
+      />
+    </>
+  );
   return (
     <>
       {error && <p className="card-detail-line plain">{error}</p>}
@@ -410,14 +491,25 @@ function ShipCard({ conversationId, busy }: { conversationId: string; busy: bool
             </button>
           </div>
         </>
-      ) : status.blocked.length > 0 ? (
-        <CommitBlocks why={status.blocked} />
-      ) : commit?.confirm ? (
+      ) : clean ? (
+        <>
+          <p className="card-detail-line plain">Nothing to commit on {checks?.branch}.</p>
+          {fixes}
+        </>
+      ) : status.blocked.length > 0 && !onlyMessageBlocks(status.blocked) ? (
+        <>
+          <CommitBlocks why={status.blocked} />
+          {fixes}
+        </>
+      ) : commit && (commit.confirm || status.blocked.length > 0) ? (
         <>
           <p className="card-detail-line plain">
             {commit.files.length + commit.more} {commit.files.length + commit.more === 1 ? "file" : "files"} on{" "}
-            {checks?.branch}: “{commit.message.split("\n")[0]}”
+            {checks?.branch}
+            {asking === "commit" && `: “${commit.message.split("\n")[0]}”`}
           </p>
+          {fixes}
+          {status.blocked.length > 0 && !edited && <CommitBlocks why={status.blocked} />}
           {asking === "commit" ? (
             <ConfirmRow
               question="Commit this change?"
@@ -427,7 +519,10 @@ function ShipCard({ conversationId, busy }: { conversationId: string; busy: bool
               busy={working}
               onConfirm={() =>
                 void step(async () => {
-                  const done = await shipCommit(conversationId, commit.message, [], commit.confirm!);
+                  const done = await shipCommit(conversationId, commit.message, allowed, commit.confirm!);
+                  draft.current = null;
+                  setMessage(null);
+                  setAllowed([]);
                   setAsking(null);
                   setStatus(done.status);
                 })
@@ -435,18 +530,33 @@ function ShipCard({ conversationId, busy }: { conversationId: string; busy: bool
               onCancel={() => setAsking(null)}
             />
           ) : (
-            <div className="card-buttons">
-              <button type="button" disabled={working} onClick={() => setAsking("commit")}>
-                Commit
-              </button>
-            </div>
+            <>
+              <textarea
+                className="chat-action-message"
+                aria-label="Commit message"
+                placeholder="Commit message"
+                rows={2}
+                value={text}
+                disabled={working}
+                onChange={(e) => {
+                  setMessage(e.target.value);
+                  draft.current = { message: e.target.value, allowed };
+                }}
+              />
+              <div className="card-buttons">
+                <button type="button" disabled={working} onClick={askCommit}>
+                  Commit
+                </button>
+              </div>
+            </>
           )}
         </>
       ) : (
         <p className="card-detail-line plain">Nothing to commit.</p>
       )}
-      {status.shipped &&
-        (asking && asking !== "commit" ? (
+      {committed &&
+        asking !== "commit" &&
+        (asking ? (
           <ConfirmRow
             question={`${SHIP_WORDS[asking.action].verb} ${asking.branch ?? "this branch"}?`}
             detail={<code>{asking.command}</code>}

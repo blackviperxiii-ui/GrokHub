@@ -242,6 +242,20 @@ pub fn base_for(session: &str) -> Result<Option<Base>, String> {
     read_json(session, BASE_FILE)
 }
 
+/// Moves the session's base to `head` once the old one went stale
+/// ([`ship_tree::since_base`]).
+pub fn move_base(session: &str, head: &str) -> Result<(), String> {
+    let Some(mut base) = base_for(session)? else {
+        return Ok(());
+    };
+    if base.head == head {
+        return Ok(());
+    }
+    base.head = head.to_string();
+    let body = serde_json::to_vec_pretty(&base).map_err(|err| err.to_string())?;
+    write_record(session, BASE_FILE, &body)
+}
+
 /// What stands between two saved plans in the record.
 #[cfg(test)]
 const LATER_PLAN: &str = "Saved after that; where the two differ, this one counts:";
@@ -371,9 +385,9 @@ fn read_change(session: &str, folder: &Path) -> Result<(Anchor, String), String>
     if !same_folder(Path::new(&base.project), &snap.top) {
         return Err("this session began in another project folder".into());
     }
-    let commits = ship_tree::commits_since(&snap.top, &base.head, &snap.head)?;
-    let changes = snap.changes(&base.head)?;
-    let (diff, cut, not_shown) = snap.diff(&base.head, DIFF_MAX)?;
+    let (base, commits) = ship_tree::since_base(&snap.top, &base.head, &snap.head)?;
+    let changes = snap.changes(&base)?;
+    let (diff, cut, not_shown) = snap.diff(&base, DIFF_MAX)?;
     let part = cut
         || [commits.len(), changes.len(), not_shown.len()]
             .iter()
@@ -417,7 +431,7 @@ fn read_change(session: &str, folder: &Path) -> Result<(Anchor, String), String>
     text.push_str(&crate::tools::fence::fence_workspace(&diff));
     let anchor = Anchor {
         project: snap.top.to_string_lossy().into_owned(),
-        base: base.head,
+        base,
         head: snap.head.clone(),
         commits: commits.into_iter().map(|commit| commit.sha).collect(),
         tree: snap.tree.clone(),
@@ -563,6 +577,7 @@ impl Run {
             waived: Vec::new(),
         };
         let body = serde_json::to_vec_pretty(&review).map_err(|err| err.to_string())?;
+        move_base(session, &review.base)?;
         write_record(session, REVIEW_FILE, &body)?;
         crate::tasks::mark_changed(root_session(session));
         Ok(())
@@ -986,11 +1001,43 @@ mod tests {
         // The repository's own config names a program.
         let session = "review-unread-d";
         note_base(session, &project);
-        git(&project, &["config", "core.sshCommand", "ssh -i key"]);
+        git(&project, &["config", "core.gitProxy", "proxy"]);
         assert_eq!(
             unread(session, &project).0,
-            "this repository's own git config sets core.sshcommand; commit from your terminal"
+            "this repository's own git config sets core.gitproxy; commit from your terminal"
         );
+    }
+
+    #[test]
+    fn a_review_after_a_rebase_reads_from_upstream_and_keeps_that_base() {
+        let (_cfg, project, first) = fixture("review-rebased");
+        let session = "review-rebased";
+        git(&project, &["config", "core.sshCommand", "ssh -i key"]);
+        git(&project, &["config", "filter.lfs.clean", "cat"]);
+        let old = commit(&project, "up.txt", "one\n", "upstream one");
+        git(&project, &["switch", "-c", "work/one"]);
+        note_base(session, &project);
+        commit(&project, "mine.txt", "mine\n", "mine");
+        git(&project, &["checkout", "--detach", &first]);
+        let upstream = commit(&project, "up.txt", "two\n", "rewritten");
+        git(
+            &project,
+            &["update-ref", "refs/remotes/origin/main", &upstream],
+        );
+        git(&project, &["rebase", "--onto", &upstream, &old, "work/one"]);
+        let mine = git(&project, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let (task, run) = begin(session, &project, "look");
+        assert!(task.contains("Changed files (1):\nA mine.txt"), "{task}");
+        assert_eq!(base_for(session).unwrap().unwrap().head, old);
+        assert_eq!(
+            run.end(session, &project, Some(CARD), &StopReason::EndTurn),
+            None
+        );
+        let review = review_for(session).unwrap().expect("a review");
+        assert_eq!(review.base, upstream);
+        assert_eq!(review.commits, [mine]);
+        assert_eq!(base_for(session).unwrap().unwrap().head, upstream);
     }
 
     #[test]

@@ -268,7 +268,7 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
             } else {
                 GateOutcome::Refuse {
                     reason: format!(
-                        "hard-class {}: {} cannot be backed up and the user has not asked for it in this turn. Nothing was run. Tell the user what you wanted to do; they can ask for that action in chat.",
+                        "hard-class {}: {} cannot be backed up and the user has not asked for it in this turn. Nothing was run. Tell the user what you wanted to do; they can ask for that action in chat or answer yes.",
                         class.as_str(),
                         class.label()
                     ),
@@ -394,6 +394,7 @@ fn explicit_consent(class: HardClass, step: &Step<'_>) -> bool {
     }
     let ask = crate::harness::provenance::current_ask();
     asks_for(class, &name, command, &parsed, &ask)
+        || crate::harness::provenance::agreed_to(&name, &arguments)
 }
 
 /// One plain git command that only reads the repository.
@@ -510,17 +511,6 @@ fn git_inspection(command: &str) -> bool {
     })
 }
 
-fn normalized(text: &str) -> String {
-    let words: Vec<String> = text
-        .to_lowercase()
-        .replace(['\'', '’'], "")
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect();
-    format!(" {} ", words.join(" "))
-}
-
 fn asks_for(
     class: HardClass,
     name: &str,
@@ -618,80 +608,45 @@ fn asks_for(
         ],
         HardClass::PhysicalAccess => &["unlock", "open", "disarm", "print", "heat"],
     };
-    let lower = ask.to_lowercase().replace(" but ", ";");
-    // A dot inside an address or file name does not end a sentence.
-    let chars: Vec<char> = lower.chars().collect();
-    let separated: String = chars
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let sentence_dot =
-                *c == '.' && chars.get(i + 1).is_none_or(|next| next.is_whitespace());
-            if sentence_dot || matches!(c, '!' | '?' | ';' | '\n') {
-                '\n'
-            } else {
-                *c
-            }
-        })
-        .collect();
-    separated
-        .split('\n')
-        .filter(|clause| !clause.trim().is_empty())
-        .any(|clause| {
-            let words = normalized(clause);
-            let has = |phrase: &str| words.contains(&normalized(phrase));
-            let negated = [
-                "dont",
-                "do not",
-                "never",
-                "not",
-                "no",
-                "without",
-                "avoid",
-                "cancel",
-                "shouldnt",
-                "wont",
-                "cant",
-                "cannot",
-                "mustnt",
-                "dont ever",
+    let asked = crate::harness::asked::Asked::read(ask);
+    let long = |text: &str, min: usize| text.chars().filter(|c| c.is_alphanumeric()).count() >= min;
+    if command.is_some_and(|c| long(c, 2) && asked.exactly(c)) {
+        return true;
+    }
+    if name.contains('_') && asked.exactly(name) {
+        return true;
+    }
+    if class == HardClass::OutsideValue {
+        // The person named the value, or says to use the one found.
+        let named = args.as_object().is_some_and(|map| {
+            map.values()
+                .filter_map(|v| v.as_str())
+                .any(|v| long(v, 3) && asked.exactly(v))
+        });
+        return named
+            || [
+                "use the address",
+                "use that address",
+                "use the value",
+                "use that value",
             ]
             .iter()
-            .any(|n| has(n));
-            if negated {
-                return false;
-            }
-            if let Some(command) = command {
-                let cmd = normalized(command);
-                if cmd.trim().len() >= 2 && words.contains(&cmd) {
-                    return true;
-                }
-            }
-            if name.contains('_') && has(name) {
-                return true;
-            }
-            if class == HardClass::OutsideValue {
-                // The person named the value, or says to use the one found.
-                let named = args.as_object().is_some_and(|map| {
-                    map.values().filter_map(|v| v.as_str()).any(|v| {
-                        let v = normalized(v);
-                        v.trim().len() >= 3 && words.contains(&v)
-                    })
-                });
-                return named
-                    || has("use the address")
-                    || has("use that address")
-                    || has("use the value")
-                    || has("use that value");
-            }
-            if crate::tools::blender::is_script(name)
-                && class == HardClass::IrreversibleOs
-                && ["script", "python", "blender"].iter().any(|w| has(w))
-            {
-                return true;
-            }
-            verbs.iter().any(|verb| has(verb))
-        })
+            .any(|w| asked.action(w));
+    }
+    if crate::tools::blender::is_script(name)
+        && class == HardClass::IrreversibleOs
+        && ["script", "python", "blender"]
+            .iter()
+            .any(|w| asked.action(w))
+    {
+        return true;
+    }
+    verbs.iter().any(|verb| {
+        asked.action(verb)
+            || crate::harness::asked::also(verb)
+                .iter()
+                .any(|other| asked.action(other))
+    })
 }
 
 pub fn decide_harness(
@@ -889,6 +844,52 @@ mod tests {
         ] {
             let _ask = crate::harness::provenance::ask_for_test(ask);
             assert_refused(decide(push));
+        }
+        for ask in [
+            "commit and push, don't touch main",
+            "Open PRs for these",
+            "open pull requests for both",
+            "no rush, push when done",
+            "pushing now please",
+            "Don't forget to push",
+        ] {
+            let _ask = crate::harness::provenance::ask_for_test(ask);
+            assert_eq!(decide(push), GateOutcome::Allow, "{ask}");
+        }
+        for ask in [
+            "yes",
+            "go ahead",
+            "Fix it, but don't push",
+            "Do not commit or push",
+            "Fix it without pushing",
+            "I don't want you to push this",
+            "Please don't, under any circumstances, push",
+            "Pushing is not allowed",
+            "push? no",
+            "Cancel the push",
+            "Stop pushing",
+            "Push nothing",
+            "You shouldn't be pushing",
+        ] {
+            let _ask = crate::harness::provenance::ask_for_test(ask);
+            assert!(matches!(decide(push), GateOutcome::Refuse { .. }), "{ask}");
+        }
+        let click = |label: &str| {
+            let args = serde_json::json!({ "x": 900, "y": 40, "label": label });
+            decide(Step::Desk {
+                tool: "click",
+                args: &args,
+            })
+        };
+        for (label, ask) in [
+            ("Delete", "delete the page I no longer need"),
+            ("Delete", "Get rid of the old page"),
+            ("Send message", "post in #dev that there is no meeting"),
+            ("Send message", "email the team that I'm not coming"),
+        ] {
+            assert_refused(click(label));
+            let _ask = crate::harness::provenance::ask_for_test(ask);
+            assert_eq!(click(label), GateOutcome::Allow, "{ask}");
         }
         {
             let _ask = crate::harness::provenance::ask_for_test(

@@ -52,6 +52,7 @@
 
 mod access;
 mod approval;
+mod asked;
 pub(crate) mod at_rest;
 mod audit;
 mod backend;
@@ -75,6 +76,7 @@ mod mindcheck;
 pub mod post_turn;
 mod proactive;
 pub mod provenance;
+mod py_script;
 pub mod replay;
 pub mod safety_events;
 mod self_improve;
