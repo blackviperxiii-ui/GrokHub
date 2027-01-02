@@ -3322,4 +3322,352 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&config);
     }
+
+    struct SequenceModel {
+        replies: Mutex<std::collections::VecDeque<String>>,
+        requests: Mutex<Vec<ResponsesRequest>>,
+    }
+
+    impl SequenceModel {
+        fn new(replies: Vec<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(replies.into_iter().map(String::from).collect()),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.requests.lock().expect("requests").len()
+        }
+    }
+
+    impl ModelClient for SequenceModel {
+        fn stream(
+            &self,
+            req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            self.requests.lock().expect("requests").push(req.clone());
+            let reply = self
+                .replies
+                .lock()
+                .expect("replies")
+                .pop_front()
+                .unwrap_or_default();
+            if !reply.is_empty() {
+                sink(StreamEvent::TextDelta(reply.clone()));
+            }
+            Ok(TurnOutput {
+                text: reply,
+                ..TurnOutput::default()
+            })
+        }
+    }
+
+    fn run_sequence_turn(
+        id: &str,
+        config: &Path,
+        workspace: &Path,
+        model: Arc<SequenceModel>,
+        text: &str,
+        suggestions: bool,
+    ) -> Vec<crate::agent::UiEvent> {
+        let session = Session::spawn_with(id, config.to_path_buf(), no_desktop);
+        let route = Route {
+            client: model,
+            auth_kind: AuthKind::ApiKey,
+            workspace: workspace.to_path_buf(),
+            mode: PermMode::Auto,
+            desktop: false,
+            session: SessionMode::Chat,
+            voice: String::new(),
+            voice_session: None,
+            suggestions,
+            lead: false,
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        assert_eq!(
+            session.prompt(
+                text,
+                Vec::new(),
+                route,
+                Box::new(move |event| sink.lock().expect("events").push(event)),
+            ),
+            Ok("end_turn".to_string())
+        );
+        events.lock().expect("events").clone()
+    }
+
+    fn collect_text(events: &[crate::agent::UiEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                crate::agent::UiEvent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn done_reply(events: &[crate::agent::UiEvent]) -> Vec<String> {
+        events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                crate::agent::UiEvent::Done { reply, .. } => reply.clone(),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn suggestion_labels(events: &[crate::agent::UiEvent]) -> Vec<String> {
+        events
+            .iter()
+            .find_map(|event| match event {
+                crate::agent::UiEvent::Suggestions { items } => {
+                    Some(items.iter().map(|c| c.label.clone()).collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn valid_replies_with_no_empty_malformed_or_disabled_chips_show_and_save_once() {
+        let (config, workspace) = (
+            temp_dir("chips-variants-cfg"),
+            temp_dir("chips-variants-ws"),
+        );
+        let ask = "how do I set up the backup drive?";
+
+        // No chips block.
+        let id_none = "shell-history-chips-none";
+        let m_none = SequenceModel::new(vec!["Plug it in, then pick it in Settings."]);
+        let ev_none =
+            run_sequence_turn(id_none, &config, &workspace, Arc::clone(&m_none), ask, true);
+        assert_eq!(m_none.call_count(), 1);
+        assert_eq!(
+            collect_text(&ev_none),
+            "Plug it in, then pick it in Settings."
+        );
+        assert_eq!(
+            done_reply(&ev_none),
+            vec!["Plug it in, then pick it in Settings."]
+        );
+        let loaded_none = load(&config, id_none, LOAD_CAP).expect("load none").lines;
+        assert_eq!(
+            loaded_none.last(),
+            Some(&msg(
+                "m-1",
+                Role::Assistant,
+                "Plug it in, then pick it in Settings."
+            ))
+        );
+
+        // Empty <chips> block.
+        let id_empty = "shell-history-chips-empty";
+        let m_empty = SequenceModel::new(vec![
+            "Plug it in, then pick it in Settings.\n<chips>\n</chips>",
+        ]);
+        let ev_empty = run_sequence_turn(
+            id_empty,
+            &config,
+            &workspace,
+            Arc::clone(&m_empty),
+            ask,
+            true,
+        );
+        assert_eq!(m_empty.call_count(), 1);
+        let shown_empty = collect_text(&ev_empty);
+        assert!(!shown_empty.contains("<chips>"));
+        assert!(shown_empty.contains("Plug it in, then pick it in Settings."));
+        assert_eq!(
+            shown_empty
+                .matches("Plug it in, then pick it in Settings.")
+                .count(),
+            1
+        );
+        let loaded_empty = load(&config, id_empty, LOAD_CAP).expect("load empty").lines;
+        let saved_empty = loaded_empty.last().expect("saved empty");
+        assert!(!saved_empty.text.contains("<chips>"));
+        assert_eq!(
+            saved_empty
+                .text
+                .matches("Plug it in, then pick it in Settings.")
+                .count(),
+            1
+        );
+        assert!(!suggestion_labels(&ev_empty)
+            .iter()
+            .any(|l| l == "Explain step two" || l == "See automations"));
+
+        // Malformed/unclosed <chips> block: VisibleReplyFilter drops unclosed
+        // `<chips>` blocks before display/save, and no raw markup leaks.
+        let id_mal = "shell-history-chips-malformed";
+        let m_mal = SequenceModel::new(vec![
+            "Plug it in, then pick it in Settings.\n<chips>\nask|Check the backup schedule regularly|Check schedule",
+        ]);
+        let ev_mal = run_sequence_turn(id_mal, &config, &workspace, Arc::clone(&m_mal), ask, true);
+        assert_eq!(m_mal.call_count(), 1);
+        let shown_mal = collect_text(&ev_mal);
+        assert_eq!(shown_mal, "Plug it in, then pick it in Settings.\n");
+        assert!(!shown_mal.contains("<chips>"));
+        assert!(!suggestion_labels(&ev_mal)
+            .iter()
+            .any(|l| l.contains("<chips>")));
+        let loaded_mal = load(&config, id_mal, LOAD_CAP)
+            .expect("load malformed")
+            .lines;
+        assert_eq!(
+            loaded_mal.last(),
+            Some(&msg(
+                "m-1",
+                Role::Assistant,
+                "Plug it in, then pick it in Settings."
+            ))
+        );
+
+        // Chips disabled (suggestions: false).
+        let id_off = "shell-history-chips-off";
+        let m_off = SequenceModel::new(vec![
+            "Plug it in, then pick it in Settings.\n<chips>\nask|Explain the second step in more detail|Explain step two\n</chips>",
+        ]);
+        let ev_off = run_sequence_turn(id_off, &config, &workspace, Arc::clone(&m_off), ask, false);
+        assert_eq!(m_off.call_count(), 1);
+        assert_eq!(
+            collect_text(&ev_off),
+            "Plug it in, then pick it in Settings.\n"
+        );
+        assert!(
+            !ev_off
+                .iter()
+                .any(|e| matches!(e, crate::agent::UiEvent::Suggestions { .. })),
+            "no suggestions event when disabled: {ev_off:?}"
+        );
+        let loaded_off = load(&config, id_off, LOAD_CAP).expect("load off").lines;
+        assert_eq!(
+            loaded_off.last(),
+            Some(&msg(
+                "m-1",
+                Role::Assistant,
+                "Plug it in, then pick it in Settings.\n"
+            ))
+        );
+    }
+
+    #[test]
+    fn real_context_echo_with_chips_retries_and_drops_discarded_draft_and_chips() {
+        let (config, workspace) = (temp_dir("echo-chips-cfg"), temp_dir("echo-chips-ws"));
+        let ask = "how do I set up the backup drive?";
+        let echo_prefix = "I see what you've laid out regarding your environment. \
+            You prefer PowerShell, Windows Updates and System File Checker.";
+
+        // Subcase A: retry succeeds with chips -> discarded draft and its
+        // otherwise-valid chip are dropped.
+        let id_a = "shell-history-echo-retry-ok";
+        let m_a = SequenceModel::new(vec![
+            &format!(
+                "{echo_prefix}\n<chips>\nask|Explain Windows Update error codes|Discard chip\n</chips>"
+            ),
+            "Here is how to mount the backup drive.\n<chips>\nask|Explain how to format the backup drive safely|Explain format\n</chips>",
+        ]);
+        let ev_a = run_sequence_turn(id_a, &config, &workspace, Arc::clone(&m_a), ask, true);
+        assert_eq!(m_a.call_count(), 2);
+        assert!(ev_a
+            .iter()
+            .any(|e| matches!(e, crate::agent::UiEvent::DraftDropped)));
+        assert_eq!(
+            done_reply(&ev_a),
+            vec!["Here is how to mount the backup drive.\n"]
+        );
+        let labels_a = suggestion_labels(&ev_a);
+        assert!(
+            labels_a.iter().any(|l| l == "Explain format"),
+            "{labels_a:?}"
+        );
+        assert!(
+            !labels_a.iter().any(|l| l == "Discard chip"),
+            "{labels_a:?}"
+        );
+        let lines_a = load(&config, id_a, LOAD_CAP).expect("load a").lines;
+        let assistant_a: Vec<_> = lines_a
+            .iter()
+            .filter(|l| l.role == Role::Assistant)
+            .collect();
+        assert_eq!(assistant_a.len(), 1, "{assistant_a:?}");
+        assert_eq!(
+            assistant_a[0].text,
+            "Here is how to mount the backup drive.\n"
+        );
+        let saved_a = crate::chips::follow_ups(&config, id_a, 1).expect("saved follow-ups a");
+        assert!(saved_a.chips.iter().any(|c| c.label == "Explain format"));
+        assert!(!saved_a.chips.iter().any(|c| c.label == "Discard chip"));
+
+        // Subcase B: retry repeats echo with chips, including an unclosed <chips> block
+        // on attempt 1 -> fallback shows once (never swallowed) and no discarded chips leak.
+        let id_b = "shell-history-echo-retry-fail";
+        let m_b = SequenceModel::new(vec![
+            &format!("{echo_prefix}\n<chips>\nask|Explain Windows Update error codes|Discard chip"),
+            &format!(
+                "{echo_prefix}\n<chips>\nask|Explain System File Checker flags|Second discard\n</chips>"
+            ),
+        ]);
+        let ev_b = run_sequence_turn(id_b, &config, &workspace, Arc::clone(&m_b), ask, true);
+        assert_eq!(m_b.call_count(), 2);
+        assert_eq!(
+            ev_b.iter()
+                .filter(|e| matches!(e, crate::agent::UiEvent::DraftDropped))
+                .count(),
+            2
+        );
+        let final_b = done_reply(&ev_b);
+        assert_eq!(final_b.len(), 1, "{final_b:?}");
+        assert!(final_b[0].contains("couldn't put together a direct answer"));
+        assert!(!final_b[0].contains("laid out regarding"));
+        assert!(!final_b[0].contains("<chips>"));
+        let labels_b = suggestion_labels(&ev_b);
+        assert!(
+            !labels_b
+                .iter()
+                .any(|l| l == "Discard chip" || l == "Second discard"),
+            "{labels_b:?}"
+        );
+        let lines_b = load(&config, id_b, LOAD_CAP).expect("load b").lines;
+        let assistant_b: Vec<_> = lines_b
+            .iter()
+            .filter(|l| l.role == Role::Assistant)
+            .collect();
+        assert_eq!(assistant_b.len(), 1, "{assistant_b:?}");
+        assert_eq!(assistant_b[0].text, final_b[0]);
+        if let Some(saved_b) = crate::chips::follow_ups(&config, id_b, 1) {
+            assert!(!saved_b
+                .chips
+                .iter()
+                .any(|c| c.label == "Discard chip" || c.label == "Second discard"));
+        }
+
+        // Subcase C: real echo WITHOUT chips, retry repeats -> fallback shows and saves once.
+        let id_c = "shell-history-echo-no-chips";
+        let m_c = SequenceModel::new(vec![echo_prefix, echo_prefix]);
+        let ev_c = run_sequence_turn(id_c, &config, &workspace, Arc::clone(&m_c), ask, true);
+        assert_eq!(m_c.call_count(), 2);
+        assert_eq!(
+            ev_c.iter()
+                .filter(|e| matches!(e, crate::agent::UiEvent::DraftDropped))
+                .count(),
+            2
+        );
+        let final_c = done_reply(&ev_c);
+        assert_eq!(final_c.len(), 1, "{final_c:?}");
+        assert!(final_c[0].contains("couldn't put together a direct answer"));
+        assert!(!final_c[0].contains("laid out regarding"));
+        let lines_c = load(&config, id_c, LOAD_CAP).expect("load c").lines;
+        let assistant_c: Vec<_> = lines_c
+            .iter()
+            .filter(|l| l.role == Role::Assistant)
+            .collect();
+        assert_eq!(assistant_c.len(), 1, "{assistant_c:?}");
+        assert_eq!(assistant_c[0].text, final_c[0]);
+    }
 }

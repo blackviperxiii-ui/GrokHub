@@ -1998,6 +1998,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // A tool call the model wrote as text never shows (LO-51).
         let mut tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
         let mut raw = String::new();
+        let mut raw_mark = 0usize;
+        let mut raw_after_tool = false;
         // The turn's tool rows, keyed by call id in first-seen order: the
         // recap card's details fold reads them at Done.
         let mut tool_rows: Vec<(String, nyx_core::turn_timeline::ToolRow)> = Vec::new();
@@ -2074,6 +2076,10 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 UiEvent::Text { text } => {
                     *text = trailer.feed(text);
                     *text = nyx_core::strip_prompt_echo(text, &echo);
+                    if raw_after_tool {
+                        raw_mark = raw.len();
+                        raw_after_tool = false;
+                    }
                     raw.push_str(text);
                     *text = markers.feed(text);
                     *text = tool_tags.feed(text);
@@ -2093,6 +2099,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 UiEvent::DraftDropped => {
                     reply_fold.drop_draft();
                     reply = reply_fold.text().to_string();
+                    trailer = nyx_core::ChipTrailerFilter::default();
+                    markers = nyx_core::objectives::MarkerFilter::default();
+                    tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
+                    raw.truncate(raw_mark);
+                    raw_after_tool = false;
                 }
                 UiEvent::TextReplace { text, .. } => {
                     // Finish may re-send the full buffer including a trailing
@@ -2101,6 +2112,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     // saw the streamed deltas). `correct` keeps the draft mark.
                     *text = trailer.feed(text);
                     *text = nyx_core::strip_prompt_echo(text, &echo);
+                    raw.truncate(raw_mark);
+                    raw.push_str(text);
+                    raw_after_tool = false;
                     let scrubbed =
                         nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
                     *text = scrubbed.clone();
@@ -2168,6 +2182,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         None => tool_rows.push((id.clone(), row)),
                     }
                     reply_fold.saw_tool();
+                    raw_after_tool = true;
                 }
                 UiEvent::Done { stop: s, reply: canon, .. } => {
                     stop = s.clone();
