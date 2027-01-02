@@ -185,7 +185,7 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
-    pub(super) fn new(state: JobState) -> Self {
+    pub(crate) fn new(state: JobState) -> Self {
         Self {
             state,
             file: None,
