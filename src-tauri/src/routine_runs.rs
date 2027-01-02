@@ -51,6 +51,8 @@ pub fn tick(
     let watch = HaltWatch::start(config_dir);
     routine_triggers::due(config_dir, clock)
         .iter()
+        // Another computer owns these; skipping them quietly is expected.
+        .filter(|s| nyx_core::mesh_collections::local_device_may_run_routine(config_dir, &s.name))
         .map(|start| {
             let result = if watch.halted() {
                 halted_result()

@@ -14,17 +14,19 @@
 //! - `learn.lock`: held while the beliefs are read, changed and written, so
 //!   two apps on one folder never write over each other.
 //!
-//! Portable beliefs and habits may sync across paired computers when the
+//! Portable beliefs may sync across paired computers when the
 //! Adaptive Learning category is opted in (Devices → What syncs). Raw
 //! `signals.jsonl`, `decisions.json`, GPU calibration, health/location
 //! beliefs, and live situational context stay on this computer.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use super::belief::Beliefs;
-use super::signal::Signal;
+use super::belief::{Belief, Beliefs, Shape, Standing};
+use super::signal::{Signal, Subject};
+use crate::mesh_collections::LearningBeliefPayload;
 
 pub const DIR: &str = "learn";
 pub const SIGNALS: &str = "signals.jsonl";
@@ -35,6 +37,10 @@ pub const LOCK: &str = "learn.lock";
 pub const PAUSED: &str = "paused";
 /// When the user last forgot everything, in Unix milliseconds.
 pub const FORGOTTEN: &str = "forgotten";
+/// Beliefs received from paired computers, by subject.
+pub(crate) const SYNCED_BELIEFS: &str = "mesh-beliefs.json";
+/// Habits older builds received from paired computers.
+pub(crate) const SYNCED_HABITS: &str = "mesh-habits.json";
 /// Size of the active signal file at which it rotates, in bytes.
 pub const SIGNAL_BYTES: u64 = 384 * 1024;
 /// The most the engine's files may take together, in bytes.
@@ -76,7 +82,14 @@ pub fn forget_all(config_dir: &Path, now_ms: u64) -> Result<(), String> {
     let dir = dir(config_dir);
     let at = now_ms.max(forgotten_at(config_dir));
     crate::pulse_writer::write_atomic(&dir.join(FORGOTTEN), &at.to_string())?;
-    for name in [SIGNALS, SIGNALS_OLD, BELIEFS, super::backup::RESTORE] {
+    for name in [
+        SIGNALS,
+        SIGNALS_OLD,
+        BELIEFS,
+        super::backup::RESTORE,
+        SYNCED_BELIEFS,
+        SYNCED_HABITS,
+    ] {
         match fs::remove_file(dir.join(name)) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -123,14 +136,52 @@ pub fn forgotten_at(config_dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// The saved beliefs. A missing or unreadable file reads as none.
+/// The saved beliefs with those synced from paired computers. A missing or
+/// unreadable file reads as none.
 pub fn load_beliefs(config_dir: &Path) -> Beliefs {
     let mut beliefs: Beliefs = fs::read_to_string(dir(config_dir).join(BELIEFS))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     beliefs.forget_before(forgotten_at(config_dir));
+    for (subject, payload) in synced_beliefs(config_dir) {
+        if let (Some(key), Some(belief)) = (Subject::parse(&subject), from_synced(&payload)) {
+            beliefs.adopt(key, belief);
+        }
+    }
     beliefs
+}
+
+pub(crate) fn synced_beliefs(config_dir: &Path) -> BTreeMap<String, LearningBeliefPayload> {
+    fs::read_to_string(dir(config_dir).join(SYNCED_BELIEFS))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// A synced belief as this engine holds it; `None` when it can't be read.
+pub(crate) fn from_synced(p: &LearningBeliefPayload) -> Option<Belief> {
+    let shape: Shape = serde_json::from_value(p.shape.clone()?).ok()?;
+    let standing = match p.standing.as_str() {
+        "live" => Standing::Live,
+        "wrong" => Standing::Wrong,
+        "pinned" => Standing::Pinned,
+        "forgotten" => Standing::Forgotten { at_ms: p.last_ms },
+        _ => return None,
+    };
+    Some(Belief {
+        shape,
+        first_ms: p.first_ms,
+        last_ms: p.last_ms,
+        source: p.source.clone(),
+        standing,
+        against: 0,
+        forgotten_ms: match standing {
+            Standing::Forgotten { at_ms } => at_ms,
+            _ => 0,
+        },
+        seen: Vec::new(),
+    })
 }
 
 pub fn save_beliefs(config_dir: &Path, beliefs: &Beliefs) -> Result<(), String> {

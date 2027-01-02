@@ -1,0 +1,4 @@
+- Sync: a computer that joined another's share keeps running its own routines and automations when Routines sync is on.
+- Sync: SOUL.md and USER.md travel only through the protected path, so a fresh install's default no longer replaces your own text and secrets stay home.
+- Sync: learning from other computers is used here, and their routines and automations are listed read-only on the Automations page.
+- Sync: theme, reduced motion, behavior and thinking preferences now carry between paired computers.

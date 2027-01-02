@@ -4,9 +4,9 @@
 //! helper offers.
 //!
 //! Every builder lives in `nyx_core`; this module is the shell's glue.
-//! It runs from the feed clock (one call in `pulse_feed::tick`), behind the
-//! scheduler lease: while the cabin's lease is fresh the shell writes
-//! nothing, and each digest reads the same state file the cabin writes, so
+//! It runs from the feed clock (one call in `pulse_feed::tick`), with or
+//! without a model client, behind the scheduler lease: while the cabin's
+//! lease is fresh the shell writes nothing, and each digest reads the same state file the cabin writes, so
 //! a slot the cabin already filled is skipped here. Settings are the
 //! cabin's own `app.json` keys, read and patched through
 //! `nyx_core::app_json`, so both apps share one set of switches.
@@ -163,6 +163,13 @@ fn post(ctx: &Ctx, card: UpdateCard) -> bool {
 /// same source (or source prefix) goes away first, then the new one lands.
 fn post_digest(ctx: &Ctx, card: UpdateCard, prefix: Option<&str>, exact: Option<&str>) -> bool {
     crate::pulse::post_digest(&ctx.config_dir, card, prefix, exact).unwrap_or(false)
+}
+
+/// Whether a scheduled pass may run now: outside quiet hours, on the clock
+/// the digests use, and with no other app holding the lease.
+pub fn ready(config_dir: &Path, now: u64) -> bool {
+    shell_may_fire(read_lease(config_dir).as_ref(), std::process::id(), now)
+        && !build_ctx(config_dir, now).quiet
 }
 
 /// One feed-clock pass over every digest and offer. Returns how many cards
@@ -611,6 +618,18 @@ fn daily_drop(ctx: &Ctx, sw: &Switches) -> usize {
 // wishlisted games, plus the "out today" reminders the cabin posts.
 
 fn release_radar(ctx: &Ctx) -> usize {
+    release_radar_with(ctx, pulse_feed::net().as_ref(), || {
+        nyx_core::steam::detect_root()
+            .map(|root| nyx_core::steam::read_library(&root))
+            .unwrap_or_default()
+    })
+}
+
+fn release_radar_with(
+    ctx: &Ctx,
+    net: &dyn pulse_feed::Net,
+    games: impl FnOnce() -> Vec<nyx_core::steam::SteamGame>,
+) -> usize {
     let mut radar = rr::load(&ctx.config_dir);
     let mut posted = 0;
     // Reminders that came due post even between scans, like the cabin's.
@@ -626,14 +645,10 @@ fn release_radar(ctx: &Ctx) -> usize {
     if !radar.due(ctx.now) {
         return posted;
     }
-    let mut library: Vec<(u32, String)> = Vec::new();
-    let mut owned: BTreeSet<u32> = BTreeSet::new();
-    if let Some(root) = nyx_core::steam::detect_root() {
-        let mut games = nyx_core::steam::read_library(&root);
-        games.sort_by_key(|g| std::cmp::Reverse(g.playtime_min));
-        owned = games.iter().map(|g| g.app_id).collect();
-        library = games.into_iter().map(|g| (g.app_id, g.name)).collect();
-    }
+    let mut games = games();
+    games.sort_by_key(|g| std::cmp::Reverse(g.playtime_min));
+    let owned: BTreeSet<u32> = games.iter().map(|g| g.app_id).collect();
+    let library: Vec<(u32, String)> = games.into_iter().map(|g| (g.app_id, g.name)).collect();
     let wishlist = nyx_core::steam_wishlist::load(&ctx.config_dir);
     let wished: Vec<(u32, String)> = wishlist
         .apps
@@ -648,8 +663,20 @@ fn release_radar(ctx: &Ctx) -> usize {
     if batch.is_empty() {
         return posted;
     }
-    let net = pulse_feed::net();
-    let mut get = |url: &str| net.page(url);
+    // The store answers JSON, which `page` refuses.
+    let mut get = |url: &str| {
+        let req = ps::SourceReq {
+            kind: ps::SourceKind::Rss,
+            url: url.to_string(),
+            name: rr::SOURCE_NAME.to_string(),
+            topic: None,
+        };
+        match net.source(&req, None) {
+            ps::Fetched::Body { body, .. } => Ok(body),
+            ps::Fetched::NotModified => Err("no reply".to_string()),
+            ps::Fetched::Failed(why) => Err(why),
+        }
+    };
     let found = match rr::scan(&batch, &owned, &mut get) {
         Ok(found) => found,
         Err(_) => return posted,

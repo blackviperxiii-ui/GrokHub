@@ -121,8 +121,9 @@ export function QuickChips({
 }) {
   const hold = useRowHold(chips, onHold);
   const open = chips.length > 0;
+  const root = useRef<HTMLDivElement>(null);
   // The composer has its own: only the chips it has room for take a key.
-  useSlotKeys(chips, variant !== "composer" && keys && !busy, onTap);
+  useSlotKeys(chips, variant !== "composer" && keys && !busy, onTap, root);
 
   if (!open && !reserve) return null;
   if (variant === "composer") {
@@ -141,6 +142,7 @@ export function QuickChips({
 
   return (
     <div
+      ref={root}
       className="quick-chips"
       data-open={open ? "true" : "false"}
       data-reserve={reserve && !open ? "true" : undefined}

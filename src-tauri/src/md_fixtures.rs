@@ -40,6 +40,11 @@ const INPUTS: &[&str] = &[
     "[nested [brackets]](https://x.ai) and [](https://empty.text)",
     "```js\nconst s = \"unterminated",
     ">\n> \n> > deep",
+    "Run **`npm install`** and **[docs](https://x.ai)** and **https://x.ai/a**",
+    "**use `a**b` here** and ~~`c~~d`~~ and *[x](https://x.ai/a*b)*",
+    "***both*** ___both___ **see *this*** *see **this** here* _see __this__ here_",
+    "[**bold** `code` https://y.z](https://x.ai) https://x.ai/a*b*c `**literal**`",
+    "**open `tick** and **[x** y](https://x.ai) *a **b",
 ];
 
 const CODE: &[(&str, &str)] = &[
@@ -59,16 +64,29 @@ const CODE: &[(&str, &str)] = &[
 ];
 
 fn spans(line: &str) -> Value {
+    nested_spans(&md_spans(line), 0)
+}
+
+fn nested_spans(spans: &[MdSpan], depth: usize) -> Value {
     Value::Array(
-        md_spans(line)
-            .into_iter()
-            .map(|s| match s {
-                MdSpan::Text(t) => json!({ "kind": "text", "text": t }),
-                MdSpan::Bold(t) => json!({ "kind": "bold", "text": t }),
-                MdSpan::Italic(t) => json!({ "kind": "italic", "text": t }),
-                MdSpan::Strike(t) => json!({ "kind": "strike", "text": t }),
-                MdSpan::Code(t) => json!({ "kind": "code", "text": t }),
-                MdSpan::Link { text, url } => json!({ "kind": "link", "text": text, "url": url }),
+        spans
+            .iter()
+            .map(|s| {
+                let mut v = match s {
+                    MdSpan::Text(t) => json!({ "kind": "text", "text": t }),
+                    MdSpan::Bold(t) => json!({ "kind": "bold", "text": t }),
+                    MdSpan::Italic(t) => json!({ "kind": "italic", "text": t }),
+                    MdSpan::Strike(t) => json!({ "kind": "strike", "text": t }),
+                    MdSpan::Code(t) => json!({ "kind": "code", "text": t }),
+                    MdSpan::Link { text, url } => {
+                        json!({ "kind": "link", "text": text, "url": url })
+                    }
+                };
+                let inner = nyx_core::md::md_inner_spans(s, depth);
+                if !inner.is_empty() {
+                    v["inner"] = nested_spans(&inner, depth + 1);
+                }
+                v
             })
             .collect(),
     )

@@ -19,8 +19,7 @@ use crate::harness::hard::{
 };
 use crate::harness::mindcheck::{proactive_outcome, MindCheck};
 
-/// How long a parked card (outside-data consent, a person's workflow check)
-/// may wait before it fails closed.
+/// How long a parked card (outside-data consent) may wait before it fails closed.
 pub const APPROVAL_TTL: Duration = Duration::from_secs(300);
 
 /// Outcome of the harness gate before any driver execute.

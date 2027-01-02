@@ -1434,3 +1434,524 @@ fn the_scoreboard_hears_a_rollback_and_a_change_that_was_kept() {
     assert_eq!(score(t4 + DAY_MS), Some(50));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A device model that keeps each whole request it gets and answers `reply`.
+/// Asked for a label, it answers like the classifier.
+struct WholeRt {
+    reply: &'static str,
+    seen: std::sync::Mutex<Vec<crate::client::ResponsesRequest>>,
+}
+
+impl WholeRt {
+    fn says(reply: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            reply,
+            seen: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn only_request(&self) -> crate::client::ResponsesRequest {
+        let seen = self.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one whole request reached the device");
+        seen[0].clone()
+    }
+}
+
+impl LocalRuntime for WholeRt {
+    fn classify(&self, text: &str, labels: &[&str]) -> Result<Value, String> {
+        FakeRt.classify(text, labels)
+    }
+
+    fn summarize(&self, text: &str, max_words: u32) -> Result<Value, String> {
+        FakeRt.summarize(text, max_words)
+    }
+
+    fn difficulty(&self, text: &str) -> Result<Value, String> {
+        FakeRt.difficulty(text)
+    }
+
+    fn chat_tools(
+        &self,
+        req: &crate::client::ResponsesRequest,
+        _cancel: &crate::CancelToken,
+    ) -> Result<crate::client::TurnOutput, String> {
+        self.seen.lock().unwrap().push(req.clone());
+        Ok(crate::client::TurnOutput {
+            text: self.reply.into(),
+            ..Default::default()
+        })
+    }
+}
+
+struct NoCloud;
+
+impl crate::client::ModelClient for NoCloud {
+    fn stream(
+        &self,
+        _r: &crate::client::ResponsesRequest,
+        _c: &crate::CancelToken,
+        _s: &mut dyn FnMut(crate::client::StreamEvent),
+    ) -> Result<crate::client::TurnOutput, crate::client::ClientError> {
+        panic!("a local route never reaches the cloud client")
+    }
+}
+
+fn cloud_down(dir: &std::path::Path) {
+    let mut reg = fleet();
+    reg.models.get_mut("grok-4.7").unwrap().state =
+        nyx_core::model_registry::ModelState::Quarantined;
+    nyx_core::model_registry::store::save_registry(dir, &reg).unwrap();
+}
+
+fn said(role: &str, text: &str) -> crate::client::InputItem {
+    crate::client::InputItem::Message {
+        role: role.into(),
+        content: vec![crate::client::ContentPart::InputText(text.into())],
+    }
+}
+
+fn text_of(req: &crate::client::ResponsesRequest, want: &str) -> String {
+    req.input
+        .iter()
+        .find_map(|item| match item {
+            crate::client::InputItem::Message { role, content } if role == want => {
+                match content.as_slice() {
+                    [crate::client::ContentPart::InputText(t)] => Some(t.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn save_chat(id: &str, asks: &[String]) {
+    let items: Vec<_> = asks
+        .iter()
+        .flat_map(|ask| [said("user", ask), said("assistant", "Okay.")])
+        .collect();
+    crate::session::record_turn(
+        id,
+        "/work",
+        "grok-4.7",
+        &items,
+        &crate::Usage::default(),
+        "pool",
+        "chat",
+    )
+    .unwrap();
+}
+
+fn reflect_here(store: &nyx_core::amr::AmrStore) -> crate::reflect_pass::ReflectPass {
+    reflect_on(store, &NoCloud)
+}
+
+fn reflect_on(
+    store: &nyx_core::amr::AmrStore,
+    client: &dyn crate::client::ModelClient,
+) -> crate::reflect_pass::ReflectPass {
+    let cancel = crate::CancelToken::new();
+    let model = crate::reflect_pass::ReflectModel {
+        client,
+        cancel: &cancel,
+        model: "grok-4.7",
+        label: "Local AI",
+    };
+    crate::reflect_pass::reflect_sessions(
+        store,
+        &crate::session::list_sessions(),
+        1_791_374_400_000,
+        Some(model),
+    )
+    .unwrap()
+}
+
+#[test]
+fn local_reflection_gets_its_prompt_and_schema_and_saves_the_fact() {
+    let dir = test_dir("r3a-local-reflect");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    cloud_down(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+    save_chat("shell-b", &["these days my browser is Zen".into()]);
+    let rt = WholeRt::says(
+        r#"{"facts":[{"chat":1,"turn":1,"summary":"Uses Zen as primary browser","why_saved":"Tracks the browser in use","learned":"User browses with Zen","continue_learning":"Check extension needs","category":"preferences","replaces":null}]}"#,
+    );
+    let _on = ForceOn::with(Some(rt.clone()));
+
+    let pass = reflect_here(&store);
+
+    assert_eq!(pass.status(), "Reflect (Local AI): checked 1 chat, added 1");
+    let saved: Vec<String> = store
+        .recallable()
+        .0
+        .iter()
+        .map(|n| n.body.trim().to_string())
+        .collect();
+    assert_eq!(saved, ["Uses Zen as primary browser"]);
+    let req = rt.only_request();
+    assert!(text_of(&req, "system").starts_with("You read multi-turn user/assistant"));
+    assert!(text_of(&req, "user").contains("turn 1: these days my browser is Zen"));
+    let schema: Value = serde_json::from_str(req.text_format.unwrap().schema).unwrap();
+    assert_eq!(schema["required"], json!(["facts"]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn local_dialogue_reflection_gets_its_prompt_and_schema() {
+    use crate::dialogue_reflect::{reflect_session, DialogueReflectOutcome, ReflectTrigger};
+    let dir = test_dir("r3a-local-dialogue");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    cloud_down(&dir);
+    save_chat(
+        "chat-maps",
+        &["Compare BTreeMap and HashMap iteration order in Rust".into()],
+    );
+    let rt = WholeRt::says(r#"{"what_worked":["Led with a concise comparison."]}"#);
+    let _on = ForceOn::with(Some(rt.clone()));
+
+    let out = reflect_session(
+        &dir,
+        &crate::session::load_session("chat-maps").unwrap(),
+        ReflectTrigger::TurnIdle,
+        &NoCloud,
+        "grok-4.7",
+        &crate::CancelToken::new(),
+        1_791_374_400_000,
+    )
+    .unwrap();
+
+    let DialogueReflectOutcome::Completed(report) = out else {
+        panic!("expected a finished reflection");
+    };
+    assert_eq!(
+        report.output.what_worked,
+        ["Led with a concise comparison."]
+    );
+    let req = rt.only_request();
+    assert!(text_of(&req, "system").starts_with("You review one redacted"));
+    assert_eq!(req.text_format.unwrap().name, "dialogue_reflect");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_local_routine_branch_returns_the_chosen_option() {
+    let dir = test_dir("r3a-local-branch");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    cloud_down(&dir);
+    let rt = WholeRt::says(r#"{"branch":"photo","why":"It's a JPEG."}"#);
+    let _on = ForceOn::with(Some(rt.clone()));
+    let cancel = crate::CancelToken::new();
+    let brain = crate::routine_wake::ModelBrain {
+        client: &NoCloud,
+        cancel: &cancel,
+        model: "grok-4.7".into(),
+        conversation_id: "routine-sort".into(),
+    };
+
+    let picked = crate::routine_wake::branch(
+        &brain,
+        "Is cat.jpg a photo or a document?",
+        &["document", "photo"],
+        &nyx_core::routine::Values::default(),
+    );
+
+    assert_eq!(picked, Ok(("photo".into(), "It's a JPEG.".into())));
+    let req = rt.only_request();
+    assert!(text_of(&req, "system").starts_with("You pick one branch"));
+    assert_eq!(req.text_format.unwrap().name, "routine_branch");
+
+    // Plain classification keeps its labels.
+    let call = super::ModelCall::xai(
+        "grok-4.7",
+        Some("low"),
+        "background:classify",
+        "ep-label",
+        vec![said("user", "sort this")],
+    );
+    let routed = super::call_model(&NoCloud, &call, &cancel).unwrap();
+    assert_eq!(routed.out.text, r#"{"label":"routine","score":0.9}"#);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_long_local_reflection_runs_at_once_and_a_pause_refuses_it() {
+    use crate::client::{CancelToken, ClientError};
+    use nyx_core::local_governor::Level;
+    use std::time::Duration;
+    let _gov = super::local_gov::test_lock();
+    super::local_gov::reset_for_test();
+    let long = "word ".repeat(2_000);
+    assert!(local::heavy("background:dream", (long.len() / 4) as u64));
+    let req = super::ModelCall::xai(
+        "local:small",
+        Some("low"),
+        "background:dream",
+        "background:dream",
+        vec![said("system", "Reflect."), said("user", &long)],
+    )
+    .request();
+
+    let stop = CancelToken::new();
+    let (done, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn({
+        let (stop, req) = (stop.clone(), req.clone());
+        move || {
+            let _on = ForceOn::with(Some(WholeRt::says(r#"{"facts":[]}"#)));
+            let _ = done.send(local::serve_request("background:dream", &req, &stop));
+        }
+    });
+    let got = wait.recv_timeout(Duration::from_secs(10));
+    stop.cancel();
+    worker.join().unwrap();
+    assert_eq!(
+        got.expect("the reflection did not wait for RampUp")
+            .unwrap()
+            .text,
+        r#"{"facts":[]}"#
+    );
+
+    let rt = WholeRt::says(r#"{"facts":[]}"#);
+    let _on = ForceOn::with(Some(rt.clone()));
+    super::local_gov::apply(Level::Unload, "a game is running");
+    let refused = local::serve_request("background:dream", &req, &CancelToken::new());
+    super::local_gov::reset_for_test();
+    assert_eq!(
+        refused.err().map(|e| e.to_string()),
+        Some(ClientError::Protocol(local::LOCAL_PAUSED_MSG.into()).to_string())
+    );
+    assert!(rt.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn reflection_with_only_the_device_left_fits_its_window() {
+    use crate::dialogue_reflect::{reflect_session, ReflectTrigger};
+    let dir = test_dir("r3a-local-fit");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    cloud_down(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+    let mut asks = long_chat();
+    asks.insert(0, "I play after the kids are in bed".into());
+    save_chat("shell-long", &asks);
+
+    let rt = WholeRt::says(r#"{"facts":[]}"#);
+    let on = ForceOn::with(Some(rt.clone()));
+    let pass = reflect_here(&store);
+    assert_eq!(pass.by.as_deref(), Some("Local AI"));
+    // The rules read the early turn the device had no room for.
+    assert_eq!(pass.added, ["Plays after the kids are in bed"]);
+    let req = rt.only_request();
+    // 4,096 tokens less a quarter kept for the reply.
+    assert!(crate::compact::estimate_input_tokens(&req.input) <= 3_072);
+    let body = text_of(&req, "user");
+    assert!(body.contains("turn 61: Plan 59 "), "{body}");
+    assert!(!body.contains("Plan 0 "), "{body}");
+    drop(on);
+
+    let rt = WholeRt::says(r#"{"what_worked":[]}"#);
+    let _on = ForceOn::with(Some(rt.clone()));
+    reflect_session(
+        &dir,
+        &crate::session::load_session("shell-long").unwrap(),
+        ReflectTrigger::TurnIdle,
+        &NoCloud,
+        "grok-4.7",
+        &crate::CancelToken::new(),
+        1_791_374_400_000,
+    )
+    .unwrap();
+    let req = rt.only_request();
+    assert!(crate::compact::estimate_input_tokens(&req.input) <= 3_072);
+    assert!(text_of(&req, "user").contains("turn 61 user: Plan 59 "));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A stand-in llama-server: answers `/props` and hands back `reply`, keeping
+/// each completion body.
+fn fake_engine(reply: &'static str) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let (kind, out) = if first.starts_with("GET /props") {
+                let props = json!({
+                    "n_ctx": 8192,
+                    "chat_template": "<|im_start|> {{ enable_thinking }}",
+                    "chat_template_caps": {"supports_tools": true, "supports_system_role": true}
+                });
+                ("application/json", props.to_string())
+            } else {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let streamed = body["stream"] == json!(true);
+                kept.lock().unwrap().push(body);
+                if streamed {
+                    let chunk = json!({"choices":[{"index":0,"delta":{"content":reply},"finish_reason":"stop"}]});
+                    (
+                        "text/event-stream",
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                    )
+                } else {
+                    let whole =
+                        json!({"choices":[{"message":{"role":"assistant","content":reply}}]});
+                    ("application/json", whole.to_string())
+                }
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                out.len()
+            );
+        }
+    });
+    (base, seen)
+}
+
+#[test]
+fn the_engine_gets_the_whole_background_call_beside_the_chat() {
+    let dir = test_dir("r3a-local-engine");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let reply = r#"{"what_worked":["Led with a concise comparison."],"open_loops":[]}"#;
+    let (base, seen) = fake_engine(reply);
+    let engine =
+        super::local_http::HttpLocalRuntime::new(base, "t").with_slots(2, false, Arc::default());
+    let _on = ForceOn::with(Some(Arc::new(engine)));
+    let req = super::ModelCall::xai(
+        "local:small",
+        Some("low"),
+        "background:dream",
+        "background:dream",
+        vec![said("system", "Review this chat."), said("user", "turn 1")],
+    )
+    .with_text_format(crate::dialogue_reflect::DIALOGUE_REFLECT_FORMAT)
+    .request();
+
+    let out = local::serve_request("background:dream", &req, &crate::CancelToken::new()).unwrap();
+
+    assert_eq!(out.text, reply);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0]["messages"],
+        json!([
+            {"role": "system", "content": "Review this chat."},
+            {"role": "user", "content": "turn 1"}
+        ])
+    );
+    assert_eq!(
+        seen[0]["response_format"]["json_schema"]["name"],
+        "dialogue_reflect"
+    );
+    assert_eq!(seen[0]["id_slot"], 1);
+    assert_eq!(seen[0]["max_tokens"], 4096);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// About 26,000 characters of chat.
+fn long_chat() -> Vec<String> {
+    let filler = "notes about the garden layout ".repeat(14);
+    (0..60)
+        .map(|n| format!("Plan {n} for the beds {filler}"))
+        .collect()
+}
+
+/// A cloud model that keeps each request and finds nothing.
+#[derive(Default)]
+struct Cloud(std::sync::Mutex<Vec<crate::client::ResponsesRequest>>);
+
+impl crate::client::ModelClient for Cloud {
+    fn stream(
+        &self,
+        r: &crate::client::ResponsesRequest,
+        _c: &crate::CancelToken,
+        _s: &mut dyn FnMut(crate::client::StreamEvent),
+    ) -> Result<crate::client::TurnOutput, crate::client::ClientError> {
+        self.0.lock().unwrap().push(r.clone());
+        Ok(crate::client::TurnOutput {
+            text: r#"{"facts":[],"what_worked":[]}"#.into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn only_a_call_bound_for_the_device_gets_the_smaller_prompt() {
+    use super::chat_online_first_tests::setup_env;
+    use crate::dialogue_reflect::{reflect_session, ReflectTrigger};
+    let rt = WholeRt::says(r#"{"facts":[],"what_worked":[]}"#);
+    let _on = ForceOn::with(Some(rt.clone()));
+    let reflect_both =
+        |dir: &std::path::Path, client: &dyn crate::client::ModelClient, id: &str, model: &str| {
+            let store = crate::memory::amr_store_at(dir);
+            store.init().unwrap();
+            save_chat(id, &long_chat());
+            reflect_on(&store, client);
+            reflect_session(
+                dir,
+                &crate::session::load_session(id).unwrap(),
+                ReflectTrigger::TurnIdle,
+                client,
+                model,
+                &crate::CancelToken::new(),
+                1_791_374_400_000,
+            )
+            .unwrap();
+        };
+
+    // Signed in, the cloud reads the long chat whole.
+    let signed_in = setup_env("r3a-budget-cloud", true, false, false, None);
+    let cfg = crate::perm::ConfigGuard::set(&signed_in);
+    let cloud = Cloud::default();
+    reflect_both(&signed_in, &cloud, "chat-cloud", crate::DEFAULT_MODEL);
+    let sizes: Vec<bool> = cloud
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| crate::compact::estimate_input_tokens(&r.input) > 5_000)
+        .collect();
+    assert_eq!(sizes, [true, true]);
+    assert!(rt.seen.lock().unwrap().is_empty());
+    drop(cfg);
+
+    // Signed out, as the app calls it.
+    let dir = setup_env("r3a-budget-device", false, false, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    for model in [crate::DEFAULT_MODEL, "Local AI"] {
+        assert_eq!(
+            local::whole_prompt_budget("background:dream", model, 24_000),
+            Some(12_288),
+            "{model}"
+        );
+    }
+    reflect_both(&dir, &NoCloud, "chat-device", "Local AI");
+    let sizes: Vec<bool> = rt
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (2_000..=3_072).contains(&crate::compact::estimate_input_tokens(&r.input)))
+        .collect();
+    assert_eq!(sizes, [true, true]);
+    let _ = std::fs::remove_dir_all(signed_in);
+    let _ = std::fs::remove_dir_all(dir);
+}

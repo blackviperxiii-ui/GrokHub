@@ -280,3 +280,52 @@ fn mod_row_serializes_nexus_skyui_icon_url_and_drops_blank_urls() {
     let blank_json = serde_json::to_value(mod_row(&blank)).expect("serialize blank ModRow");
     assert_eq!(blank_json["iconUrl"], serde_json::Value::Null);
 }
+
+/// Refuses every request with one status.
+struct Refuse(u16);
+
+impl Fetch for Refuse {
+    fn send(&self, _: &Request) -> Result<Reply, SourceError> {
+        Ok(Reply {
+            status: self.0,
+            ..Reply::default()
+        })
+    }
+}
+
+#[test]
+fn a_refused_key_says_so() {
+    let dir = temp("refused");
+    let keys = Keys {
+        nexus: Some("sk-abcdefghijklmnopqrstuv".into()),
+        steam: Some("sk-abcdefghijklmnopqrstuv".into()),
+        curseforge: None,
+    };
+    let note = |code, keys: &Keys, game, source| {
+        let c = ModClient::new(Box::new(Refuse(code)), &dir, keys.clone());
+        search(
+            &c,
+            game,
+            source,
+            &Query::browse(Browse::Popular),
+            false,
+            false,
+            NOW * 1000,
+        )
+        .note
+        .unwrap()
+    };
+    assert_eq!(
+        note(403, &keys, "rimworld", Source::Workshop),
+        "Steam refused the saved Steam Web API key. Forget it and save a new one."
+    );
+    assert_eq!(
+        note(401, &keys, "stardew", Source::Nexus),
+        "Nexus Mods refused the saved key. Forget it and save a new one."
+    );
+    assert_eq!(
+        note(401, &Keys::default(), "stardew", Source::Nexus),
+        "The source answered 401."
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

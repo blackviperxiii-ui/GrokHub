@@ -121,7 +121,8 @@ pub fn load_ledger(config_dir: &Path) -> PrintAlertsLedger {
 pub fn save_ledger(config_dir: &Path, ledger: &PrintAlertsLedger) -> Result<(), String> {
     let text = serde_json::to_string_pretty(ledger).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    nyx_core::pulse_writer::write_atomic(&ledger_path(config_dir), &text)
+    // Private: a printer's API key can be in it.
+    nyx_core::work_file::write_private_atomic(&ledger_path(config_dir), text.as_bytes())
 }
 
 pub fn read(config_dir: &Path) -> FilesHelpers {

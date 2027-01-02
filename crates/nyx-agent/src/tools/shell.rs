@@ -2362,9 +2362,388 @@ pub(crate) fn run_hook_command(
     stdin_bytes: &[u8],
     env: &[(String, String)],
     timeout: Duration,
-    _source_dir: &Path,
+    source_dir: &Path,
 ) -> Result<HookProc, String> {
-    win::run_hook(cwd, command, stdin_bytes, env, timeout)
+    let env = ps_hook_env(env);
+    let path: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    let mut roots: Vec<PathBuf> = ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("Programs"));
+    }
+    let bash = git_bash(&path, &roots).map(|bash| bash.display().to_string());
+    let command = ps_hook_command(command, cwd, source_dir, &env, bash.as_deref());
+    win::run_hook(cwd, &command, stdin_bytes, &env, timeout)
+}
+
+/// Variables the hook runner sets, which hook commands written for a POSIX
+/// shell read as `$NAME` or `${NAME}`.
+#[cfg(any(windows, test))]
+const HOOK_VARS: &[&str] = &[
+    "CLAUDE_PROJECT_DIR",
+    "CLAUDE_PLUGIN_ROOT",
+    "GROK_PLUGIN_ROOT",
+    "GROK_HOOK_EVENT",
+    "GROK_SESSION_ID",
+    "GROK_WORKSPACE_ROOT",
+    "GROK_CWD",
+    "GROK_TOOL_NAME",
+    "GROK_TOOL_INPUT",
+];
+
+/// The hook variables that hold a folder.
+#[cfg(any(windows, test))]
+fn hook_dir_var(name: &str) -> bool {
+    matches!(
+        name,
+        "CLAUDE_PROJECT_DIR"
+            | "CLAUDE_PLUGIN_ROOT"
+            | "GROK_PLUGIN_ROOT"
+            | "GROK_WORKSPACE_ROOT"
+            | "GROK_CWD"
+    )
+}
+
+/// The hook environment on Windows. The folders Claude-style hooks name get
+/// forward slashes, which PowerShell and Git Bash both read, even unquoted.
+#[cfg(any(windows, test))]
+fn ps_hook_env(env: &[(String, String)]) -> Vec<(String, String)> {
+    env.iter()
+        .map(|(key, value)| {
+            let value = if matches!(
+                key.as_str(),
+                "CLAUDE_PROJECT_DIR" | "CLAUDE_PLUGIN_ROOT" | "GROK_PLUGIN_ROOT"
+            ) {
+                plain_dir(value).replace('\\', "/")
+            } else {
+                value.clone()
+            };
+            (key.clone(), value)
+        })
+        .collect()
+}
+
+/// The hook variable at the start of `text` (just past a `$`) and how many
+/// bytes name it.
+#[cfg(any(windows, test))]
+fn hook_var(text: &str) -> Option<(&'static str, usize)> {
+    let (name, len) = match text.strip_prefix('{') {
+        Some(rest) => {
+            let end = rest.find('}')?;
+            (&rest[..end], end + 2)
+        }
+        None => {
+            let end = text
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(text.len());
+            (&text[..end], end)
+        }
+    };
+    HOOK_VARS
+        .iter()
+        .find(|known| **known == name)
+        .map(|known| (*known, len))
+}
+
+/// One word of a hook command, read the way a POSIX shell reads it.
+#[cfg(any(windows, test))]
+enum HookPiece {
+    Text(String),
+    Var(&'static str),
+}
+
+/// The pieces of `word`, or `None` when it holds syntax this reader leaves
+/// to PowerShell (another variable, a subexpression, an escape, an open
+/// quote).
+#[cfg(any(windows, test))]
+fn hook_pieces(word: &str) -> Option<Vec<HookPiece>> {
+    let mut pieces = Vec::new();
+    let mut text = String::new();
+    let mut quote: Option<char> = None;
+    let mut at = 0;
+    while let Some(c) = word[at..].chars().next() {
+        at += c.len_utf8();
+        match (quote, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => text.push(c),
+            (_, '$') => {
+                let (name, len) = hook_var(&word[at..])?;
+                at += len;
+                if !text.is_empty() {
+                    pieces.push(HookPiece::Text(std::mem::take(&mut text)));
+                }
+                pieces.push(HookPiece::Var(name));
+            }
+            (_, '`') => return None,
+            (Some('"'), '\\') if word[at..].starts_with(['"', '$']) => return None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(' | ')' | '{' | '}' | ',' | '@') => return None,
+            _ => text.push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if !text.is_empty() {
+        pieces.push(HookPiece::Text(text));
+    }
+    Some(pieces)
+}
+
+/// `pieces` as one double-quoted PowerShell string.
+#[cfg(any(windows, test))]
+fn ps_hook_string(pieces: &[HookPiece]) -> String {
+    let mut out = String::from("\"");
+    for piece in pieces {
+        match piece {
+            HookPiece::Var(name) => out.push_str(&format!("${{env:{name}}}")),
+            HookPiece::Text(text) => {
+                for c in text.chars() {
+                    if matches!(c, '"' | '$' | '`' | '\u{201c}' | '\u{201d}' | '\u{201e}') {
+                        out.push('`');
+                    }
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `word` with its hook variables in `${env:NAME}` form and nothing else
+/// changed, for words [`hook_pieces`] can't read.
+#[cfg(any(windows, test))]
+fn ps_hook_vars(word: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut at = 0;
+    while let Some(c) = word[at..].chars().next() {
+        at += c.len_utf8();
+        match (quote, c) {
+            (Some(q), _) if q == c => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None | Some('"'), '$') => {
+                if let Some((name, len)) = hook_var(&word[at..]) {
+                    at += len;
+                    out.push_str(&format!("${{env:{name}}}"));
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Split `command` into words and the separators between them; `true` marks
+/// a word.
+#[cfg(any(windows, test))]
+fn hook_words(command: &str) -> Vec<(bool, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for (at, c) in command.char_indices() {
+        let word = match quote {
+            Some(q) => {
+                if q == c {
+                    quote = None;
+                }
+                true
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                }
+                !(c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>'))
+            }
+        };
+        if word != in_word {
+            if at > start {
+                out.push((in_word, &command[start..at]));
+            }
+            start = at;
+            in_word = word;
+        }
+    }
+    if start < command.len() {
+        out.push((in_word, &command[start..]));
+    }
+    out
+}
+
+/// What runs the script at `path` on Windows when Windows itself can't: a
+/// `.sh` file, or a file with no extension that opens with `#!`.
+#[cfg(any(windows, test))]
+fn hook_interpreter(path: &Path, bash: Option<&str>) -> Option<String> {
+    let ext = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("sh" | "bash") => return bash.map(str::to_string),
+        Some(_) => return None,
+        None => {}
+    }
+    use std::io::Read as _;
+    let mut head = [0u8; 128];
+    let read = std::fs::File::open(path).ok()?.read(&mut head).ok()?;
+    let head = String::from_utf8_lossy(&head[..read]);
+    let line = head.strip_prefix("#!")?.lines().next()?.to_string();
+    let program = line
+        .split_whitespace()
+        .map(|part| part.rsplit('/').next().unwrap_or(part))
+        .find(|part| *part != "env" && !part.starts_with('-'))?;
+    match program {
+        "sh" | "bash" | "dash" | "zsh" => bash.map(str::to_string),
+        "node" => Some("node".into()),
+        _ if program.starts_with("python") => Some("python".into()),
+        _ => None,
+    }
+}
+
+/// Git for Windows' `bash.exe`, looked for beside `git.exe` on `path` and in
+/// the usual install folders. A `bash.exe` found on PATH itself is skipped:
+/// the one in System32 starts WSL, which can't see these variables.
+#[cfg(any(windows, test))]
+fn git_bash(path: &[PathBuf], roots: &[PathBuf]) -> Option<PathBuf> {
+    let beside_git = path
+        .iter()
+        .filter(|dir| dir.join("git.exe").is_file())
+        .flat_map(|dir| dir.ancestors().skip(1).take(2))
+        .map(|git| git.join("bin").join("bash.exe"));
+    let installed = roots
+        .iter()
+        .map(|root| root.join("Git").join("bin").join("bash.exe"));
+    beside_git.chain(installed).find(|bash| bash.is_file())
+}
+
+/// A hook command as PowerShell runs it on Windows. Claude Code hooks are
+/// written for a POSIX shell: `$CLAUDE_PROJECT_DIR` and the other hook
+/// variables become `${env:…}`, a leading path is called with `&`, and a
+/// bare file name is looked up beside the hook file, as on Unix. `bash` runs
+/// shell scripts that are invoked directly.
+#[cfg(any(windows, test))]
+fn ps_hook_command(
+    command: &str,
+    cwd: &Path,
+    source_dir: &Path,
+    env: &[(String, String)],
+    bash: Option<&str>,
+) -> String {
+    let call = |pieces: &[HookPiece], path: &Path| {
+        let target = ps_hook_string(pieces);
+        match hook_interpreter(path, bash) {
+            Some(program) => format!("& {} {target}", ps_hook_string(&[HookPiece::Text(program)])),
+            None => format!("& {target}"),
+        }
+    };
+    let is_file = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false)
+    };
+    let bare = !command.is_empty()
+        && !command
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '|' | '&' | ';' | '>' | '<' | '$' | '~'));
+    if bare {
+        let path = source_dir.join(command);
+        if is_file(&path) {
+            let text = plain_dir(&path.display().to_string());
+            return call(&[HookPiece::Text(text)], &path);
+        }
+    }
+    let mut out = String::new();
+    let mut first = true;
+    let mut called = false;
+    for (is_word, word) in hook_words(command) {
+        if !is_word {
+            if first && word.trim() == "&" {
+                called = true;
+            } else if word.contains([';', '|', '&', '<', '>', '\n']) {
+                first = false;
+            }
+            out.push_str(word);
+            continue;
+        }
+        let leading = std::mem::take(&mut first);
+        if leading && !called && matches!(word, "bash" | "sh") {
+            if let Some(bash) = bash {
+                out.push_str("& ");
+                out.push_str(&ps_hook_string(&[HookPiece::Text(bash.to_string())]));
+                continue;
+            }
+        }
+        let Some(pieces) = hook_pieces(word) else {
+            out.push_str(&ps_hook_vars(word));
+            continue;
+        };
+        let has_var = pieces.iter().any(|p| matches!(p, HookPiece::Var(_)));
+        if leading {
+            let value: String = pieces
+                .iter()
+                .map(|piece| match piece {
+                    HookPiece::Text(text) => text.as_str(),
+                    HookPiece::Var(name) => env
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .map_or("", |(_, value)| value.as_str()),
+                })
+                .collect();
+            let path = cwd.join(&value);
+            let slashed = value.contains(['/', '\\']);
+            let names_dir = pieces
+                .iter()
+                .any(|p| matches!(p, HookPiece::Var(name) if hook_dir_var(name)));
+            let quoted = word.starts_with(['"', '\'']);
+            let run = if has_var {
+                names_dir || slashed
+            } else {
+                slashed && path.is_file() && (quoted || hook_interpreter(&path, bash).is_some())
+            };
+            if run {
+                let line = call(&pieces, &path);
+                out.push_str(if called {
+                    line.strip_prefix("& ").unwrap_or(&line)
+                } else {
+                    &line
+                });
+                continue;
+            }
+        }
+        // `"$DIR"/x` is one word to a POSIX shell and two to PowerShell.
+        if has_var && word.contains(['"', '\'']) {
+            // `-Name:"$DIR"` stays a cmdlet parameter.
+            let flag = match pieces.first() {
+                Some(HookPiece::Text(text)) if word.starts_with('-') && !word.starts_with("--") => {
+                    text.find(':').map(|end| &text[..=end])
+                }
+                _ => None,
+            };
+            match (flag, pieces.first()) {
+                (Some(flag), Some(HookPiece::Text(text))) => {
+                    out.push_str(flag);
+                    let rest = text[flag.len()..].to_string();
+                    let mut value = vec![HookPiece::Text(rest)];
+                    value.extend(pieces.into_iter().skip(1));
+                    out.push_str(&ps_hook_string(&value));
+                }
+                _ => out.push_str(&ps_hook_string(&pieces)),
+            }
+        } else if has_var {
+            out.push_str(&ps_hook_vars(word));
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -2462,11 +2841,26 @@ $ExecutionContext.InvokeCommand.PostCommandLookupAction = { param($n, $e) if ($e
 const PS_EXIT_EPILOGUE: &str = "$GrokHubOk = $?; $GrokHubCode = $global:LASTEXITCODE; $GrokHubErr = if ($Error.Count -gt 0) { $Error[0] } else { $null }\nif ($GrokHubOk) { exit 0 }\nif ($GrokHubCode -is [int] -and $GrokHubCode -ne 0) { exit $GrokHubCode }\nif ($GrokHubCode -is [int] -and ($null -eq $GrokHubErr -or \"$($GrokHubErr.FullyQualifiedErrorId)\" -like 'NativeCommandError*')) { exit 0 }\nexit 1\n";
 
 /// `command` followed by the exit-code epilogue, on a line of its own so a
-/// trailing `#` comment cannot swallow it.
+/// trailing `#` comment cannot swallow it. After [`format_ps_objects`]
+/// wrapped it, the epilogue reads the `$?` saved inside the block.
 #[cfg(any(windows, test))]
 fn with_exit_epilogue(command: &str) -> String {
+    if command.starts_with(PS_WRAP_OPEN) && command.ends_with(PS_WRAP_CLOSE) {
+        let epilogue =
+            PS_EXIT_EPILOGUE.replacen("$GrokHubOk = $?;", "$GrokHubOk = $global:GrokHubInner;", 1);
+        return format!("{command}\n{epilogue}");
+    }
     format!("{command}\n{PS_EXIT_EPILOGUE}")
 }
+
+/// Opens and closes a wrapped command. `$?` is saved inside the block,
+/// because after it `$?` only says `Out-String` worked; it stays true when a
+/// `return` skips the save. `-Stream` lets output out as it comes, so an
+/// `exit` or a timeout keeps what was printed before.
+#[cfg(any(windows, test))]
+const PS_WRAP_OPEN: &str = "$global:GrokHubInner = $true; & { ";
+#[cfg(any(windows, test))]
+const PS_WRAP_CLOSE: &str = "\n$global:GrokHubInner = $?\n} | Out-String -Width 4096 -Stream";
 
 /// True when `command` already formats objects to text (or JSON/CSV).
 #[cfg(any(windows, test))]
@@ -2504,15 +2898,14 @@ fn ps_object_pipeline(lower: &str) -> bool {
 
 /// Render PowerShell object pipelines (e.g. `Select-Object FullName`) as
 /// text before capture, so a successful listing is never an empty `exit 0`.
-/// Native commands (`cargo test`, `npm.cmd`, …) stay untouched so their
-/// exit codes keep driving the epilogue.
+/// Native commands (`cargo test`, `npm.cmd`, …) stay untouched.
 #[cfg(any(windows, test))]
 fn format_ps_objects(command: &str) -> String {
     let lower = command.to_ascii_lowercase();
     if ps_already_formats(&lower) || !ps_object_pipeline(&lower) {
         return command.to_string();
     }
-    format!("& {{ {command}\n}} | Out-String -Width 4096")
+    format!("{PS_WRAP_OPEN}{command}{PS_WRAP_CLOSE}")
 }
 
 /// The whole script PowerShell runs for `command`: the prelude, the open
@@ -2896,11 +3289,122 @@ mod tests {
                 "exit 0",
             ),
             (r#"cmd /c "exit 3""#, "exit 3"),
+            (r#"cmd /c "exit 3" | Select-Object -Last 1"#, "exit 3"),
+            (r"Get-Item C:\nope-nyx-missing", "exit 1"),
+            (r"Get-Item C:\ | Select-Object Name", "exit 0"),
             (r#"cmd /c "exit 3"; Get-Date"#, "exit 0"),
             ("Write-Error boom", "exit 1"),
             ("exit 7", "exit 7"),
         ] {
             assert_eq!(windows_exit_line("exit-codes", command), line, "{command}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_wrapped_commands_keep_output_from_before_an_exit_or_timeout() {
+        let dir = scratch("wrapped-early");
+        let out = run(
+            &dir,
+            &json!({"command": "'early' | ForEach-Object { $_ }; exit 7"}),
+            &|| false,
+        );
+        assert!(out.text.starts_with("exit 7"), "{}", out.text);
+        assert!(out.text.contains("early"), "{}", out.text);
+        let out = run(
+            &dir,
+            &json!({"command": "'early' | ForEach-Object { $_ }; Start-Sleep 60", "timeout": 8000}),
+            &|| false,
+        );
+        assert!(out.text.contains("timed out after 8000ms"), "{}", out.text);
+        assert!(out.text.contains("early"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Runs `command` wrapped as on Windows in `pwsh`, where one is
+    /// installed off Windows: exit code, stdout and stderr. The open guard
+    /// reads the Windows registry, so it is left out.
+    #[cfg(unix)]
+    fn pwsh(
+        command: &str,
+        cwd: &std::path::Path,
+        env: &[(String, String)],
+    ) -> Option<(i32, String, String)> {
+        use base64::Engine as _;
+        let body = super::with_exit_epilogue(&super::format_ps_objects(command));
+        let bytes: Vec<u8> = format!("{}{body}", super::PS_PRELUDE)
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let out = nyx_core::proc_util::command("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+            .current_dir(cwd)
+            .envs(env.iter().map(|(key, value)| (key, value)))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        Some((
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewritten_hooks_run_their_script_in_powershell() {
+        let dir = scratch("ps hook run");
+        let hooks = dir.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(
+            hooks.join("check.sh"),
+            "printf 'hooked-%s' \"$1\" >&2\nexit 2\n",
+        )
+        .unwrap();
+        let env = vec![("CLAUDE_PROJECT_DIR".to_string(), dir.display().to_string())];
+        if pwsh("exit 0", &dir, &env).is_none() {
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        for (command, message) in [
+            ("$CLAUDE_PROJECT_DIR/hooks/check.sh a", "hooked-a"),
+            (r#""$CLAUDE_PROJECT_DIR"/hooks/check.sh b"#, "hooked-b"),
+            (
+                r#"bash "${CLAUDE_PROJECT_DIR}/hooks/check.sh" c"#,
+                "hooked-c",
+            ),
+            ("check.sh", "hooked-"),
+        ] {
+            let script = super::ps_hook_command(command, &dir, &hooks, &env, Some("/bin/sh"));
+            let (code, _, err) = pwsh(&script, &dir, &env).unwrap();
+            assert_eq!((code, err.as_str()), (2, message), "{command}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapped_powershell_commands_keep_their_exit_code_and_early_output() {
+        let cwd = std::env::temp_dir();
+        let pwsh = |command: &str| pwsh(command, &cwd, &[]).map(|(code, out, _)| (code, out));
+        if pwsh("exit 0").is_none() {
+            return;
+        }
+        for (command, code, text) in [
+            (r#"sh -c "exit 3" | Select-Object -Last 1"#, 3, ""),
+            ("Get-Item /nope-nyx-missing", 1, ""),
+            ("Get-Content /nope-nyx-missing", 1, ""),
+            (
+                r#"sh -c "printf err >&2" 2>&1 | Select-Object -Last 1"#,
+                0,
+                "err",
+            ),
+            (r#"sh -c "exit 3"; 'ok' | ForEach-Object { $_ }"#, 0, "ok"),
+            ("'early' | ForEach-Object { $_ }; exit 7 # done", 7, "early"),
+            ("'early' | ForEach-Object { $_ }; return", 0, "early"),
+        ] {
+            assert_eq!(pwsh(command), Some((code, text.to_string())), "{command}");
         }
     }
 
@@ -3784,6 +4288,138 @@ mod tests {
         assert!(hint.contains("npx.cmd"), "{hint}");
         assert!(hint.contains("execution policy was not changed"), "{hint}");
         assert_eq!(super::execution_policy_hint("exit 0\nok"), None);
+    }
+
+    #[test]
+    fn a_wrapped_command_saves_its_status_inside_the_block_and_streams() {
+        let script = super::with_exit_epilogue(&super::format_ps_objects("Get-Item x"));
+        let lines: Vec<&str> = script.lines().take(4).collect();
+        assert_eq!(
+            lines,
+            [
+                "$global:GrokHubInner = $true; & { Get-Item x",
+                "$global:GrokHubInner = $?",
+                "} | Out-String -Width 4096 -Stream",
+                "$GrokHubOk = $global:GrokHubInner; $GrokHubCode = $global:LASTEXITCODE; $GrokHubErr = if ($Error.Count -gt 0) { $Error[0] } else { $null }",
+            ]
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn powershell_hooks_read_hook_variables_from_the_environment() {
+        let dir = scratch("ps-hook-rewrite");
+        std::fs::write(dir.join("check.cmd"), "").unwrap();
+        let env = vec![("CLAUDE_PROJECT_DIR".to_string(), "C:/my proj".to_string())];
+        let ps = |command: &str| super::ps_hook_command(command, &dir, &dir, &env, None);
+        for (given, want) in [
+            (
+                "$CLAUDE_PROJECT_DIR/.claude/hooks/check.cmd",
+                r#"& "${env:CLAUDE_PROJECT_DIR}/.claude/hooks/check.cmd""#,
+            ),
+            (
+                r#""$CLAUDE_PROJECT_DIR"/.claude/hooks/check.cmd --fast"#,
+                r#"& "${env:CLAUDE_PROJECT_DIR}/.claude/hooks/check.cmd" --fast"#,
+            ),
+            (
+                r#"python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/check.py""#,
+                r#"python3 "${env:CLAUDE_PROJECT_DIR}/.claude/hooks/check.py""#,
+            ),
+            (
+                r#"node "$CLAUDE_PROJECT_DIR"/a.js ${GROK_SESSION_ID}"#,
+                r#"node "${env:CLAUDE_PROJECT_DIR}/a.js" ${env:GROK_SESSION_ID}"#,
+            ),
+            (
+                r#""${CLAUDE_PLUGIN_ROOT}/run.cmd""#,
+                r#"& "${env:CLAUDE_PLUGIN_ROOT}/run.cmd""#,
+            ),
+            ("Write-Output ($GROK_CWD)", "Write-Output (${env:GROK_CWD})"),
+            (
+                r#"Get-Thing -Path:"$CLAUDE_PROJECT_DIR" --root="$CLAUDE_PROJECT_DIR""#,
+                r#"Get-Thing -Path:"${env:CLAUDE_PROJECT_DIR}" "--root=${env:CLAUDE_PROJECT_DIR}""#,
+            ),
+            (
+                "& $CLAUDE_PROJECT_DIR/x.cmd",
+                r#"& "${env:CLAUDE_PROJECT_DIR}/x.cmd""#,
+            ),
+            ("$GROK_SESSION_ID", "${env:GROK_SESSION_ID}"),
+            // Left for the inner shell, or already PowerShell.
+            (
+                "bash -c '$CLAUDE_PROJECT_DIR/x'",
+                "bash -c '$CLAUDE_PROJECT_DIR/x'",
+            ),
+            (
+                "& $env:CLAUDE_PROJECT_DIR/x.cmd",
+                "& $env:CLAUDE_PROJECT_DIR/x.cmd",
+            ),
+            ("$x = 'a'; Write-Output $x", "$x = 'a'; Write-Output $x"),
+            (
+                r#"'{"decision":"allow","reason":"a/b"}'"#,
+                r#"'{"decision":"allow","reason":"a/b"}'"#,
+            ),
+            ("missing.cmd", "missing.cmd"),
+        ] {
+            assert_eq!(ps(given), want, "{given}");
+        }
+        assert_eq!(
+            ps("check.cmd"),
+            format!(r#"& "{}""#, dir.join("check.cmd").display())
+        );
+        assert_eq!(ps(r#""./check.cmd" go"#), r#"& "./check.cmd" go"#);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn powershell_hooks_run_shell_scripts_with_git_bash() {
+        let dir = scratch("ps-hook-bash");
+        std::fs::write(dir.join("run"), "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        std::fs::write(dir.join("tool"), "#!/usr/bin/env node\n").unwrap();
+        let root = dir.display().to_string();
+        let env = vec![("CLAUDE_PLUGIN_ROOT".to_string(), root)];
+        let ps = |command: &str| {
+            super::ps_hook_command(command, &dir, &dir, &env, Some("C:/Git/bin/bash.exe"))
+        };
+        assert_eq!(
+            ps("${CLAUDE_PLUGIN_ROOT}/run -v"),
+            r#"& "C:/Git/bin/bash.exe" "${env:CLAUDE_PLUGIN_ROOT}/run" -v"#
+        );
+        assert_eq!(
+            ps("${CLAUDE_PLUGIN_ROOT}/tool"),
+            r#"& "node" "${env:CLAUDE_PLUGIN_ROOT}/tool""#
+        );
+        assert_eq!(
+            ps("$CLAUDE_PROJECT_DIR/x.sh"),
+            r#"& "C:/Git/bin/bash.exe" "${env:CLAUDE_PROJECT_DIR}/x.sh""#
+        );
+
+        assert_eq!(
+            ps(r#"bash "$CLAUDE_PLUGIN_ROOT/run""#),
+            r#"& "C:/Git/bin/bash.exe" "${env:CLAUDE_PLUGIN_ROOT}/run""#
+        );
+        assert_eq!(
+            super::ps_hook_env(&[
+                ("CLAUDE_PROJECT_DIR".into(), r"\\?\C:\my proj".into()),
+                ("GROK_TOOL_INPUT".into(), r#"{"a":"b\c"}"#.into()),
+            ]),
+            [
+                ("CLAUDE_PROJECT_DIR".to_string(), "C:/my proj".to_string()),
+                ("GROK_TOOL_INPUT".to_string(), r#"{"a":"b\c"}"#.to_string()),
+            ]
+        );
+
+        let git = dir.join("Git");
+        for sub in ["cmd", "bin"] {
+            std::fs::create_dir_all(git.join(sub)).unwrap();
+        }
+        std::fs::write(git.join("cmd").join("git.exe"), "").unwrap();
+        std::fs::write(dir.join("bash.exe"), "").unwrap();
+        assert_eq!(super::git_bash(std::slice::from_ref(&dir), &[]), None);
+        let bash = git.join("bin").join("bash.exe");
+        std::fs::write(&bash, "").unwrap();
+        assert_eq!(super::git_bash(&[git.join("cmd")], &[]), Some(bash.clone()));
+        assert_eq!(super::git_bash(&[], std::slice::from_ref(&dir)), Some(bash));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

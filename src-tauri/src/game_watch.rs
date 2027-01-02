@@ -1,8 +1,8 @@
 //! Game watcher switch (`app.json` `gameWatch`), same key and default as the
 //! cabin. On: write one Game State Integration cfg into each supported game's
 //! folder (`nyx_core::game_watch_gsi`). Off: remove those files. Opt-in,
-//! off by default. The shell does not run the loopback listener here; the
-//! companion screens and a later listener follow the same flag.
+//! off by default. The listener and the companion screens follow the same
+//! flag.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -10,6 +10,10 @@ use std::sync::{Mutex, MutexGuard};
 use nyx_core::game_watch_gsi::{self as gsi, GsiGame, GsiToken};
 use serde::Serialize;
 use serde_json::json;
+
+#[cfg(desktop)]
+#[path = "game_watch_runner.rs"]
+pub mod runner;
 
 const KEY: &str = "gameWatch";
 
@@ -105,9 +109,22 @@ fn view(config_dir: &Path, note: String) -> GameWatch {
     }
 }
 
+/// Apply the switch to the running listener; why it can't listen, if so.
+fn follow(config_dir: &Path) -> Option<String> {
+    #[cfg(desktop)]
+    {
+        runner::follow(config_dir)
+    }
+    #[cfg(mobile)]
+    {
+        let _ = config_dir;
+        None
+    }
+}
+
 pub fn read(config_dir: &Path) -> GameWatch {
     let _files = files();
-    view(config_dir, String::new())
+    view(config_dir, follow(config_dir).unwrap_or_default())
 }
 
 /// Turn the watcher on or off. On writes the GSI cfg files; off removes them.
@@ -132,6 +149,10 @@ pub fn set(
             .or_else(nyx_core::steam::detect_root)
             .map(|root| gsi::remove_cfgs(&root));
         removed_note(removed.as_deref())
+    };
+    let note = match follow(config_dir) {
+        Some(why) => format!("{note} {why}").trim().to_string(),
+        None => note,
     };
     Ok(view(config_dir, note))
 }

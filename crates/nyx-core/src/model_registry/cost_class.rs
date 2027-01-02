@@ -230,6 +230,15 @@ pub fn probe_class(reg: &Registry, cred: Credential, id: &str) -> CostClass {
     class
 }
 
+/// Whether a check or eval for `id` may go to xAI: [`probe_class`] admits it
+/// and xAI lists it. On-device models are `included` in the table too, but
+/// xAI can't answer for them.
+pub fn xai_checkable(reg: &Registry, cred: Credential, id: &str) -> bool {
+    reg.get(id)
+        .is_some_and(|r| r.sources.contains(&SourceKind::XaiApi))
+        && probe_class(reg, cred, id) == CostClass::Included
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

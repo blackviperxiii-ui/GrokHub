@@ -211,6 +211,121 @@ def _pick_dowel_points(
     return [center_3d + float(o) * axis for o in offsets]
 
 
+# Share of a dowel's volume that must sit in solid material.
+_DOWEL_FILL = 0.98
+# Material left around a socket when a dowel moves off the center line.
+_DOWEL_WALL_MM = 1.0
+_DOWEL_GRID = 64
+_DOWEL_TRIES = 24
+
+
+def _filled(probe: m3d.Manifold, solid: m3d.Manifold) -> bool:
+    want = probe.volume()
+    return want > 0.0 and (probe ^ solid).volume() >= want * _DOWEL_FILL
+
+
+def _dowel_holds(
+    pt: np.ndarray,
+    into_b: np.ndarray,
+    part_a: m3d.Manifold,
+    part_b: m3d.Manifold,
+    pin_r: float,
+    sock_r: float,
+    depth: float,
+    embed: float,
+) -> bool:
+    """Whether the pin is rooted in part A and the socket is buried in part B."""
+    root = _dowel_cylinder(pt, -into_b, 0.0, embed, pin_r)
+    hole = _dowel_cylinder(pt, into_b, 0.0, depth, sock_r)
+    return _filled(root, part_a) and _filled(hole, part_b)
+
+
+def _edges(section: m3d.CrossSection) -> np.ndarray:
+    rings = [np.asarray(r, dtype=np.float64) for r in section.to_polygons() if len(r) >= 3]
+    if not rings:
+        return np.zeros((0, 2, 2))
+    return np.concatenate([np.stack([r, np.roll(r, -1, axis=0)], axis=1) for r in rings])
+
+
+def _inside(points: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """Even-odd test of 2D points against closed outlines."""
+    inside = np.zeros(len(points), dtype=bool)
+    for (x0, y0), (x1, y1) in edges:
+        if y0 == y1:
+            continue
+        crosses = (y0 > points[:, 1]) != (y1 > points[:, 1])
+        at = x0 + (points[:, 1] - y0) * (x1 - x0) / (y1 - y0)
+        inside ^= crosses & (points[:, 0] < at)
+    return inside
+
+
+def _distance(points: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    best = np.full(len(points), np.inf)
+    for a, b in edges:
+        ab = b - a
+        length = float(ab @ ab)
+        t = np.clip(((points - a) @ ab) / length, 0.0, 1.0) if length > 0 else np.zeros(len(points))
+        gap = points - (a + t[:, None] * ab)
+        best = np.minimum(best, np.einsum("ij,ij->i", gap, gap))
+    return np.sqrt(best)
+
+
+def _section_candidates(
+    solid: m3d.Manifold,
+    origin: np.ndarray,
+    normal: np.ndarray,
+    sock_r: float,
+    depth: float,
+    embed: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Points on the cut where a dowel fits, with each one's distance to the outline."""
+    u, v = _orthonormal_basis(normal)
+    rot = np.array([u, v, normal])
+    mat = np.zeros((3, 4), dtype=np.float64)
+    mat[:, :3] = rot
+    mat[:, 3] = -(rot @ origin)
+    local = solid.transform(mat)
+    near = min(0.05, depth * 0.1)
+    section = local.slice(near)
+    for height in (embed, -near, -depth * 0.5, -depth):
+        section = section ^ local.slice(height)
+    if section.is_empty():
+        return np.zeros((0, 3)), np.zeros(0)
+    section = section.simplify(0.05)
+
+    inner = section.offset(-(sock_r + _DOWEL_WALL_MM))
+    if inner.is_empty():
+        inner = section.offset(-sock_r)
+    if inner.is_empty():
+        return np.zeros((0, 3)), np.zeros(0)
+    x0, y0, x1, y1 = inner.bounds()
+    step = max(max(x1 - x0, y1 - y0) / _DOWEL_GRID, 0.25)
+    nx = max(2, int((x1 - x0) / step) + 1)
+    ny = max(2, int((y1 - y0) / step) + 1)
+    xs = x0 + (np.arange(nx) + 0.5) * (x1 - x0) / nx
+    ys = y0 + (np.arange(ny) + 0.5) * (y1 - y0) / ny
+    grid = np.array(np.meshgrid(xs, ys)).reshape(2, -1).T
+    grid = grid[_inside(grid, _edges(inner))]
+    if len(grid) == 0:
+        return np.zeros((0, 3)), np.zeros(0)
+    room = _distance(grid, _edges(section))
+    return origin + grid[:, :1] * u + grid[:, 1:] * v, room
+
+
+def _next_candidate(points: np.ndarray, room: np.ndarray, taken: list[np.ndarray], sock_r: float) -> int | None:
+    """The roomiest point first, then the one farthest from those taken."""
+    if len(points) == 0:
+        return None
+    if not taken:
+        return int(np.argmax(room))
+    gap = np.min([np.linalg.norm(points - t, axis=1) for t in taken], axis=0)
+    if gap.max() < sock_r * 4.0:
+        return None
+    # Among points nearly as far away, prefer the one deeper in the material.
+    far = gap >= gap.max() * 0.9
+    return int(np.argmax(np.where(far, room, -1.0)))
+
+
 def inspect_mesh(
     path: str | Path,
     build_volume_mm: tuple[float, float, float] = (250.0, 250.0, 250.0),
@@ -295,6 +410,25 @@ def plane_split_mesh(
         pts = _pick_dowel_points(mesh, origin, unit_normal, dowel_count, sock_r)
         # Part A sits on +normal side; pins protrude along -normal into sockets in Part B.
         into_b = -unit_normal
+        def holds(pt: np.ndarray) -> bool:
+            return _dowel_holds(pt, into_b, part_a, part_b, pin_r, sock_r, dowel_depth_mm, embed)
+
+        wanted = len(pts)
+        pts = [pt for pt in pts if holds(pt)]
+        if len(pts) < wanted:
+            spare, room = _section_candidates(mani, origin, unit_normal, sock_r, dowel_depth_mm, embed)
+            for _ in range(_DOWEL_TRIES):
+                if len(pts) >= wanted:
+                    break
+                pick = _next_candidate(spare, room, pts, sock_r)
+                if pick is None:
+                    break
+                pt = spare[pick]
+                if holds(pt):
+                    pts.append(pt)
+                    continue
+                keep = np.linalg.norm(spare - pt, axis=1) > sock_r
+                spare, room = spare[keep], room[keep]
         for pt in pts:
             pin = _dowel_cylinder(pt, into_b, -embed, pin_len + embed, pin_r)
             socket = _dowel_cylinder(pt, into_b, -embed, dowel_depth_mm + embed, sock_r)

@@ -196,6 +196,7 @@ pub fn adopt(
         config_dir,
         crate::model_lifecycle::retire(&old_models, &new_models),
     );
+    crate::model_lifecycle::remember_catalog(config_dir, v, &new_models);
     Ok(Some(v))
 }
 
@@ -307,16 +308,29 @@ pub fn saved_channel(config_dir: &Path) -> Option<String> {
 /// Before the catalog is read: [`forget`] a saved one that came from
 /// another channel (however the channel changed), or that no longer applies
 /// (half saved, changed on disk, or not newer than the built-in one), so the
-/// next look runs at once. `true` when it forgot one.
+/// next look runs at once. Then list what the catalog this start uses
+/// changed since the last one. `true` when it forgot a saved catalog.
 pub fn tidy(config_dir: &Path, channel: &str) -> bool {
     let bundled = crate::local_setup::bundled_version();
-    let Some(pubkey) = rv::RELEASE_PUBKEY else {
+    let forgot = if let Some(pubkey) = rv::RELEASE_PUBKEY {
+        tidy_with(config_dir, channel, pubkey, bundled)
+    } else {
         // A build without the release key never uses a saved catalog.
         let had = dir(config_dir).join(FILE).exists();
         forget(config_dir);
-        return had;
+        had
     };
-    tidy_with(config_dir, channel, pubkey, bundled)
+    match saved_models(config_dir) {
+        Some(rows) => {
+            crate::model_lifecycle::note_catalog(config_dir, current_version(config_dir), rows);
+        }
+        None => crate::model_lifecycle::note_catalog(
+            config_dir,
+            bundled,
+            &crate::local_setup::bundled_models(),
+        ),
+    }
+    forgot
 }
 
 /// [`tidy`] with the key and the built-in version passed in.
