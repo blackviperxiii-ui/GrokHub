@@ -77,6 +77,13 @@ pub struct Row {
     pub runs_here: bool,
     /// True when this device has a pending ownership claim waiting on the owner.
     pub ownership_pending: bool,
+    /// Set on a read-only copy of a job that lives on another computer:
+    /// `routine` or `automation`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_kind: Option<&'static str>,
+    /// Tells remote copies apart when two share a name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -109,7 +116,15 @@ fn trigger_label(t: &Trigger) -> String {
     }
 }
 
+/// This computer's routines, then read-only copies of jobs on other ones.
 pub fn rows(config_dir: &Path) -> Vec<Row> {
+    let mut out = local_rows(config_dir);
+    out.extend(remote_rows(config_dir));
+    out
+}
+
+/// Only the routines saved on this computer.
+pub fn local_rows(config_dir: &Path) -> Vec<Row> {
     let stats = routine_log::stats(config_dir);
     routine_triggers::all(config_dir)
         .into_iter()
@@ -171,16 +186,11 @@ pub fn rows(config_dir: &Path) -> Vec<Row> {
             let owner_device_name = owner_device_id
                 .as_ref()
                 .and_then(|id| fleet_peer_name(config_dir, id));
-            let me = nyx_core::mesh_collections::local_hub_device_id(config_dir);
-            let ownership_pending = owner
-                .as_ref()
-                .map(|o| {
-                    !o.pending_owner.is_empty()
-                        && me.as_deref() == Some(o.pending_owner.as_str())
-                })
-                .unwrap_or(false);
             let runs_here =
                 nyx_core::mesh_collections::local_device_may_run_routine(config_dir, &name);
+            // While another computer owns it, a waiting claim is this one's.
+            let ownership_pending =
+                !runs_here && owner.as_ref().is_some_and(|o| !o.pending_owner.is_empty());
             Row {
                 on: routine_triggers::is_on(config_dir, &name),
                 runs: s.runs,
@@ -202,21 +212,129 @@ pub fn rows(config_dir: &Path) -> Vec<Row> {
                 owner_device_name,
                 runs_here,
                 ownership_pending,
+                remote_kind: None,
+                remote_id: None,
             }
         })
         .collect()
 }
 
-fn fleet_peer_name(config_dir: &Path, device_id: &str) -> Option<String> {
-    let path = config_dir.join("hub-state.json");
-    let st = nyx_core::load_hub_state(&path)?;
-    if st.device_id == device_id {
-        return Some(st.device_name);
+fn remote_trigger_label(label: &str) -> String {
+    if let Some(timer) = label.strip_prefix("timer:") {
+        timer.to_string()
+    } else if let Some(glob) = label.strip_prefix("file:") {
+        format!("new {glob}")
+    } else {
+        label.to_string()
     }
-    st.fleet
+}
+
+fn remote_rows(config_dir: &Path) -> Vec<Row> {
+    use nyx_core::mesh_collections as mesh;
+    let row =
+        |kind: &'static str, id: String, name, about, triggers, steps, on, owner: String| Row {
+            name,
+            about,
+            triggers,
+            steps,
+            changes: Vec::new(),
+            change_details: Vec::new(),
+            hash: None,
+            consent: None,
+            on,
+            runs: 0,
+            model_calls: 0,
+            last_at_ms: None,
+            last_ok: None,
+            last_line: None,
+            problems: Vec::new(),
+            fix: None,
+            owner_device_name: fleet_peer_name(config_dir, &owner),
+            owner_device_id: Some(owner),
+            runs_here: false,
+            ownership_pending: false,
+            remote_kind: Some(kind),
+            remote_id: Some(format!("{kind}:{id}")),
+        };
+    // A copy this computer owns is what is left of a job removed here.
+    let routines = mesh::remote_routines(config_dir)
         .into_iter()
-        .find(|c| c.id == device_id)
-        .map(|c| c.name)
+        .filter(|r| !mesh::local_device_may_run_routine(config_dir, &r.name))
+        .map(|r| {
+            let triggers = r
+                .trigger_labels
+                .iter()
+                .map(|t| remote_trigger_label(t))
+                .collect();
+            let steps = r.portable_steps.len();
+            row(
+                "routine",
+                r.name.clone(),
+                r.name,
+                r.about,
+                triggers,
+                steps,
+                true,
+                r.owner_device_id,
+            )
+        });
+    let automations = mesh::remote_automations(config_dir)
+        .into_iter()
+        .filter(|a| !mesh::local_device_may_run_automation(config_dir, &a.id))
+        .map(|a| {
+            let when = match a.schedule.as_str() {
+                "heartbeat" => "repeating".to_string(),
+                "once" => "once".to_string(),
+                other => format!("{other} {}", a.time).trim().to_string(),
+            };
+            let triggers = if when.is_empty() {
+                Vec::new()
+            } else {
+                vec![when]
+            };
+            let name = if a.name.trim().is_empty() {
+                a.id.clone()
+            } else {
+                a.name
+            };
+            row(
+                "automation",
+                a.id,
+                name,
+                a.instructions,
+                triggers,
+                0,
+                a.enabled,
+                a.owner_device_id,
+            )
+        });
+    routines.chain(automations).collect()
+}
+
+fn fleet_peer_name(config_dir: &Path, device_id: &str) -> Option<String> {
+    let hosted = nyx_core::load_hub_state(&config_dir.join("hub-state.json")).and_then(|st| {
+        if st.device_id == device_id {
+            return Some(st.device_name);
+        }
+        st.fleet
+            .into_iter()
+            .find(|c| c.id == device_id)
+            .map(|c| c.name)
+            .or_else(|| {
+                st.peers
+                    .into_iter()
+                    .find(|p| p.id == device_id)
+                    .map(|p| p.name)
+            })
+    });
+    hosted
+        .or_else(|| {
+            nyx_core::fleet_reconnect::load_peers(config_dir)
+                .into_iter()
+                .find(|p| p.hub_id == device_id)
+                .map(|p| p.hub_name)
+        })
+        .filter(|name| !name.trim().is_empty())
 }
 
 fn find(config_dir: &Path, name: &str) -> Result<(std::path::PathBuf, Routine), String> {
