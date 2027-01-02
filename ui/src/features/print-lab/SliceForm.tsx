@@ -210,10 +210,20 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   const [filaments, setFilaments] = useState<FilamentRow[]>([{ name: options.filament ?? "", advance: "", slot: null }]);
   const [system, setSystem] = useState<SlotSystem>("cfs");
   const [preset, setPreset] = useState<PresetId | null>(null);
-  const [presetSettings, setPresetSettings] = useState<SliceOverrides>({});
   const [qualitySpeedCap, setQualitySpeedCap] = useState(false);
-  const [fieldTracking, setFieldTracking] = useState<FieldTracking>(INITIAL_FIELD_TRACKING);
-  const [draft, setDraft] = useState(() => draftOf({}));
+  const [tracked, setTracked] = useState<{
+    presetSettings: SliceOverrides;
+    tracking: FieldTracking;
+    draft: OverrideDraft;
+  }>(() => ({
+    presetSettings: {},
+    tracking: INITIAL_FIELD_TRACKING,
+    draft: draftOf({}),
+  }));
+  const { presetSettings, draft } = tracked;
+  const previousSettingsRef = useRef<SettingState[] | undefined>(undefined);
+  const pendingReleaseKeysRef = useRef<Set<string>>(new Set());
+  const adoptClearedOnNextAdoptRef = useRef(false);
   const [calibration, setCalibration] = useState<boolean | null>(null);
   const [orientationSlot, setOrientationSlot] = useState<HTMLDivElement | null>(null);
   const [report, setReport] = useState<PlateReport>({ kind: "as-saved" });
@@ -292,22 +302,25 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
     setSavedPa(!!state.recall?.measuredPa);
     setPipAnalysis(state.analysis ?? null);
     const value = (key: string) => changedValue(state.settings, key);
-    const nextTracking: FieldTracking = { ...fieldTracking };
-    let trackingChanged = false;
-    for (const key of TRACKED_FIELDS) {
-      if (nextTracking[key] === "auto" && state.settings.find((s) => s.key === key)?.source === "user") {
-        nextTracking[key] = "edited";
-        trackingChanged = true;
-      }
-    }
-    if (trackingChanged) setFieldTracking(nextTracking);
-    setDraft((shown) => adoptTrackedDraft({
-      shown,
-      settings: state.settings,
-      presetSettings,
-      tracking: nextTracking,
-      nozzle,
-    }).draft);
+    const prevSettings = previousSettingsRef.current;
+    previousSettingsRef.current = state.settings;
+    const releaseKeys = [...pendingReleaseKeysRef.current];
+    pendingReleaseKeysRef.current.clear();
+    const adoptClearedNonPreset = adoptClearedOnNextAdoptRef.current;
+    adoptClearedOnNextAdoptRef.current = false;
+    setTracked((current) => {
+      const adopted = adoptTrackedDraft({
+        shown: current.draft,
+        settings: state.settings,
+        previousSettings: prevSettings,
+        presetSettings: current.presetSettings,
+        tracking: current.tracking,
+        nozzle,
+        releaseKeys,
+        adoptClearedNonPreset,
+      });
+      return { ...current, draft: adopted.draft, tracking: adopted.tracking };
+    });
     const on = value("supports");
     const edge = value("brimType");
     const calibrated = value("calibration");
@@ -396,10 +409,17 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
     const empty = key === "supportStyle"
       ? shown.supportStyle === ""
       : (shown.values[key]?.trim() ?? "") === "";
-    setDraft(shown);
-    setFieldTracking((now) => ({ ...now, [key]: empty ? "cleared" : "edited" }));
+    setTracked((current) => {
+      const nextPreset = empty
+        ? Object.fromEntries(Object.entries(current.presetSettings).filter(([k]) => k !== key)) as SliceOverrides
+        : current.presetSettings;
+      return {
+        presetSettings: nextPreset,
+        tracking: { ...current.tracking, [key]: empty ? "cleared" : "edited" },
+        draft: shown,
+      };
+    });
     if (empty) {
-      setPresetSettings(({ [key]: _, ...rest }) => rest);
       if (key === "outerWallSpeed") setQualitySpeedCap(false);
       live.edit({ [key]: null });
       return;
@@ -413,41 +433,38 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   function handleRevert(keys: string[] | null, to: "ai" | "preset") {
     const reverted = keys === null ? TRACKED_FIELDS : TRACKED_FIELDS.filter((k) => keys.includes(k));
     if (reverted.length > 0) {
-      setFieldTracking((now) => releaseTrackedFields(now, reverted));
       if (reverted.includes("outerWallSpeed")) setQualitySpeedCap(false);
       const chip = preset !== null
         ? applyPreset(preset, options.processes, options.process ?? "", { pip: detectedPip })
         : null;
       const resolved = chip ? resolveChipOverrides(chip.overrides, purpose) : {};
-      setPresetSettings((current) => {
-        const next: SliceOverrides = { ...current };
+      setTracked((current) => {
+        const nextPreset: SliceOverrides = { ...current.presetSettings };
+        const values = { ...current.draft.values };
+        let supportStyle = current.draft.supportStyle;
         for (const field of reverted) {
           const owned = chip !== null && Object.prototype.hasOwnProperty.call(chip.overrides, field);
           if (field === "supportStyle") {
-            if (owned && isSupportStyle(resolved.supportStyle)) next.supportStyle = resolved.supportStyle;
-            else delete next.supportStyle;
+            if (owned && isSupportStyle(resolved.supportStyle)) {
+              nextPreset.supportStyle = resolved.supportStyle;
+              supportStyle = resolved.supportStyle;
+            } else {
+              delete nextPreset.supportStyle;
+              supportStyle = "";
+            }
           } else if (owned && typeof resolved[field] === "number") {
-            next[field] = resolved[field];
-          } else {
-            delete next[field];
-          }
-        }
-        return next;
-      });
-      setDraft((shown) => {
-        const values = { ...shown.values };
-        let supportStyle = shown.supportStyle;
-        for (const field of reverted) {
-          const owned = chip !== null && Object.prototype.hasOwnProperty.call(chip.overrides, field);
-          if (field === "supportStyle") {
-            supportStyle = owned && isSupportStyle(resolved.supportStyle) ? resolved.supportStyle : "";
-          } else if (owned && typeof resolved[field] === "number") {
+            nextPreset[field] = resolved[field];
             values[field] = String(resolved[field]);
           } else {
+            delete nextPreset[field];
             delete values[field];
           }
         }
-        return { values, supportStyle };
+        return {
+          presetSettings: nextPreset,
+          tracking: releaseTrackedFields(current.tracking, reverted),
+          draft: { values, supportStyle },
+        };
       });
     }
     live.revert(keys, to);
@@ -458,7 +475,7 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
       .flatMap((w) => Object.keys(w.fix?.settings ?? {}));
     const released = TRACKED_FIELDS.filter((k) => touched.includes(k));
     if (released.length > 0) {
-      setFieldTracking((now) => releaseTrackedFields(now, released));
+      setTracked((current) => ({ ...current, tracking: releaseTrackedFields(current.tracking, released) }));
     }
     live.fix(rule);
   }
@@ -524,8 +541,12 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
 
   function runTuneThenReview(goalToRun: TuneGoal, onAfterTune?: () => Promise<void> | void) {
     const exec = () => {
+      adoptClearedOnNextAdoptRef.current = true;
       void live.tune(goalToRun).then((failed) => {
-        if (failed !== null) return;
+        if (failed !== null) {
+          adoptClearedOnNextAdoptRef.current = false;
+          return;
+        }
         void onAfterTune?.();
         void live.startAiReview(goalToRun, intent);
       });
@@ -544,8 +565,10 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
     const id = run.onStart();
     aim.current = { id, source, sent: false };
     const runTune = () => {
+      adoptClearedOnNextAdoptRef.current = true;
       void live.tune(goal).then(async (failed) => {
         if (failed !== null) {
+          adoptClearedOnNextAdoptRef.current = false;
           run.onStop(id, failed);
           return;
         }
@@ -590,11 +613,40 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   }
 
   async function handleApplyReview(payload: AutoTuneReviewDecisionPayload) {
+    const keys = [...payload.acceptedKeys, ...payload.pinKeys, ...payload.unpinKeys];
+    for (const k of keys) pendingReleaseKeysRef.current.add(k);
     const err = await live.applyAiReviewDecisions({ action: "apply", ...payload });
-    if (err === null && run && flow?.step === "review") {
+    if (err !== null) {
+      for (const k of keys) pendingReleaseKeysRef.current.delete(k);
+      return;
+    }
+    if (run && flow?.step === "review") {
       pendingReviewId.current = payload.reviewId;
       run.onStep(flow.id, "apply");
     }
+  }
+
+  async function handlePinSetting(key: string, value: SettingValue, reviewId?: string) {
+    pendingReleaseKeysRef.current.add(key);
+    const err = await live.pinSetting(key, value, reviewId);
+    if (err !== null) pendingReleaseKeysRef.current.delete(key);
+  }
+
+  async function handleUnpinSetting(key: string) {
+    pendingReleaseKeysRef.current.add(key);
+    const err = await live.unpinSetting(key);
+    if (err !== null) pendingReleaseKeysRef.current.delete(key);
+  }
+
+  async function handleRevertReviewSetting(key: string) {
+    pendingReleaseKeysRef.current.add(key);
+    const err = await live.revertReviewSetting(key);
+    if (err !== null) pendingReleaseKeysRef.current.delete(key);
+  }
+
+  function handleSessionPin(key: string, value: SettingValue | null) {
+    setTracked((current) => ({ ...current, tracking: releaseTrackedFields(current.tracking, [key]) }));
+    live.pin(key, value);
   }
 
   // The tuned settings are in once the page and the app agree, some renders later.
@@ -666,10 +718,12 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
     // Null follows Purpose / PIP defaults so Articulated and print-in-place stay off.
     setSupports(null);
     setBrim(null);
-    setPresetSettings(overrides);
     setQualitySpeedCap(Boolean(next.qualitySpeedCap));
-    setFieldTracking(INITIAL_FIELD_TRACKING);
-    setDraft(draftOf(overrides));
+    setTracked({
+      presetSettings: overrides,
+      tracking: INITIAL_FIELD_TRACKING,
+      draft: draftOf(overrides),
+    });
     setCalibration(null);
     live.revert(null, "preset");
   }
@@ -681,8 +735,11 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
     if (preset === null) return;
     const chip = applyPreset(preset, options.processes, options.process ?? "", { pip: detectedPip });
     const overrides = resolveChipOverrides(chip.overrides, next);
-    setPresetSettings((current) => patchPresetSettingsWithChipOverrides(current, chip.overrides, overrides, fieldTracking));
-    setDraft((shown) => patchDraftWithChipOverrides(shown, chip.overrides, overrides, fieldTracking));
+    setTracked((current) => ({
+      presetSettings: patchPresetSettingsWithChipOverrides(current.presetSettings, chip.overrides, overrides, current.tracking),
+      tracking: current.tracking,
+      draft: patchDraftWithChipOverrides(current.draft, chip.overrides, overrides, current.tracking),
+    }));
   }
 
   const profile = (
@@ -796,9 +853,9 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
             onSliceBaseline={run ? handleSliceBaseline : undefined}
             onApply={(payload) => void handleApplyReview(payload)}
             onUndo={() => void live.undoAiReview()}
-            onRevertOne={(k) => void live.revertReviewSetting(k)}
-            onPin={(k, v, rId) => void live.pinSetting(k, v, rId)}
-            onUnpin={(k) => void live.unpinSetting(k)}
+            onRevertOne={(k) => void handleRevertReviewSetting(k)}
+            onPin={(k, v, rId) => void handlePinSetting(k, v, rId)}
+            onUnpin={(k) => void handleUnpinSetting(k)}
           />
           {live.session && (
             <SessionNotes
@@ -806,7 +863,7 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
               warnings={advanced ? warningsElsewhere(warnings, groups) : warnings}
               pins={live.session.pins}
               invalidPins={live.session.invalidPins}
-              onPin={live.pin}
+              onPin={handleSessionPin}
               skipped={live.session.recall?.skipped}
               notes={[...live.notes, ...(live.session.recall?.notes ?? [])]}
               error={live.error ?? live.session.saveError ?? null}
@@ -969,14 +1026,17 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
         typed={typed}
         filaments={filaments.length}
         changed={custom}
+        canClear={custom > 0 || qualitySpeedCap}
         onEdit={editSetting}
         onRevert={handleRevert}
         onFix={handleFix}
         onClear={() => {
-          setDraft(draftOf({}));
-          setPresetSettings({});
           setQualitySpeedCap(false);
-          setFieldTracking(ALL_CLEARED_TRACKING);
+          setTracked({
+            presetSettings: {},
+            tracking: ALL_CLEARED_TRACKING,
+            draft: draftOf({}),
+          });
           live.revert(null, "ai");
         }}
       >

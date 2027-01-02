@@ -207,7 +207,7 @@ describe("composeChipAndPurpose", () => {
         { key: "walls", label: "Walls", group: "strength", value: 4, source: "user" },
         { key: "infill", label: "Infill", group: "strength", value: 25, source: "ai" },
         { key: "layerHeight", label: "Layer height", group: "quality", value: 0.12, source: "user" },
-        { key: "supportStyle", label: "Support style", group: "supports", value: "tree", source: "ai" },
+        { key: "supportStyle", label: "Support style", group: "supports", value: "organic", source: "user" },
       ],
       presetSettings: { infill: 10, supportStyle: "tree" },
       tracking: {
@@ -234,6 +234,154 @@ describe("composeChipAndPurpose", () => {
         outerWallSpeed: "999",
       },
       supportStyle: "organic",
+    });
+  });
+
+  it("adoptTrackedDraft keeps cleared fields across ordinary sync but adopts explicit later changes", () => {
+    const baseTracking = {
+      ...INITIAL_FIELD_TRACKING,
+      walls: "cleared" as const,
+      infill: "cleared" as const,
+      supportStyle: "cleared" as const,
+    };
+
+    // Ordinary sync with preset defaults, unchanged AI value, and user->ai fallback stays cleared.
+    const ordinary = adoptTrackedDraft({
+      shown: { values: {}, supportStyle: "" },
+      previousSettings: [
+        { key: "walls", label: "Walls", group: "strength", value: 4, source: "user" },
+        { key: "infill", label: "Infill", group: "strength", value: 25, source: "ai" },
+        { key: "supportStyle", label: "Support style", group: "supports", value: null, source: "preset" },
+      ],
+      settings: [
+        { key: "walls", label: "Walls", group: "strength", value: 3, source: "ai" },
+        { key: "infill", label: "Infill", group: "strength", value: 25, source: "ai" },
+        { key: "supportStyle", label: "Support style", group: "supports", value: null, source: "preset" },
+      ],
+      presetSettings: {},
+      tracking: baseTracking,
+      nozzle: 0.4,
+    });
+    expect(ordinary.tracking).toEqual(baseTracking);
+    expect(ordinary.draft).toEqual({ values: {}, supportStyle: "" });
+
+    // Explicit releaseKeys adopts newly applied AI proposal and pin values.
+    const released = adoptTrackedDraft({
+      shown: { values: {}, supportStyle: "" },
+      settings: [
+        { key: "walls", label: "Walls", group: "strength", value: 5, source: "ai" },
+        { key: "infill", label: "Infill", group: "strength", value: 35, source: "user", pinned: true },
+        { key: "supportStyle", label: "Support style", group: "supports", value: "organic", source: "ai" },
+      ],
+      presetSettings: {},
+      tracking: baseTracking,
+      nozzle: 0.4,
+      releaseKeys: ["walls", "infill", "supportStyle"],
+    });
+    expect(released.trackingChanged).toBe(true);
+    expect(released.tracking).toEqual({
+      ...INITIAL_FIELD_TRACKING,
+      walls: "auto",
+      infill: "edited",
+      supportStyle: "auto",
+    });
+    expect(released.draft).toEqual({
+      values: { walls: "5", infill: "35" },
+      supportStyle: "organic",
+    });
+
+    // adoptClearedNonPreset (Auto-Tune) adopts non-preset values on cleared fields.
+    const tuned = adoptTrackedDraft({
+      shown: { values: {}, supportStyle: "" },
+      settings: [
+        { key: "walls", label: "Walls", group: "strength", value: 4, source: "ai" },
+        { key: "infill", label: "Infill", group: "strength", value: 15, source: "preset" },
+      ],
+      presetSettings: {},
+      tracking: { ...INITIAL_FIELD_TRACKING, walls: "cleared", infill: "cleared" },
+      nozzle: 0.4,
+      adoptClearedNonPreset: true,
+    });
+    expect(tuned.tracking.walls).toBe("auto");
+    expect(tuned.tracking.infill).toBe("cleared");
+    expect(tuned.draft.values).toEqual({ walls: "4" });
+
+    // Transition compared to previousSettings (preset->ai, preset->user, ai->new ai, user->user pin) adopts.
+    const transitioned = adoptTrackedDraft({
+      shown: { values: {}, supportStyle: "" },
+      previousSettings: [
+        { key: "layerHeight", label: "Layer height", group: "quality", value: 0.2, source: "preset" },
+        { key: "walls", label: "Walls", group: "strength", value: 2, source: "preset" },
+        { key: "infill", label: "Infill", group: "strength", value: 15, source: "ai" },
+        { key: "outerWallSpeed", label: "Outer wall speed", group: "speed", value: 80, source: "user", pinned: false },
+      ],
+      settings: [
+        { key: "layerHeight", label: "Layer height", group: "quality", value: 0.12, source: "ai" },
+        { key: "walls", label: "Walls", group: "strength", value: 6, source: "user", pinned: true },
+        { key: "infill", label: "Infill", group: "strength", value: 30, source: "ai" },
+        { key: "outerWallSpeed", label: "Outer wall speed", group: "speed", value: 80, source: "user", pinned: true },
+      ],
+      presetSettings: {},
+      tracking: {
+        layerHeight: "cleared",
+        walls: "cleared",
+        infill: "cleared",
+        outerWallSpeed: "cleared",
+        supportStyle: "auto",
+      },
+      nozzle: 0.4,
+    });
+    expect(transitioned.tracking).toEqual({
+      layerHeight: "auto",
+      walls: "edited",
+      infill: "auto",
+      outerWallSpeed: "edited",
+      supportStyle: "auto",
+    });
+    expect(transitioned.draft.values).toEqual({
+      layerHeight: "0.12",
+      walls: "6",
+      infill: "30",
+      outerWallSpeed: "80",
+    });
+  });
+
+  it("adoptTrackedDraft releases edited tracking when session source stops being user", () => {
+    const result = adoptTrackedDraft({
+      shown: {
+        values: { walls: "6", infill: "40", outerWallSpeed: "999" },
+        supportStyle: "organic",
+      },
+      settings: [
+        { key: "walls", label: "Walls", group: "strength", value: 3, source: "ai" },
+        { key: "infill", label: "Infill", group: "strength", value: 15, source: "preset" },
+        { key: "outerWallSpeed", label: "Outer wall speed", group: "speed", value: 100, source: "preset" },
+        { key: "supportStyle", label: "Support style", group: "supports", value: "tree", source: "ai" },
+      ],
+      presetSettings: {},
+      tracking: {
+        layerHeight: "auto",
+        walls: "edited",
+        infill: "edited",
+        outerWallSpeed: "edited",
+        supportStyle: "edited",
+      },
+      nozzle: 0.4,
+    });
+    expect(result.trackingChanged).toBe(true);
+    expect(result.tracking).toEqual({
+      layerHeight: "auto",
+      walls: "auto",
+      infill: "auto",
+      outerWallSpeed: "edited",
+      supportStyle: "auto",
+    });
+    expect(result.draft).toEqual({
+      values: {
+        walls: "3",
+        outerWallSpeed: "999",
+      },
+      supportStyle: "tree",
     });
   });
 

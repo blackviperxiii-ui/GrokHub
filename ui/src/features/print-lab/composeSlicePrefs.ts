@@ -1,5 +1,5 @@
 import type { Purpose, SliceOverrides, SupportStyle } from "./sliceApi";
-import type { SettingState } from "./sessionApi";
+import type { SettingState, SettingValue } from "./sessionApi";
 import { OVERRIDE_FIELDS, readOverrides, type OverrideDraft, type OverrideKey, type PresetId } from "./slotMapping";
 
 export type TrackedFieldKey = OverrideKey | "supportStyle";
@@ -169,31 +169,89 @@ export function patchPresetSettingsWithChipOverrides(
   return next;
 }
 
+function sameSettingValue(a: SettingValue | null | undefined, b: SettingValue | null | undefined): boolean {
+  if (a === b) return true;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * True when a live session update introduces a new non-preset override or pin
+ * compared to the previously adopted session state.
+ * Preserves ordinary syncs, preset defaults, unchanged values, and user->ai
+ * fallbacks caused by clearing a manual edit.
+ */
+function isNewExplicitSessionValue(
+  setting: SettingState | undefined,
+  previous: SettingState | undefined,
+): boolean {
+  if (!setting || setting.source === "preset" || !previous) return false;
+  if (setting.source === "user") {
+    return (
+      previous.source !== "user"
+      || !sameSettingValue(previous.value, setting.value)
+      || Boolean(previous.pinned) !== Boolean(setting.pinned)
+    );
+  }
+  if (previous.source === "preset") return true;
+  if (previous.source === "ai") return !sameSettingValue(previous.value, setting.value);
+  return false;
+}
+
 /**
  * Reconcile a live synced session with the local draft and field tracking.
  * Promotes `auto` -> `edited` when the session reports `source: "user"` (e.g.
- * from Print Lab Chat or pins), never marks `ai` as user-edited, never restores
- * cleared fields, and preserves invalid typed text.
+ * from Print Lab Chat or pins), releases `cleared` when an explicit later change
+ * sets the field, releases `edited` when a session value stops being `user`
+ * (e.g. undo/unpin/revert), never marks `ai` as user-edited, and preserves
+ * invalid typed text.
  */
 export function adoptTrackedDraft(args: {
   shown: OverrideDraft;
   settings: SettingState[];
+  previousSettings?: SettingState[];
   presetSettings: SliceOverrides;
   tracking: FieldTracking;
   nozzle: number;
+  releaseKeys?: readonly string[];
+  adoptClearedNonPreset?: boolean;
 }): { draft: OverrideDraft; tracking: FieldTracking; trackingChanged: boolean } {
-  const { shown, settings, presetSettings, tracking, nozzle } = args;
+  const {
+    shown,
+    settings,
+    previousSettings,
+    presetSettings,
+    tracking,
+    nozzle,
+    releaseKeys,
+    adoptClearedNonPreset = false,
+  } = args;
   const settingOf = (key: string) => settings.find((s) => s.key === key);
+  const previousOf = (key: string) => previousSettings?.find((s) => s.key === key);
+  const wrong = readOverrides(shown, nozzle).invalid;
   const nextTracking: FieldTracking = { ...tracking };
-  let trackingChanged = false;
   for (const key of TRACKED_FIELDS) {
-    if (nextTracking[key] === "auto" && settingOf(key)?.source === "user") {
+    let origin = nextTracking[key];
+    const setting = settingOf(key);
+    const hasInvalidText = key !== "supportStyle" && Boolean(shown.values[key]) && wrong.includes(key);
+    if (releaseKeys?.includes(key) && origin !== "auto") {
+      origin = "auto";
+      nextTracking[key] = "auto";
+    }
+    if (origin === "auto" && setting?.source === "user") {
       nextTracking[key] = "edited";
-      trackingChanged = true;
+    } else if (origin === "cleared") {
+      if (
+        (adoptClearedNonPreset && setting !== undefined && setting.source !== "preset")
+        || isNewExplicitSessionValue(setting, previousOf(key))
+      ) {
+        nextTracking[key] = setting?.source === "user" ? "edited" : "auto";
+      }
+    } else if (origin === "edited" && !hasInvalidText && setting !== undefined && setting.source !== "user") {
+      nextTracking[key] = "auto";
     }
   }
+  const trackingChanged = TRACKED_FIELDS.some((key) => nextTracking[key] !== tracking[key]);
 
-  const wrong = readOverrides(shown, nozzle).invalid;
   const values: OverrideDraft["values"] = {};
   for (const { key } of OVERRIDE_FIELDS) {
     const origin = nextTracking[key];
@@ -207,7 +265,7 @@ export function adoptTrackedDraft(args: {
     if (origin === "edited") {
       if (setting?.source === "user" && typeof setting.value === "number") {
         values[key] = typed && Number(typed) === setting.value ? typed : String(setting.value);
-      } else if (typed !== undefined && typed !== "") {
+      } else if (setting === undefined && typed !== undefined && typed !== "") {
         values[key] = typed;
       }
       continue;
@@ -227,8 +285,10 @@ export function adoptTrackedDraft(args: {
   } else if (supportOrigin === "edited") {
     if (supportSetting?.source === "user" && isSupportStyle(supportSetting.value)) {
       supportStyle = supportSetting.value;
-    } else {
+    } else if (supportSetting === undefined) {
       supportStyle = shown.supportStyle;
+    } else {
+      supportStyle = "";
     }
   } else {
     const changed = supportSetting && supportSetting.source !== "preset" ? supportSetting.value : null;

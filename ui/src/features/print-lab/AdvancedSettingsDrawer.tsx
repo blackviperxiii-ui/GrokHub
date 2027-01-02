@@ -190,7 +190,7 @@ function Setting({ spec, setting, warnings, typed, filaments, onEdit, onRevert, 
 
 /** Every setting in its group, for people who want to work beside the AI. */
 export function AdvancedSettingsDrawer({
-  open, onOpen, groups, settings, warnings, typed, filaments, changed, onEdit, onRevert, onFix, onClear, children,
+  open, onOpen, groups, settings, warnings, typed, filaments, changed, canClear, onEdit, onRevert, onFix, onClear, children,
 }: {
   open: boolean;
   onOpen: (open: boolean) => void;
@@ -201,6 +201,8 @@ export function AdvancedSettingsDrawer({
   filaments: number;
   /** How many settings the person changed. */
   changed: number;
+  /** Whether Clear overrides is enabled. Defaults to `changed > 0`. */
+  canClear?: boolean;
   onEdit: (key: string, value: SettingValue | null) => void;
   onRevert: Revert;
   onFix: (rule: string) => void;
@@ -223,7 +225,7 @@ export function AdvancedSettingsDrawer({
       <div className="advanced-body">
         <div className="advanced-intro">
           <p className="slice-note">Gray values come from the preset. Anything you change stays yours, and the AI works around it.</p>
-          <button type="button" className="quiet" disabled={changed === 0} onClick={onClear}>Clear overrides</button>
+          <button type="button" className="quiet" disabled={!(canClear ?? changed > 0)} onClick={onClear}>Clear overrides</button>
         </div>
         {children}
         {groups.map((group) => {
