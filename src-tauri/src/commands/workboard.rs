@@ -148,6 +148,7 @@ pub(crate) fn start_auto_resume(app: AppHandle) {
         let state = app.state::<ShellState>();
         let dir = state.config_dir.clone();
         let now = nyx_core::now_ms();
+        automations::interrupt_dead_runs(&dir);
         for (card, decision) in run_resume::auto_picks(&dir, now) {
             match decision {
                 AutoResume::GiveUp => {
@@ -208,7 +209,7 @@ pub(crate) fn noted_say(
 /// The Workboard's queue, while the cabin is closed: once a second, the
 /// oldest queued card starts as a turn in its own chat when no chat of yours
 /// runs, no other queued card runs, there is room for background runs, no
-/// game holds it and the agent is ready.
+/// game holds it, Halt doesn't hold it and the agent is ready.
 #[cfg(desktop)]
 pub(crate) fn start_card_queue(app: AppHandle) {
     std::thread::spawn(move || {
@@ -224,13 +225,8 @@ pub(crate) fn start_card_queue(app: AppHandle) {
                 .unwrap_or_else(|e| e.into_inner())
                 .values()
                 .any(|s| s.busy());
-            let gate = nyx_core::work_triage::QueueGate {
-                foreground,
-                bg_live: bg_runs::live_count() + run_resume::live_count(),
-                game: nyx_core::work_chat::queue_game_wait(&nyx_desktop::game_guard::peek()),
-                ..Default::default()
-            };
             let now = nyx_core::now_ms();
+            let gate = queue_gate(&config_dir, foreground, now);
             let mode = match current(&state).approvals {
                 settings::Approvals::Auto => nyx_core::wire::PermissionMode::Auto,
                 settings::Approvals::Always => nyx_core::wire::PermissionMode::AlwaysApprove,
@@ -268,6 +264,18 @@ pub(crate) fn start_card_queue(app: AppHandle) {
             });
         }
     });
+}
+
+/// What holds the queue now.
+#[cfg(desktop)]
+fn queue_gate(config_dir: &Path, foreground: bool, now: u64) -> nyx_core::work_triage::QueueGate {
+    nyx_core::work_triage::QueueGate {
+        foreground,
+        bg_live: bg_runs::live_count() + run_resume::live_count(),
+        game: nyx_core::work_chat::queue_game_wait(&nyx_desktop::game_guard::peek()),
+        halted: crate::night::halted(config_dir, now),
+        ..Default::default()
+    }
 }
 
 fn busy_chats(state: &ShellState) -> std::collections::HashSet<String> {
@@ -608,4 +616,57 @@ pub(crate) async fn set_workboard_tidy(
 ) -> Result<workboard::Tidy, String> {
     let dir = state.config_dir.clone();
     off_main(move || workboard::set_auto_delete(&dir, auto_delete_days)).await?
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halt_holds_the_next_queued_card() {
+        card_chat::clear_for_test();
+        let dir = std::env::temp_dir().join(format!("queue-halt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut card = nyx_core::BoardCard::new("Clean the cache", "", "");
+        card.status = nyx_core::BoardStatus::Todo;
+        card.queued_ms = 1;
+        std::fs::write(
+            workboard::path(&dir),
+            serde_json::to_string(&[card]).unwrap(),
+        )
+        .unwrap();
+        let now = 1_800_000_000_000;
+        std::fs::write(
+            dir.join(nyx_core::desktop_mcp::HALT_STAMP_FILE),
+            now.to_string(),
+        )
+        .unwrap();
+        let mut queue = card_chat::Queue::default();
+        let mut look = |at: u64| {
+            queue
+                .tick(
+                    &dir,
+                    card_chat::Look {
+                        now: at,
+                        gate: queue_gate(&dir, false, at),
+                        ready: &|| true,
+                        new_chat: &|| "shell-held".to_string(),
+                        mode: nyx_core::wire::PermissionMode::Auto,
+                    },
+                )
+                .map(|start| start.chat)
+        };
+        assert_eq!(look(now + 1_000), None);
+        assert_eq!(look(now + 60_000), None);
+        assert_eq!(
+            workboard::load(&dir).unwrap().queue_note.as_deref(),
+            Some("Waits while Halt is on.")
+        );
+        crate::night::note_send(&dir, now + 61_000);
+        assert_eq!(look(now + 62_000), None);
+        assert_eq!(look(now + 66_000).as_deref(), Some("shell-held"));
+        card_chat::clear_for_test();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
