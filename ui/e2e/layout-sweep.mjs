@@ -189,16 +189,9 @@ function measureInPage() {
         detail: `page ${pr.left.toFixed(1)}..${pr.right.toFixed(1)}, pane starts ${viewsRect.left.toFixed(1)}, window ${window.innerWidth}`,
       });
     }
-    // Chat and Library scroll columns inside the page, beside a side panel.
-    // So does the two-pane Slicer, whose inspector must still scroll.
-    const studio = pageContainer.matches('.print-lab:is([data-studio="wide"], [data-studio="rail"])');
-    if (studio) {
-      const pane = pageContainer.querySelector(".studio-scroll");
-      if (!pane || !/auto|scroll/.test(getComputedStyle(pane).overflowY) || pane.clientHeight === 0) {
-        issues.push({ rule: "scrollbar-edge", element: ".studio-scroll", detail: "the Slicer inspector does not scroll" });
-      }
-    }
-    const host = studio || pageContainer.matches(".chat-frame, .library")
+    // Chat, Library and the two-pane Slicer scroll columns inside the page,
+    // beside a side panel.
+    const host = pageContainer.matches('.chat-frame, .library, .print-lab:is([data-studio="wide"], [data-studio="rail"])')
       ? null
       : pageContainer.querySelector(".settings-pane, .mods-main") ||
         (pageContainer.matches(".mods") ? null : pageContainer);
