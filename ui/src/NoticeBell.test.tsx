@@ -7,6 +7,8 @@ import { NoticeBell } from "./NoticeBell";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  appendClearedBatch,
+  clearedMessage,
   markAllRead,
   markNoticeRead,
   markNoticeUnread,
@@ -15,13 +17,14 @@ import {
   pushNotice,
   pushToastOnly,
   removeNotice,
-  restoreNotices,
+  restoreClearedBatches,
   spendAction,
   takeNotices,
   unreadCount,
   type Notice,
   type NoticeAction,
   type Notices,
+  type PendingClear,
 } from "./notices";
 
 const notices = pushNotice(
@@ -64,8 +67,8 @@ function LiveBell({
   );
   const undoRef = useRef(new Map<string, () => void>());
   const undoSeq = useRef(0);
-  /** A clear whose Undo toast waits for the panel to close, as in the app. */
-  const clearPending = useRef<{ taken: ReturnType<typeof takeNotices>["taken"]; watermark: number } | null>(null);
+  /** Bell clears waiting to offer one combined Undo toast once the panel closes, as in the app. */
+  const clearPending = useRef<PendingClear | null>(null);
   /** A pressed toast button, as the app runs it: an Undo puts its entries back. */
   function actOn(notice: Notice, action: NoticeAction) {
     if (action.kind !== "undoHomeTriage") return;
@@ -80,9 +83,9 @@ function LiveBell({
     if (!pending) return;
     clearPending.current = null;
     const id = `clear:${++undoSeq.current}`;
-    undoRef.current.set(id, () => setHeld((h) => restoreNotices(h, pending.taken, pending.watermark)));
+    undoRef.current.set(id, () => setHeld((h) => restoreClearedBatches(h, pending.batches)));
     setHeld((h) =>
-      pushToastOnly(h, "info", "Cleared notifications.", now, {
+      pushToastOnly(h, "info", clearedMessage(pending), now, {
         action: { kind: "undoHomeTriage", label: "Undo", id },
         durationMs: 6_000,
       }),
@@ -101,7 +104,12 @@ function LiveBell({
         onClear={(ids) => {
           const { next, taken, watermark } = takeNotices(held, ids);
           setHeld(next);
-          if (taken.length > 0) clearPending.current = { taken, watermark };
+          const all = held.items.every((n) => n.toastOnly || ids.includes(n.id));
+          clearPending.current = appendClearedBatch(
+            clearPending.current,
+            { taken, watermark, removed: taken.length },
+            all,
+          );
         }}
         onAction={actOn}
         now={now}
@@ -201,7 +209,7 @@ describe("NoticeBell", () => {
     expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
     await userEvent.keyboard("{Escape}");
     const undo = await screen.findByRole("button", { name: "Undo" });
-    expect(screen.getByText("Cleared notifications.")).toBeVisible();
+    expect(screen.getByText("Cleared all notifications.")).toBeVisible();
     await userEvent.click(undo);
     await openBell();
     expect(rowsNow()).toHaveLength(2);
@@ -224,6 +232,32 @@ describe("NoticeBell", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Undo" }));
     await openBell();
     expect(rowsNow()).toHaveLength(3);
+  });
+
+  it("two filtered clears during one opening produce one combined Undo toast and restore both batches", async () => {
+    let mixed = NO_NOTICES;
+    mixed = pushNotice(mixed, "info", "oldest", 1);
+    mixed = pushNotice(mixed, "error", "middle", 2);
+    mixed = pushNotice(mixed, "info", "newest", 3);
+    mixed = markNoticeRead(mixed, 1);
+    render(<LiveBell start={mixed} />);
+    await openBell();
+    await userEvent.click(screen.getByRole("tab", { name: "Needs attention" }));
+    await userEvent.click(within(panel()).getByRole("button", { name: "Clear these" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Unread" }));
+    await userEvent.click(within(panel()).getByRole("button", { name: "Clear these" }));
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    const undoButtons = await screen.findAllByRole("button", { name: "Undo" });
+    expect(undoButtons).toHaveLength(1);
+    expect(screen.getByText("Cleared 2 notifications.")).toBeVisible();
+    await userEvent.click(undoButtons[0]);
+    await openBell();
+    expect(rowsNow().map((r) => r.textContent)).toEqual([
+      expect.stringContaining("newest"),
+      expect.stringContaining("middle"),
+      expect.stringContaining("oldest"),
+    ]);
   });
 
   it("a Yes / No notice hands over the button you pressed", async () => {

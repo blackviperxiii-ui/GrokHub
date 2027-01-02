@@ -102,7 +102,9 @@ import { onPrintLabNotice, printNoticeEntry } from "./features/print-lab/printNo
 import { onNoticeNavigate, type NavigateTarget } from "./features/notices/navigate";
 import { onAutoResumeStopped } from "./autoResume";
 import {
+  appendClearedBatch,
   chatFrom,
+  clearedMessage,
   loadNotices,
   markAllRead,
   markNoticeRead,
@@ -112,17 +114,17 @@ import {
   pushUpdateNotice,
   removeNotice,
   pushToastOnly,
-  restoreNotices,
+  restoreClearedBatches,
   saveNotices,
   spendAction,
   takeNotices,
   unreadCount,
-  type ClearedNotice,
   type Notice,
   type NoticeAction,
   type NoticeKind,
   type NoticeOptions,
   type Notices,
+  type PendingClear,
 } from "./notices";
 import { Chat, newConversationId, type Prefill } from "./Chat";
 import { dialogOpen } from "./chatKeys";
@@ -432,8 +434,8 @@ export function App() {
   useOverscroll();
   const homeUndoRef = useRef<Map<string, () => void>>(new Map());
   const homeUndoSeqRef = useRef(0);
-  /** A bell clear waiting to offer its Undo toast once the panel closes. */
-  const clearUndoPending = useRef<{ taken: ClearedNotice[]; watermark: number; message: string } | null>(null);
+  /** Bell clears waiting to offer one combined Undo toast once the panel closes. */
+  const clearUndoPending = useRef<PendingClear | null>(null);
   /** An Undo toast that left the screen can no longer be pressed. */
   const forgetHomeUndo = useCallback((gone: Notice) => {
     if (gone.action?.kind === "undoHomeTriage") homeUndoRef.current.delete(gone.action.id);
@@ -1234,11 +1236,11 @@ export function App() {
     const back = taken.filter((t) => t.notice.id !== asked?.id);
     if (back.length === 0) return;
     const all = notices.items.every((n) => n.toastOnly || ids.includes(n.id));
-    clearUndoPending.current = {
-      taken: back,
-      watermark,
-      message: all ? "Cleared all notifications." : `Cleared ${taken.length} notifications.`,
-    };
+    clearUndoPending.current = appendClearedBatch(
+      clearUndoPending.current,
+      { taken: back, watermark, removed: taken.length },
+      all,
+    );
   }
   // The Undo toast waits for the panel to close: while the bell is open the
   // toast stack stays quiet, so a toast raised then would never be seen.
@@ -1248,8 +1250,8 @@ export function App() {
     if (!pending) return;
     clearUndoPending.current = null;
     const id = `clear:${++homeUndoSeqRef.current}`;
-    homeUndoRef.current.set(id, () => setNotices((now) => restoreNotices(now, pending.taken, pending.watermark)));
-    toast("info", pending.message, { kind: "undoHomeTriage", label: "Undo", id }, "Notifications", CLEAR_UNDO_MS);
+    homeUndoRef.current.set(id, () => setNotices((now) => restoreClearedBatches(now, pending.batches)));
+    toast("info", clearedMessage(pending), { kind: "undoHomeTriage", label: "Undo", id }, "Notifications", CLEAR_UNDO_MS);
   }, [noticeOpen, toast]);
   /** Opens what a bell button or a clicked desktop notification points at. A
    * page this build doesn't have leaves the view where it is. */
