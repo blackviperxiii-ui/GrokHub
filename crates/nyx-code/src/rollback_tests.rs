@@ -575,3 +575,43 @@ fn a_local_file_with_an_unreadable_name_is_never_written_over() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
     assert_eq!(head(&f), before);
 }
+
+#[test]
+fn a_revert_runs_with_the_repositorys_own_settings_and_in_a_submodule() {
+    let f = fixture("own-config");
+    sh_git(&f.work, &["config", "core.sshCommand", "ssh -i key"]);
+    sh_git(&f.work, &["config", "filter.lfs.clean", "cat"]);
+    go(&f, &both_hosts(), &head(&f)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.work.join("a.txt")).unwrap(),
+        "two\n"
+    );
+
+    let mut f = fixture("submodule");
+    let outer = f.root.join("outer");
+    std::fs::create_dir_all(&outer).unwrap();
+    sh_git(&outer, &["init", "-q"]);
+    sh_git(
+        &outer,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            f.bare.to_str().unwrap(),
+            "inner",
+        ],
+    );
+    f.work = outer.join("inner");
+    sh_git(&f.work, &["config", "user.name", "t"]);
+    sh_git(&f.work, &["config", "user.email", "t@example.invalid"]);
+    sh_git(&f.work, &["config", "commit.gpgsign", "false"]);
+    sh_git(&f.work, &["switch", "-q", "fix"]);
+    go(&f, &both_hosts(), &head(&f)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.work.join("a.txt")).unwrap(),
+        "two\n"
+    );
+    assert_eq!(origin_sha(&f, "fix"), head(&f));
+}

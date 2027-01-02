@@ -1,0 +1,84 @@
+/* Scoped styles for the Decision inbox (kept out of global styles.css). */
+
+.inbox .inbox-row {
+  flex-wrap: wrap;
+  row-gap: var(--space-8);
+  min-width: 0;
+}
+
+.inbox .inbox-what {
+  flex: 1 1 16rem;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: var(--radius-xs);
+}
+
+@media (min-width: 601px) {
+  .inbox .inbox-text {
+    max-width: min(46ch, 100%);
+  }
+}
+
+.inbox .inbox-buttons {
+  flex-wrap: wrap;
+  max-width: 100%;
+  align-items: center;
+}
+
+.inbox .inbox-toggle {
+  white-space: nowrap;
+}
+
+.inbox .inbox-full {
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.inbox .inbox-full[hidden] {
+  display: none;
+}
+
+.inbox .confirm-row {
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+}
+
+.inbox .confirm-row > span {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.inbox .inbox-confirm-detail {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin-top: var(--space-4);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

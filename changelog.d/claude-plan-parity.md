@@ -1,0 +1,3 @@
+- Chats on your Claude plan keep follow-ups like "go ahead" on Claude, and Claude now sees the turns another model answered and the goal you pinned with `/goal`.
+- Claude plan chats follow the same rules as other chats: deletes and `AGENTS.md` edits run behind a backup, a push you asked for runs, and a refused step says why.
+- Your deny rules now apply in Claude plan chats too.

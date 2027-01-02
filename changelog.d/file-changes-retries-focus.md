@@ -1,0 +1,1 @@
+- Chat: the Changes card offers Try again when files, diffs or rewind steps fail to load, names each file in its buttons for screen readers, moves focus to a linked rewind step, and calls the diff layouts One column and Side by side.

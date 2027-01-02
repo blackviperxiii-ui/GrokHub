@@ -1,0 +1,1 @@
+- Tiles Hub: every layout edit now records up to 20 Undo steps in a single visible live-region banner naming replaced or removed tiles, sample and fallback previews show an Example label without LIVE/status tags while live previews stay unchanged, and the unsaved-changes dialog focuses Keep editing and restores focus when dismissed.

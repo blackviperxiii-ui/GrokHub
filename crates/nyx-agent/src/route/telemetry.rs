@@ -7,23 +7,31 @@
 //! All database writes are strictly asynchronous and non-blocking off the
 //! routing hot path. No telemetry ever leaves the device.
 
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nyx_core::hardware_tier::{HardwarePlan, HardwareTier};
+use nyx_core::local_setup::LocalModel;
 use nyx_core::route_telemetry::{
     self as core, AsyncTelemetryWriter, ContentionState, QuotaBand, RouteLane, RouteStage,
     RouteTarget, TelemetryEvent, TelemetryStore, TuneOutcome, TunedThresholds, TunerConfig,
-    UserOverride,
+    TurnDetail, TurnSettle, UserOverride,
 };
 
+use super::action_intent::ActionKind;
+use super::ask::{AskKind, AskRead};
 use super::contention::{self, Reason as ContentionReason, State as LiveContentionState};
 use super::cost_aware::Reason as Reasons;
+use super::escalate::{Frontier, StrikeTrigger};
+use super::knn::Confidence;
 use super::live::{Decision, RouteCall, RouteDone};
 use super::log::RouteRecord;
 use super::route_mode::TurnOverride;
 use super::stages::{Reason, Side, Verdict};
+use super::sticky::SwitchReason;
 
 static THRESHOLD_CACHE: Mutex<Option<(PathBuf, TunedThresholds)>> = Mutex::new(None);
 static WRITER: Mutex<Option<(PathBuf, AsyncTelemetryWriter)>> = Mutex::new(None);
@@ -325,6 +333,7 @@ struct Call<'a> {
     tg_tps: Option<f64>,
     tool_failures: u32,
     lanes: Lanes,
+    detail: TurnDetail,
 }
 
 /// The cost side of a call: the lane it ran in and what it saved.
@@ -342,12 +351,557 @@ fn turn_telemetry_key(key: &str, id: u64) -> String {
     format!("{key}\u{1f}{id}")
 }
 
+/// How hard a turn is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    #[default]
+    Light,
+    Standard,
+    Heavy,
+    Extreme,
+}
+
+const LEVELS: [(&str, Level, u8); 4] = [
+    ("light", Level::Light, 40),
+    ("standard", Level::Standard, 60),
+    ("heavy", Level::Heavy, 75),
+    ("extreme", Level::Extreme, 85),
+];
+
+impl Level {
+    fn row(self) -> (&'static str, Level, u8) {
+        LEVELS[self as usize]
+    }
+
+    fn of(d: f64) -> Self {
+        match (d * 100.0).round() as u32 {
+            0..30 => Self::Light,
+            30..55 => Self::Standard,
+            55..80 => Self::Heavy,
+            _ => Self::Extreme,
+        }
+    }
+}
+
+/// The kind of skill a turn asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Domain {
+    #[default]
+    Chat,
+    Writing,
+    Agentic,
+    Code,
+    Reasoning,
+    LongContext,
+}
+
+const DOMAINS: [(&str, Domain); 6] = [
+    ("chat", Domain::Chat),
+    ("writing", Domain::Writing),
+    ("agentic", Domain::Agentic),
+    ("code", Domain::Code),
+    ("reasoning", Domain::Reasoning),
+    ("long_context", Domain::LongContext),
+];
+
+/// Context past which a turn counts as long-context work.
+const LONG_CONTEXT_TOKENS: u64 = 60_000;
+
+impl Domain {
+    fn skill(self, m: &LocalModel) -> u8 {
+        let s = nyx_core::local_skills::resolved(m);
+        match self {
+            Self::Chat => s.chat,
+            Self::Writing => s.write,
+            Self::Agentic => s.quality,
+            Self::Code => s.code,
+            Self::Reasoning => s.reason,
+            Self::LongContext => s.long,
+        }
+    }
+
+    fn of(call: &RouteCall<'_>, ask: Option<&AskRead>, prior: &[&str]) -> Self {
+        let class = call.class.trim();
+        let action = || super::action_intent::classify(call.text, prior).map(|a| a.kind);
+        match ask.map(|a| a.kind) {
+            Some(AskKind::CodeSmall | AskKind::CodeMulti | AskKind::Debug | AskKind::Design) => {
+                Self::Code
+            }
+            Some(AskKind::Math) => Self::Reasoning,
+            Some(AskKind::Creative) => Self::Writing,
+            Some(AskKind::Greeting) => Self::Chat,
+            Some(kind) => match action() {
+                Some(ActionKind::Coding) => Self::Code,
+                Some(ActionKind::Agentic) => Self::Agentic,
+                None if call.ctx_tokens > LONG_CONTEXT_TOKENS => Self::LongContext,
+                None if kind == AskKind::Plan => Self::Reasoning,
+                None if kind == AskKind::Research => Self::Agentic,
+                None => Self::Chat,
+            },
+            None if class.starts_with("code:") || class == "debug" || class == "design" => {
+                Self::Code
+            }
+            None if class == "plan" || class == "chat:reason" => Self::Reasoning,
+            None if class.starts_with("chat:") => Self::Chat,
+            None => Self::Agentic,
+        }
+    }
+}
+
+/// What the router knew about a user turn's call when it decided, and what
+/// the call went through before it ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Capture {
+    /// The local model loaded before the call.
+    pub resident: Option<String>,
+    pub knn: Option<Confidence>,
+    pub looped: bool,
+    /// The user sent the turn online.
+    pub user_choice: bool,
+    /// The window the device would have run the call in.
+    pub local_window: Option<u64>,
+    pub level: Level,
+    pub domain: Domain,
+    /// Best skill any installed local model has in `domain`.
+    pub best_skill: u8,
+    pub routed: String,
+    pub routed_local: bool,
+    /// Retries and failovers inside the call.
+    pub retries: u32,
+    /// Local models tried inside the call.
+    pub tried: Vec<String>,
+}
+
+/// The call belongs to a user turn of the run loop.
+pub(super) fn in_user_turn(call: &RouteCall<'_>) -> bool {
+    call.turn_id.is_some()
+        && !super::live::chat_key(call).is_empty()
+        && super::ladder::user_facing(call.class)
+        && !super::live::in_helper()
+}
+
+fn catalog(id: &str) -> Option<&'static LocalModel> {
+    nyx_core::local_setup::model_by_id(id.strip_prefix("local:").unwrap_or(id))
+}
+
+fn model_name(id: &str) -> String {
+    catalog(id).map_or_else(|| id.to_string(), |m| m.id.to_string())
+}
+
+fn file_name(file: &Path) -> String {
+    match super::local_swap::catalog_for(file) {
+        Some(m) => m.id.to_string(),
+        None => super::local::discovered_model_id(file, None),
+    }
+}
+
+/// The local model that runs a call sent to `id`.
+fn local_name(id: &str) -> String {
+    if id == super::local::FLEET_GPU_ROUTE_ID {
+        return id.to_string();
+    }
+    super::local_sidecar::loaded().map_or_else(|| model_name(id), |l| file_name(&l.model))
+}
+
+fn tagged<'a>(rules: &'a [String], tag: &'a str) -> impl Iterator<Item = &'a str> {
+    rules.iter().filter_map(move |r| r.strip_prefix(tag))
+}
+
+/// What [`capture`] reads from a decision.
+pub(super) struct Seen<'a> {
+    pub ask: Option<&'a AskRead>,
+    pub prior: &'a [&'a str],
+    pub d: f64,
+    pub rules: &'a [String],
+    pub installed: &'a [&'a str],
+    pub resident: Option<&'a Path>,
+    pub knn: Option<Confidence>,
+    pub looped: bool,
+    pub user_choice: bool,
+    pub local_window: Option<u64>,
+    pub routed: String,
+    pub routed_local: bool,
+}
+
+/// Reads the turn. `level:<name>` and `domain:<name>` rule ids win over the
+/// reading made here from difficulty and the kind of ask. A follow-up keeps
+/// the reading of the turn before.
+pub(super) fn capture(call: &RouteCall<'_>, seen: Seen<'_>) -> Capture {
+    let level = tagged(seen.rules, "level:")
+        .find_map(|n| LEVELS.iter().find(|l| l.0 == n))
+        .map(|l| l.1);
+    let domain = tagged(seen.rules, "domain:")
+        .find_map(|n| DOMAINS.iter().find(|d| d.0 == n))
+        .map(|d| d.1);
+    let kept = (level.is_none() && domain.is_none())
+        .then(|| kept_reading(call, seen.ask))
+        .flatten();
+    let (level, domain) = kept.unwrap_or_else(|| {
+        (
+            level.unwrap_or_else(|| Level::of(seen.d)),
+            domain.unwrap_or_else(|| Domain::of(call, seen.ask, seen.prior)),
+        )
+    });
+    let best_skill = if level >= Level::Heavy {
+        seen.installed
+            .iter()
+            .filter_map(|id| catalog(id))
+            .map(|m| domain.skill(m))
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Capture {
+        resident: seen.resident.map(file_name),
+        knn: seen.knn,
+        looped: seen.looped,
+        user_choice: seen.user_choice,
+        local_window: seen.local_window,
+        level,
+        domain,
+        best_skill,
+        routed: model_name(&seen.routed),
+        routed_local: seen.routed_local,
+        retries: 0,
+        tried: Vec::new(),
+    }
+}
+
+impl Capture {
+    /// The call goes out to `id`.
+    pub(super) fn sent_to(&mut self, id: &str, local: bool) {
+        self.routed = model_name(id);
+        self.routed_local = local;
+    }
+
+    /// A local model just ran (or failed to run) this call sent to `id`.
+    pub(super) fn tried_local(&mut self, id: &str) {
+        push_new(&mut self.tried, local_name(id));
+    }
+}
+
+fn push_new(list: &mut Vec<String>, id: String) {
+    if !list.contains(&id) {
+        list.push(id);
+    }
+}
+
+/// The newest user turn of one chat.
+#[derive(Debug, Clone, Default)]
+struct Turn {
+    id: u64,
+    hash: String,
+    index: u32,
+    level: Level,
+    domain: Domain,
+    best_skill: u8,
+    resident: Option<String>,
+    retries: u32,
+    tried: Vec<String>,
+    fallback: Option<String>,
+    looped: bool,
+    last_local: bool,
+    last_failed: bool,
+    /// The model a stall moved the turn to.
+    moved_to: Option<String>,
+    struck_out: bool,
+}
+
+const TURNS_CAP: usize = 128;
+static TURNS: Mutex<BTreeMap<String, Turn>> = Mutex::new(BTreeMap::new());
+
+fn turns() -> std::sync::MutexGuard<'static, BTreeMap<String, Turn>> {
+    TURNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The reading a later call of the same turn, or a follow-up, keeps.
+fn kept_reading(call: &RouteCall<'_>, ask: Option<&AskRead>) -> Option<(Level, Domain)> {
+    let follows = ask.is_some_and(|a| a.rules.iter().any(|r| r == "ask:follow"));
+    turns()
+        .get(super::live::chat_key(call))
+        .filter(|t| follows || Some(t.id) == call.turn_id)
+        .map(|t| (t.level, t.domain))
+}
+
+thread_local! {
+    /// Tests or lint that ran on this thread since its last call.
+    static CHECKED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// A test, build or lint run on this thread ended.
+pub(crate) fn note_check(passed: bool) {
+    CHECKED.with(|c| c.set(Some(c.get().unwrap_or(true) && passed)));
+}
+
+/// This call opens a user turn the chat hasn't counted yet.
+pub(super) fn opens_turn(call: &RouteCall<'_>, decision: &Decision) -> bool {
+    decision.capture.is_some()
+        && turns()
+            .get(super::live::chat_key(call))
+            .is_none_or(|t| Some(t.id) != call.turn_id)
+}
+
+/// Whether a local model struck out in `key`'s running turn, and whether a
+/// loop caused it.
+fn strike_of(key: &str) -> (bool, bool) {
+    if super::escalate::frontier_turn(key) != Some(Frontier::StruckOut) {
+        return (false, false);
+    }
+    match super::escalate::strike_detail(key).map(|s| s.trigger) {
+        Some(StrikeTrigger::Gaming | StrikeTrigger::Contended) => (false, false),
+        Some(StrikeTrigger::RepeatLoop) => (true, true),
+        _ => (true, false),
+    }
+}
+
+impl Turn {
+    /// Folds in what happened since the turn's last call.
+    fn catch_up(&mut self, key: &str) -> TurnSettle {
+        let (struck, looped) = strike_of(key);
+        let mut climbed = false;
+        let held = super::escalate::held(key);
+        if held.is_some() && held != self.moved_to {
+            self.moved_to = held;
+            // Only the calls before the climb failed. The stronger model
+            // gets its own outcome.
+            climbed = self.last_local;
+            self.retries += 1;
+        } else if struck && !self.struck_out {
+            self.retries += 1;
+        }
+        let newly_looped = looped && !self.looped;
+        self.looped |= looped;
+        self.struck_out |= struck;
+        TurnSettle {
+            conversation_id: self.hash.clone(),
+            turn_index: self.index,
+            struck_out: struck || climbed,
+            test_or_lint_passed: CHECKED.with(Cell::take),
+            loop_detected: newly_looped,
+        }
+    }
+}
+
+fn settle(config_dir: &Path, settle: TurnSettle) {
+    if !settle.struck_out && settle.test_or_lint_passed.is_none() && !settle.loop_detected {
+        return;
+    }
+    let db_path = config_dir.join(core::DB_FILE);
+    let guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((p, w)) = guard.as_ref()
+        && *p == db_path
+    {
+        w.settle_turn(settle);
+    }
+}
+
+/// Why a switch to an online model happened, when the stage sent the turn
+/// there.
+pub(super) fn switch_reason(why: Reason) -> SwitchReason {
+    match why {
+        Reason::RetryFrontier | Reason::PreferCloud => SwitchReason::UserPick,
+        Reason::StruckOut => SwitchReason::Failure,
+        Reason::Contended => SwitchReason::Hardware,
+        Reason::Context | Reason::Prefill => SwitchReason::ContextOverflow,
+        Reason::Images => SwitchReason::Vision,
+        Reason::Difficulty => SwitchReason::Complex,
+        Reason::Cold => SwitchReason::Unavailable,
+        Reason::OnlineKind
+        | Reason::LoopLock
+        | Reason::LocalOnly
+        | Reason::ColdLoad
+        | Reason::Fits => SwitchReason::TaskClass,
+    }
+}
+
+/// Why a call ran online.
+fn fallback_reason(key: &str, rec: &RouteRecord, cap: &Capture) -> String {
+    let mut rules: Vec<String> = rec.handoffs.iter().map(|h| h.rule.clone()).collect();
+    rules.extend(rec.rule_ids.iter().cloned());
+    rules.extend(super::route_mode::mode_rules(
+        super::route_mode::last_steer(key),
+    ));
+    if cap.routed_local {
+        rules.push("handoff:error".into());
+    }
+    if let Some(code) = core::fallback_code(rules.iter().map(String::as_str)) {
+        return code.into();
+    }
+    let legacy = super::route_mode::reason_code(&rules, false);
+    let chosen = matches!(
+        legacy.as_str(),
+        "mode:retry_frontier"
+            | "stage0:retry_frontier"
+            | "mode:prefer_cloud"
+            | "stage0:prefer_cloud"
+            | "words:model"
+            | super::free_roster::PICK_RULE
+    );
+    if chosen || (cap.user_choice && !cap.routed_local) {
+        return core::USER_CHOICE.into();
+    }
+    legacy
+}
+
+/// The v3 detail of one finished call. `counted` is how many user turns the
+/// chat has had, this one included.
+pub(super) fn turn_detail(
+    config_dir: &Path,
+    call: &RouteCall<'_>,
+    rec: &RouteRecord,
+    decision: &Decision,
+    done: &RouteDone,
+    counted: u32,
+) -> Option<TurnDetail> {
+    let cap = decision.capture.as_ref()?;
+    let id = call.turn_id?;
+    let key = super::live::chat_key(call);
+    let local = on_device(rec, decision);
+    let model = if local {
+        local_name(&rec.used.model)
+    } else {
+        rec.used.model.clone()
+    };
+    let loaded = super::local_sidecar::loaded();
+    let now_loaded = loaded.as_ref().map(|l| file_name(&l.model));
+    let window = if local {
+        // The window the server runs with now, which a cold start or a swap
+        // may have changed since the decision.
+        loaded
+            .filter(|_| model != super::local::FLEET_GPU_ROUTE_ID)
+            .map(|l| {
+                l.launch
+                    .map_or_else(super::local_perf::effective_ctx, |a| u64::from(a.ctx))
+            })
+            .or(cap.local_window)
+    } else {
+        super::live::snapshot(config_dir)
+            .0
+            .get(&rec.used.model)
+            .and_then(|r| r.meta.context_length)
+    };
+    let reason = (!local).then(|| fallback_reason(key, rec, cap));
+
+    let mut map = turns();
+    let mut earlier = None;
+    if map.get(key).is_none_or(|t| t.id != id) {
+        CHECKED.with(|c| c.set(None));
+        if map.len() >= TURNS_CAP && !map.contains_key(key) {
+            map.clear();
+        }
+        let mut turn = Turn {
+            id,
+            hash: core::conversation_hash(key),
+            index: counted.saturating_sub(1),
+            level: cap.level,
+            domain: cap.domain,
+            best_skill: cap.best_skill,
+            resident: cap.resident.clone(),
+            moved_to: super::escalate::held(key),
+            ..Turn::default()
+        };
+        (turn.struck_out, turn.looped) = strike_of(key);
+        map.insert(key.to_string(), turn);
+    } else if let Some(turn) = map.get_mut(key) {
+        turn.retries += u32::from(turn.last_failed);
+        earlier = Some(turn.catch_up(key));
+    }
+    let turn = map.get_mut(key)?;
+    turn.retries += cap.retries.max(rec.handoffs.len() as u32);
+    turn.looped |= cap.looped;
+    for m in &cap.tried {
+        push_new(&mut turn.tried, m.clone());
+    }
+    if local {
+        push_new(&mut turn.tried, model.clone());
+    }
+    turn.last_local = local;
+    turn.last_failed = !done.ok;
+    let fallback_reason = reason.map(|r| match &turn.fallback {
+        // A later step only holds the lock an earlier one took.
+        Some(first) if r == "stage3:loop_lock" => first.clone(),
+        _ => r,
+    });
+    if fallback_reason.is_some() {
+        turn.fallback.clone_from(&fallback_reason);
+    }
+    let swapped = cap
+        .resident
+        .as_ref()
+        .zip(now_loaded.as_ref())
+        .is_some_and(|(before, after)| before != after);
+    let (level, _, need) = turn.level.row();
+    let under_powered = (done.ok && turn.level >= Level::Heavy && turn.best_skill >= need)
+        .then(|| local && catalog(&model).map_or(0, |m| turn.domain.skill(m)) < need);
+    let load_ms = rec.switch.as_ref().map_or(0, |s| s.load_ms);
+    let detail = TurnDetail {
+        conversation_id: Some(turn.hash.clone()),
+        turn_index: Some(turn.index),
+        turn_success: Some(done.ok && !(local && turn.struck_out)),
+        resident_model_before: turn.resident.clone(),
+        swapped: Some(swapped),
+        swap_cost_ms: Some(load_ms),
+        difficulty_score: Some(rec.d),
+        knn_confidence: cap.knn.map(|c| Confidence::share(c.raw)),
+        knn_confidence_calibrated: cap.knn.and_then(|c| c.calibrated).map(Confidence::share),
+        ctx_fill_pct: core::ctx_fill_pct(rec.ctx_tokens, window),
+        retry_count: Some(turn.retries),
+        user_correction: Some(false),
+        has_image: Some(call.needs_image || call.images > 0),
+        needs_tools: Some(call.needs_tools || call.planned_tools > 0),
+        loop_detected: Some(turn.looped),
+        test_or_lint_passed: None,
+        served_model: done.ok.then_some(model),
+        routed_model: Some(cap.routed.clone()),
+        fallback_reason,
+        local_tried: turn.tried.clone(),
+        task_level: Some(level.into()),
+        under_powered,
+        active_ms: rec.signals.latency.map(|ms| ms.max(load_ms)),
+    };
+    drop(map);
+    if let Some(earlier) = earlier {
+        settle(config_dir, earlier);
+    }
+    Some(detail)
+}
+
+/// Marks the newest recorded call of `conversation_id` as corrected by the
+/// user, and failed. Queue it before the correcting turn's own first call.
+pub fn mark_correction(config_dir: &Path, conversation_id: &str) -> bool {
+    if conversation_id.is_empty() {
+        return false;
+    }
+    let hash = core::conversation_hash(conversation_id);
+    ensure_writer(config_dir, |w| w.mark_correction(hash))
+}
+
+/// The routing report over the last [`core::REPORT_DAYS`] days. `None`
+/// before anything was recorded.
+pub fn report(config_dir: &Path, now_ms: u64) -> Result<Option<core::RouteReport>, String> {
+    let db_path = config_dir.join(core::DB_FILE);
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    TelemetryStore::open(&db_path)?
+        .report(now_ms, core::REPORT_DAYS)
+        .map(Some)
+}
+
 /// Schedules a non-blocking finalization command for a tracked root turn's
-/// persisted savings. Does not open a new database when none is already open
-/// for `config_dir`.
+/// persisted savings, and settles what happened after its last call. Does
+/// not open a new database when none is already open for `config_dir`.
 pub fn finalize_turn(config_dir: &Path, key: &str, id: u64, succeeded: bool) -> bool {
     if key.is_empty() {
         return true;
+    }
+    let after = turns()
+        .get_mut(key)
+        .filter(|t| t.id == id)
+        .map(|t| t.catch_up(key));
+    if let Some(after) = after {
+        settle(config_dir, after);
     }
     let db_path = config_dir.join(core::DB_FILE);
     let guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
@@ -386,6 +940,7 @@ fn enqueue_turn(config_dir: &Path, call: Call<'_>, now_ms: u64, turn_key: Option
         estimated_frontier_tokens_saved: call.lanes.saved.tokens,
         estimated_cost_saved_usd: call.lanes.saved.usd,
         free_quota_band: call.lanes.band,
+        detail: call.detail,
     };
     ensure_writer(config_dir, |w| w.enqueue_for_turn(event, turn_key))
 }
@@ -414,6 +969,7 @@ pub fn record_stage_turn(
         tg_tps,
         tool_failures,
         lanes: Lanes::default(),
+        detail: TurnDetail::default(),
     };
     enqueue_turn(config_dir, call, now_ms, None)
 }
@@ -457,6 +1013,7 @@ pub fn record_turn(
         tg_tps,
         tool_failures,
         lanes: lanes.clone(),
+        detail: rec.turn.clone().unwrap_or_default(),
     };
     if lanes.origin == Some(RouteLane::FreeCloud) {
         // Only an answer that wasn't good enough counts against the free
@@ -570,6 +1127,7 @@ pub fn record_user_override(
         estimated_frontier_tokens_saved: 0,
         estimated_cost_saved_usd: 0.0,
         free_quota_band: None,
+        detail: TurnDetail::default(),
     };
     ensure_writer(config_dir, |w| w.enqueue(row))
 }

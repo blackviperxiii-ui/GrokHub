@@ -16,7 +16,7 @@ export const CLAUDE_MISSING = "Claude Code isn't on this computer. Install it fr
 export const CLAUDE_NO_ANSWER =
   "Claude Code is on this computer but didn't answer claude --version. In a terminal, run claude doctor, then check again.";
 export const CLAUDE_ALLOW =
-  "A chat you tell \"from now on, use Claude\" runs Claude Code in the chat's folder. It reads files there by itself, and asks you in the chat before it runs a command, changes a file or reads outside the folder. Each message counts against your plan's usage.";
+  "A chat you tell \"from now on, use Claude\" runs Claude Code in the chat's folder. It runs commands and changes files under the same rules as your other chats: deletes are backed up first, your deny rules apply, and a step that can't be undone runs only when you ask for it. Each message counts against your plan's usage.";
 export const CLAUDE_ALLOWED = "Allowed. Tell a chat \"from now on, use Claude\" to move it there, or \"stop using Claude\" to move it back.";
 
 const BILLED_BY: Record<string, string> = {

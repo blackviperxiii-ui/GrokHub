@@ -1176,3 +1176,62 @@ fn mtp_embedded_heads_need_gpu_room_and_cannot_be_forced_on_a_split_target() {
         Decision::Off(DRAFT_NO_ROOM)
     );
 }
+
+#[test]
+fn tool_use_keeps_only_a_pair_that_passed_the_tool_check() {
+    let (rig, key) = kept_rig("tools-checked");
+    note_tools_in(&rig.dir, now_secs());
+    save_tool_check(&rig.dir, "another pair", true).unwrap();
+    assert_eq!(
+        rig.plan(GovState::Normal).decision,
+        Decision::Off(TOOLS_OFF)
+    );
+    save_tool_check(&rig.dir, &key, true).unwrap();
+    let on = rig.plan(GovState::Normal);
+    assert_eq!(on.decision, Decision::On);
+    assert!(tools_verified(&on, &rig.dir));
+    save_tool_check(&rig.dir, &key, false).unwrap();
+    assert_eq!(
+        rig.plan(GovState::Normal).decision,
+        Decision::Off(TOOLS_OFF)
+    );
+}
+
+#[test]
+fn the_tool_check_reads_streamed_calls_and_json() {
+    let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"set_timer","arguments":"{\"label\":\"Tea\","}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"minutes\":5}"}}]}}]}
+
+data: [DONE]
+"#;
+    let url = fake_server(call, 5);
+    assert_eq!(
+        failed_probes(&url, "sk-abcdefghijklmnopqrstuv", &[0, 1, 2, 3, 4]),
+        Some(vec![1, 2, 3, 4])
+    );
+    let json = r#"data: {"choices":[{"delta":{"content":"{\"capital\":"}}]}
+data: {"choices":[{"delta":{"content":"\"Paris\"}"}}]}
+"#;
+    let url = fake_server(json, 2);
+    assert_eq!(
+        failed_probes(&url, "sk-abcdefghijklmnopqrstuv", &[3, 4]),
+        Some(vec![3])
+    );
+    let probes = tool_probes();
+    let cut = r#"data: {"choices":[{"delta":{"content":"{\"capital\":\"Paris"}}]}"#;
+    assert!(!probe_passed(cut, &probes[4].1));
+    assert!(!probe_passed(
+        &format!("{json}data: {{\"error\":{{}}}}\n"),
+        &probes[4].1
+    ));
+}
+
+#[test]
+fn the_tool_check_blames_the_drafter_only_for_what_the_model_alone_answers() {
+    assert_eq!(judge_tools(vec![], |_| None), Some(true));
+    assert_eq!(judge_tools(vec![0, 1, 2, 3, 4], |_| None), Some(false));
+    assert_eq!(judge_tools(vec![1], |_| Some(vec![1])), Some(true));
+    assert_eq!(judge_tools(vec![1, 2], |_| Some(vec![1])), Some(false));
+    assert_eq!(judge_tools(vec![1], |_| None), None);
+}

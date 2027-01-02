@@ -8,6 +8,8 @@
 use crate::local_setup::{local_models, use_case, LocalModel, UseCase};
 use crate::local_skills::{self, Skills};
 
+pub mod estimate;
+
 /// File-size buckets for provisional starter scores (MiB on disk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SizeBucket {
