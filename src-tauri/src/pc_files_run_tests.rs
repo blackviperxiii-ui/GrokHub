@@ -745,7 +745,7 @@ fn installed_apps_on_a_mac_are_found_in_its_applications_folders() {
 
 #[test]
 fn a_pause_sent_from_the_app_stays_quiet_and_a_later_one_alerts() {
-    use nyx_core::creality::{act, snapshot, Action, ActionPermit, Fleet, Pace, UserTap};
+    use nyx_core::creality::{act, Action, ControlDraft, Fleet, Pace};
     let c = dir("fleet-own-pause");
     let (_, now) = fleet_printer(&c, "Pauser");
     let (_, target) = Fleet::load(&c).unwrap().known(&c).remove(0);
@@ -759,13 +759,10 @@ fn a_pause_sent_from_the_app_stays_quiet_and_a_later_one_alerts() {
             .collect::<Vec<_>>()
     };
     assert!(poll(0, "printing").is_empty());
-    let permit = ActionPermit::new(
-        target.clone(),
-        snapshot(&target).unwrap(),
-        Action::Pause,
-        UserTap::on_card(std::time::Instant::now()),
-    )
-    .unwrap();
+    let permit = ControlDraft::prepare(target, Action::Pause, "printing", Some("lid.gcode"))
+        .unwrap()
+        .approve()
+        .unwrap();
     act(permit, Pace::default(), &|| false).unwrap();
     assert!(poll(1, "paused").is_empty());
     assert!(poll(2, "printing").is_empty());
