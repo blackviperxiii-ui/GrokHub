@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { PRODUCT_NAME } from "../../brand";
 import { Toggle } from "../../Toggle";
 import {
   ATTACHMENT_MAX_MB_STEPS,
@@ -34,7 +35,7 @@ export const SYNC_CATEGORIES: CategoryMeta[] = [
   {
     key: "memory",
     label: "Memory",
-    description: "What Nyx Agent remembers about you",
+    description: `What ${PRODUCT_NAME} remembers about you`,
   },
   {
     key: "skills",
@@ -64,7 +65,7 @@ export const SYNC_CATEGORIES: CategoryMeta[] = [
   {
     key: "learning",
     label: "Learning",
-    description: "What Nyx Agent learns from your feedback",
+    description: `What ${PRODUCT_NAME} learns from your feedback`,
     defaultOff: true,
   },
   {
