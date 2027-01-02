@@ -815,6 +815,7 @@ fn live_merged_index(frozen: &str) -> String {
             &on_device_session(),
         ))
         .collect();
+    crate::tools::coding::drop_withheld_lines(&on_device_session(), &mut lines);
     lines.sort();
     lines.dedup();
     lines.join("\n")
@@ -1033,6 +1034,9 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
     {
         return ToolOutput::err(super::set::chat_code_tool_refusal(name));
     }
+    if let Some(why) = crate::tools::coding::refusal(&on_device_session(), name) {
+        return ToolOutput::err(why);
+    }
     // The chat may use it, and only the last request went without it.
     if let Some(session) = current_session() {
         let held = held_by_session()
@@ -1047,6 +1051,8 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
     let readonly = offered_gate().filter(|gate| gate.readonly_session);
     if readonly.as_ref().is_none_or(|gate| {
         crate::self_manage::is_read(name)
+            // Held from the list this same read-only gate offered.
+            || crate::local_harness::disclosure::held_readonly(&on_device_session())
             || offered_defs(gate, bound_chat_only())
                 .iter()
                 .any(|d| d.name == name)
