@@ -1,0 +1,1 @@
+- Channels: split long Telegram and Discord answers into ordered, numbered parts that preserve Markdown code fences instead of truncating at platform limits.

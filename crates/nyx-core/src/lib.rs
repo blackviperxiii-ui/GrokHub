@@ -203,6 +203,7 @@ pub mod msg_discord;
 pub mod msg_email;
 pub mod msg_signal;
 pub mod msg_slack;
+pub mod msg_split;
 pub mod msg_telegram;
 pub mod net_log;
 pub mod nudge_watchers;
