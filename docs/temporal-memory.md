@@ -22,7 +22,17 @@ A new value for the same single-valued topic ends the previous value and keeps i
 
 Forgetting deletes every version of the selected claim, all derived claims, and related follow-ups and local drafts. It also removes matching entries from the older memory stores. Hashed records prevent background reflection from saving the forgotten claim again. The user can explicitly ask to remember it again.
 
-Personal's **Wipe everything** also deletes all temporal memories, their versions, derived claims, and local drafts, along with follow-ups linked to those memories. Earlier chat turns are not learned again by background reflection.
+Personal's **Wipe everything** also deletes all temporal memories, their versions, derived claims, and local drafts, along with follow-ups linked to those memories. Earlier chat turns are not learned again by background reflection or by Personal's **Reflect**.
+
+## Personal cards and slash commands
+
+Reflection saves each Personal card it learns as a temporal memory too, under the topic `user:<slot>`. A memory belongs to a card when it has that topic or the same text.
+
+- Forgetting or pausing a card hides its memory, and any summary that quotes it, from chat context, `recall_memory`, `/recall`, and export. Undo or resuming the card brings it back.
+- Editing a card replaces its memory with the new wording.
+- `/recall` and the search on the Memory page include current memories, labeled `chat memory`. Personal's export lists them under **Saved from chat**.
+- `/forget <topic>` deletes memories that mention the topic, together with the memories of the cards it forgets. Its preview lists them first.
+- When the user forgets a card that Reflect learned, later Reflect runs skip the chat turn that card came from.
 
 `remember` saves nothing when the current user message says "don't remember this". Older file-based memories use identifiers derived from their content, so deleting one entry does not change the identifiers of the others.
 

@@ -716,7 +716,16 @@ pub fn reflect_session(
         return Ok(DialogueReflectOutcome::Skipped(ReflectSkip::Paused));
     }
     let temporal_generation = crate::temporal_memory::wipe_generation(config_dir);
-    let (exchanges, _unsafe_count) = extract_redacted_exchanges(info);
+    let (mut exchanges, _unsafe_count) = extract_redacted_exchanges(info);
+    // Turns from before a wipe, or behind a forgotten memory, are not read
+    // again. When that record can't be read, no memory is learned.
+    let temporal_generation = temporal_generation.and_then(|generation| {
+        crate::temporal_memory::drop_forgotten_turns(
+            config_dir,
+            &mut [(info.id.as_str(), &mut exchanges)],
+        )
+        .map(|()| generation)
+    });
     if is_trivial_chat(&exchanges, trigger) {
         return Ok(DialogueReflectOutcome::Skipped(ReflectSkip::Trivial));
     }
