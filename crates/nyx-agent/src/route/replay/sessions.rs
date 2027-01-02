@@ -1,5 +1,6 @@
 //! The labeled asks, scripted sessions and machines the replay runs.
 
+use nyx_core::local_facts::routing::{self, Level as Core};
 use serde::{Deserialize, Serialize};
 
 const ASKS: &str = include_str!("../../../tests/fixtures/route_replay/asks.txt");
@@ -49,12 +50,8 @@ pub(super) const LEVELS: [(&str, Level); 4] = [
 impl Level {
     /// The skill a model needs for this level.
     pub(super) fn required(self) -> u8 {
-        match self {
-            Level::Light => 40,
-            Level::Standard => 60,
-            Level::Heavy => 75,
-            Level::Extreme => 85,
-        }
+        let level = [Core::Light, Core::Standard, Core::Heavy, Core::Extreme][self as usize];
+        routing::current().thresholds().required(level)
     }
 
     /// Tokens a typical reply at this level takes.

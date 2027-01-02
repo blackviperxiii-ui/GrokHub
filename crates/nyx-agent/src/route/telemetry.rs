@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nyx_core::hardware_tier::{HardwarePlan, HardwareTier};
+use nyx_core::local_facts::routing;
 use nyx_core::local_setup::LocalModel;
+use nyx_core::local_skills::record;
 use nyx_core::route_telemetry::{
     self as core, AsyncTelemetryWriter, ContentionState, QuotaBand, RouteLane, RouteStage,
     RouteTarget, TelemetryEvent, TelemetryStore, TuneOutcome, TunedThresholds, TunerConfig,
@@ -361,16 +363,17 @@ pub enum Level {
     Extreme,
 }
 
-const LEVELS: [(&str, Level, u8); 4] = [
-    ("light", Level::Light, 40),
-    ("standard", Level::Standard, 60),
-    ("heavy", Level::Heavy, 75),
-    ("extreme", Level::Extreme, 85),
+const LEVELS: [(&str, Level, routing::Level); 4] = [
+    ("light", Level::Light, routing::Level::Light),
+    ("standard", Level::Standard, routing::Level::Standard),
+    ("heavy", Level::Heavy, routing::Level::Heavy),
+    ("extreme", Level::Extreme, routing::Level::Extreme),
 ];
 
 impl Level {
     fn row(self) -> (&'static str, Level, u8) {
-        LEVELS[self as usize]
+        let (name, level, core) = LEVELS[self as usize];
+        (name, level, routing::current().thresholds().required(core))
     }
 
     fn of(d: f64) -> Self {
@@ -408,16 +411,16 @@ const DOMAINS: [(&str, Domain); 6] = [
 const LONG_CONTEXT_TOKENS: u64 = 60_000;
 
 impl Domain {
+    /// The capability record's score, read straight from the routing facts.
     fn skill(self, m: &LocalModel) -> u8 {
-        let s = nyx_core::local_skills::resolved(m);
-        match self {
-            Self::Chat => s.chat,
-            Self::Writing => s.write,
-            Self::Agentic => s.quality,
-            Self::Code => s.code,
-            Self::Reasoning => s.reason,
-            Self::LongContext => s.long,
-        }
+        let d = routing::Domain::ALL[self as usize];
+        routing::current()
+            .model(m.id)
+            .and_then(|f| f.skills.get(&d))
+            .map_or_else(
+                || record::for_catalog(m, None, record::Memory::Gpu).skill(d),
+                |s| s.score,
+            )
     }
 
     fn of(call: &RouteCall<'_>, ask: Option<&AskRead>, prior: &[&str]) -> Self {
