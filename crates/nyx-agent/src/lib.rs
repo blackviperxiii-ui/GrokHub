@@ -264,7 +264,7 @@ pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
     cancel_session, compacted_messages, delete_forks_of, delete_session, ensure_background_chat,
     export_markdown, finalize_interrupted_turn, forget_message, fork_session, format_cost_ticks,
-    history_generation, list_session_heads, list_sessions, load_session, local_title,
+    history_generation, list_session_heads, list_sessions, live_session_ids, load_session, local_title,
     media_dir as session_media_dir, merge_history, message_pairs, memory_docs_generation, notify_history_changed,
     notify_memory_docs_changed,
     reaction_rows, record_background_result, record_compacted_turn, record_compaction, record_turn,
