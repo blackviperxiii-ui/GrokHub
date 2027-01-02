@@ -837,3 +837,29 @@ fn an_ended_episode_never_reads_paused() {
         ("ended", Some("stop"))
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn node_hands_its_arguments_to_the_hub_and_returns_its_exit_code() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = dir("node");
+    let hub = dir.join("nyx-hub");
+    let script = "#!/bin/sh\nprintf '%s|' \"$NYX_NODE_PROGRAM\" \"$@\" > \"$0.args\"\nexit 7\n";
+    std::fs::write(&hub, script).expect("stub hub");
+    std::fs::set_permissions(&hub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let args = ["pair", "192.168.1.20", "ABC-123"].map(String::from);
+    assert_eq!(run_node(Some(hub), "nyx-agent", &args), Ok(7));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("nyx-hub.args")).expect("args"),
+        "nyx-agent|node|pair|192.168.1.20|ABC-123|"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_without_a_hub_says_what_is_missing() {
+    assert_eq!(
+        run_node(None, "nyx-agent", &["status".to_string()]),
+        Err("nyx-agent node needs nyx-hub, which is missing from this install. Reinstall the app.".to_string())
+    );
+}

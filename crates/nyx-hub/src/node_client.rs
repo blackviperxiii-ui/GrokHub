@@ -1059,14 +1059,57 @@ fn lending(offers: &[String], kit: &Kit) -> String {
     }
 }
 
+const PAIR_FIRST: &str = "Pair first: nyx-hub node pair <address> <code>";
+
+/// The program to name in messages: the app that forwarded this command
+/// (`nyx-agent node …`), else the path this hub was started by, else
+/// `nyx-hub`. Quoted so the next step can be pasted into the same shell.
+fn node_program(forwarded: Option<&str>, own: &str, windows: bool) -> String {
+    let has_dir = own.contains('/') || (windows && own.contains('\\'));
+    let program = match forwarded.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => p,
+        None if has_dir => own,
+        None => return "nyx-hub".into(),
+    };
+    let plain = program
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_./:~".contains(c));
+    if plain {
+        program.to_string()
+    } else if windows {
+        format!("& \"{program}\"")
+    } else {
+        format!("'{}'", program.replace('\'', "'\\''"))
+    }
+}
+
+fn named(program: &str, text: &str) -> String {
+    text.replace("nyx-hub node", &format!("{program} node"))
+}
+
+/// What to run after pairing, with offers this kind of device can lend.
+fn next_steps(os: Os) -> String {
+    let offers = if os == Os::Termux {
+        "camera,location"
+    } else {
+        "screen,skills"
+    };
+    format!("  nyx-hub node offer {offers}   and then   nyx-hub node run")
+}
+
 /// `nyx-hub node …`; `args` are the words after `node`. Exit code.
 pub fn run_cli(args: &[String]) -> i32 {
     let dir = nyx_core::paths::config_dir();
     let path = dir.join(nodes::NODE_FILE);
     let kit = Kit::probe();
-    let say = |text: &str| println!("{text}");
+    let program = node_program(
+        std::env::var("NYX_NODE_PROGRAM").ok().as_deref(),
+        std::env::args().next().as_deref().unwrap_or("nyx-hub"),
+        cfg!(windows),
+    );
+    let say = |text: &str| println!("{}", named(&program, text));
     let fail = |text: &str| {
-        eprintln!("{text}");
+        eprintln!("{}", named(&program, text));
         1
     };
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1078,7 +1121,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 Ok(f) => {
                     say(&format!("Paired with {} as {}.", f.host_name, f.name));
                     say("Say yes on that computer under Devices → Companions, then choose what to lend:");
-                    say("  nyx-hub node offer camera,location   and then   nyx-hub node run");
+                    say(&next_steps(kit.os));
                     0
                 }
                 Err(e) => fail(&e),
@@ -1086,7 +1129,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         ["offer", list] => {
             let Some(mut f) = NodeFile::load(&path) else {
-                return fail("Pair first: nyx-hub node pair <address> <code>");
+                return fail(PAIR_FIRST);
             };
             let wanted: Vec<String> = if *list == "none" {
                 vec![]
@@ -1113,7 +1156,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         ["run"] => {
             let Some(f) = NodeFile::load(&path) else {
-                return fail("Pair first: nyx-hub node pair <address> <code>");
+                return fail(PAIR_FIRST);
             };
             if f.offers.iter().any(|o| o == "mcp") {
                 nyx_agent::mcp::connect_in_background(&home_dir().unwrap_or_else(|| dir.clone()));
@@ -1128,7 +1171,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         ["wake", rest @ ..] => {
             let Some(f) = NodeFile::load(&path) else {
-                return fail("Pair first: nyx-hub node pair <address> <code>");
+                return fail(PAIR_FIRST);
             };
             let node = Node::new(f, kit, &RealRunner, dir);
             let listen = rest.contains(&"--listen");
@@ -1172,7 +1215,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             0
         }
         _ => {
-            print!("{HELP}");
+            print!("{}", named(&program, HELP));
             if words.is_empty() || words == ["--help"] || words == ["help"] {
                 0
             } else {
@@ -1234,6 +1277,37 @@ mod tests {
     use super::*;
     use crate::node_host::NodeHost;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn messages_name_the_command_that_was_run() {
+        let app = node_program(Some("nyx-agent"), "/usr/lib/nyx-agent/nyx-hub", false);
+        assert_eq!(
+            named(&app, PAIR_FIRST),
+            "Pair first: nyx-agent node pair <address> <code>"
+        );
+        assert_eq!(
+            named(&app, &next_steps(Os::Linux)),
+            "  nyx-agent node offer screen,skills   and then   nyx-agent node run"
+        );
+        assert_eq!(
+            next_steps(Os::Termux),
+            "  nyx-hub node offer camera,location   and then   nyx-hub node run"
+        );
+        assert!(!named(&app, HELP).contains("nyx-hub"));
+        assert_eq!(node_program(None, "nyx-hub", false), "nyx-hub");
+        assert_eq!(
+            node_program(
+                Some("/Applications/Nyx Agent.app/Contents/MacOS/nyx-agent"),
+                "nyx-hub",
+                false
+            ),
+            "'/Applications/Nyx Agent.app/Contents/MacOS/nyx-agent'"
+        );
+        assert_eq!(
+            node_program(None, r"C:\Apps\Nyx Agent\nyx-hub.exe", true),
+            r#"& "C:\Apps\Nyx Agent\nyx-hub.exe""#
+        );
+    }
 
     /// One program run: program, arguments, environment.
     type Ran = (String, Vec<String>, Vec<(String, String)>);

@@ -1,0 +1,2 @@
+- Companions: Devices now shows a pairing command that works on release installs (`nyx-agent node pair`), and describes pairing another computer.
+- Release notes now point Windows users to the installer and say the MSIX is for Microsoft Store submission only.
