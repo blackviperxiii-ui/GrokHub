@@ -433,3 +433,135 @@ fn a_frame_that_never_ends_fails_with_a_short_error() {
         ClientError::Protocol("Stream frame exceeded maximum size".into())
     );
 }
+
+fn fold(sse: &str) -> Result<TurnOutput, ClientError> {
+    fold_sse(
+        Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
+        "gpt-plan",
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+}
+
+/// A loopback server that reads one POST, sends `head`, then holds the
+/// connection open and silent until the returned sender is dropped.
+fn silent_server(head: &'static str) -> (String, std::sync::mpsc::Sender<()>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || !line.starts_with("POST ") {
+                continue;
+            }
+            let mut len = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; len]).unwrap();
+            stream.write_all(head.as_bytes()).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(8));
+            break;
+        }
+    });
+    (url, hold)
+}
+
+fn loopback_opts() -> http::Opts {
+    http::Opts {
+        public_only: false,
+        ..stream_opts(None)
+    }
+}
+
+#[test]
+fn a_plan_stream_has_no_overall_cap_unless_the_caller_sets_one() {
+    let opts = stream_opts(None);
+    assert_eq!(opts.overall, None);
+    assert_eq!(opts.read, Some(Duration::from_secs(300)));
+    assert!(opts.public_only);
+    let limit = Some(Duration::from_secs(30));
+    assert_eq!(stream_opts(limit).overall, limit);
+}
+
+#[test]
+fn stop_ends_a_silent_plan_stream_at_once() {
+    for head in [
+        "",
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+    ] {
+        let (url, _hold) = silent_server(head);
+        let cancel = CancelToken::new();
+        let stopper = cancel.clone();
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            stopper.cancel();
+        });
+        let got = post_stream_with(loopback_opts(), &url, "access-fake-1", "{}", &cancel)
+            .and_then(|reader| fold_sse(reader, "gpt-plan", &cancel, &mut |_| {}));
+        assert_eq!(got.unwrap_err(), ClientError::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_millis(1300),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn a_plan_stream_error_holds_only_the_servers_message() {
+    let created = "data: {\"type\":\"response.created\",\"response\":{\"instructions\":\"Never mention subscription_sharing_user_not_eligible.\"}}\n\n";
+    let err = fold(&format!(
+        "{created}data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"server_error\",\"message\":\"The server had an error\"}}}}}}\n\n"
+    ))
+    .unwrap_err();
+    assert_eq!(err.to_string(), "The server had an error");
+    let busy = fold(
+        "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\",\"message\":\"The server is overloaded\"}",
+    )
+    .unwrap_err();
+    assert_eq!(
+        busy,
+        ClientError::Server {
+            status: 503,
+            message: "The server is overloaded".into(),
+            retry_after_secs: None,
+        }
+    );
+    let known = fold(
+        "event: error\r\ndata: {\"type\":\"error\",\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"limit\"}\r\n\r\n",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(known, ClientError::RateLimited { .. }),
+        "{known:?}"
+    );
+}
+
+#[test]
+fn a_cut_off_plan_reply_is_marked_truncated_and_keeps_its_sources() {
+    let item = r#"{"type":"message","content":[{"type":"output_text","text":"Half a sen","annotations":[{"type":"url_citation","url":"https://example.com/a"}]}]}"#;
+    let out = fold(&format!(
+        "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"Half a sen\"}}\n\n\
+         data: {{\"type\":\"response.output_item.done\",\"item\":{item}}}\n\n\
+         data: {{\"type\":\"response.incomplete\",\"response\":{{\"status\":\"incomplete\",\"incomplete_details\":{{\"reason\":\"max_output_tokens\"}},\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}},\"output\":[{item}]}}}}\n\n"
+    ))
+    .unwrap();
+    assert_eq!(out.text, "Half a sen");
+    assert!(out.truncated);
+    assert_eq!(out.truncate_reason.as_deref(), Some("max_output_tokens"));
+    assert_eq!(out.sources, ["https://example.com/a"]);
+    assert_eq!(out.usage.output_tokens, 2);
+}
