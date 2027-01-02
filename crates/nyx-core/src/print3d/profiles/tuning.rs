@@ -28,6 +28,10 @@ pub enum Purpose {
 
 type Limits = &'static [(&'static str, f64)];
 
+/// Maximum outer wall speed (mm/s) applied by the Print Lab Quality priority chip.
+/// Acts as a ceiling so slow printers are never sped up.
+pub const QUALITY_OUTER_WALL_SPEED_CAP: f64 = 80.0;
+
 const DETAIL: Limits = &[
     ("outer_wall_speed", 80.0),
     ("inner_wall_speed", 150.0),
@@ -119,6 +123,32 @@ impl ResolvedProfiles {
             .any(|key| {
                 string(&self.machine, key).is_some_and(|s| s.to_ascii_lowercase().contains("bambu"))
             })
+    }
+
+    /// Lower `outer_wall_speed` to [`QUALITY_OUTER_WALL_SPEED_CAP`] (80 mm/s) only
+    /// when the resolved process currently has a parseable value above 80 mm/s.
+    /// Values at or below 80 mm/s, percentages, and missing/unparseable values stay unchanged.
+    pub fn apply_quality_speed_cap(&mut self) {
+        let current = self
+            .process
+            .get("outer_wall_speed")
+            .and_then(|value| match value {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    (!trimmed.ends_with('%'))
+                        .then(|| trimmed.parse::<f64>().ok())
+                        .flatten()
+                }
+                Value::Number(n) => n.as_f64(),
+                _ => None,
+            })
+            .filter(|v| v.is_finite());
+        if current.is_some_and(|v| v > QUALITY_OUTER_WALL_SPEED_CAP) {
+            self.process.insert(
+                "outer_wall_speed".into(),
+                json!(format!("{QUALITY_OUTER_WALL_SPEED_CAP}")),
+            );
+        }
     }
 
     /// Apply [`Tuning`] to the process, and measured pressure advances to the
@@ -401,5 +431,84 @@ mod tests {
         assert_eq!(on.process["flush_into_infill"], "1");
         assert_eq!(on.process["flush_into_support"], "1");
         assert_eq!(on.process["prime_volume"], "25");
+    }
+
+    #[test]
+    fn quality_speed_cap_lowers_fast_profiles_and_preserves_slow_or_unparseable_ones() {
+        let c = ProfileRegistry::bundled().unwrap();
+
+        // AC-1 & AC-3: Slow printer (25 mm/s) stays at 25 across every Purpose.
+        for purpose in [
+            Purpose::Standard,
+            Purpose::Decorative,
+            Purpose::Functional,
+            Purpose::Articulated,
+        ] {
+            let mut slow = c
+                .resolve(
+                    "Creality Ender-3 V2 0.4 nozzle",
+                    Some("0.20mm Standard @Creality Ender3V2"),
+                    &[],
+                )
+                .unwrap();
+            slow.tune(
+                Tuning {
+                    purpose,
+                    ..Tuning::default()
+                },
+                &[],
+            )
+            .unwrap();
+            slow.apply_quality_speed_cap();
+            assert_eq!(slow.process["outer_wall_speed"], "25", "{purpose:?}");
+        }
+
+        // AC-2 & AC-3: Fast printer (K2 Plus, 200 mm/s) drops to 80 under every Purpose.
+        for purpose in [
+            Purpose::Standard,
+            Purpose::Decorative,
+            Purpose::Functional,
+            Purpose::Articulated,
+        ] {
+            let mut fast = c.resolve(K2, Some(PROCESS), &[]).unwrap();
+            fast.tune(
+                Tuning {
+                    purpose,
+                    ..Tuning::default()
+                },
+                &[],
+            )
+            .unwrap();
+            fast.apply_quality_speed_cap();
+            assert_eq!(fast.process["outer_wall_speed"], "80", "{purpose:?}");
+        }
+
+        // AC-2: 150 mm/s drops to 80; 80 mm/s stays 80.
+        let mut p150 = c.resolve(K2, Some(PROCESS), &[]).unwrap();
+        p150.process.insert("outer_wall_speed".into(), json!("150"));
+        p150.apply_quality_speed_cap();
+        assert_eq!(p150.process["outer_wall_speed"], "80");
+
+        let mut p80 = c.resolve(K2, Some(PROCESS), &[]).unwrap();
+        p80.process.insert("outer_wall_speed".into(), json!("80"));
+        p80.apply_quality_speed_cap();
+        assert_eq!(p80.process["outer_wall_speed"], "80");
+
+        // Missing, non-numeric, and percentage values stay unchanged.
+        let mut missing = c.resolve(K2, Some(PROCESS), &[]).unwrap();
+        missing.process.remove("outer_wall_speed");
+        missing.apply_quality_speed_cap();
+        assert!(!missing.process.contains_key("outer_wall_speed"));
+
+        let mut auto = c.resolve(K2, Some(PROCESS), &[]).unwrap();
+        auto.process
+            .insert("outer_wall_speed".into(), json!("auto"));
+        auto.apply_quality_speed_cap();
+        assert_eq!(auto.process["outer_wall_speed"], "auto");
+
+        let mut pct = c.resolve(K2, Some(PROCESS), &[]).unwrap();
+        pct.process.insert("outer_wall_speed".into(), json!("50%"));
+        pct.apply_quality_speed_cap();
+        assert_eq!(pct.process["outer_wall_speed"], "50%");
     }
 }
