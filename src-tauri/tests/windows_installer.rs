@@ -240,10 +240,8 @@ fn linux_deb_ships_prerm_and_purge_wipe_scripts() {
     let prerm_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(prerm);
     let prerm_text = std::fs::read_to_string(&prerm_path).expect("prerm script");
     assert!(
-        prerm_text.contains("remove")
-            && prerm_text.contains("/usr/lib/nyx-agent/uninstall-userdata.sh")
-            && prerm_text.contains("upgrade"),
-        "prerm must wipe on remove via packaged script and skip upgrade: {}",
+        prerm_text.contains("remove") && prerm_text.contains("upgrade"),
+        "prerm must handle remove and upgrade: {}",
         prerm_path.display()
     );
     let postrm = deb["postRemoveScript"]
@@ -259,7 +257,7 @@ fn linux_deb_ships_prerm_and_purge_wipe_scripts() {
     let files = deb["files"].as_object().expect("deb.files");
     assert!(
         files.contains_key("/usr/lib/nyx-agent/uninstall-userdata.sh"),
-        "deb must ship uninstall-userdata.sh for prerm"
+        "deb must ship uninstall-userdata.sh"
     );
 }
 
@@ -308,6 +306,13 @@ impl FakeHome {
         }
     }
 
+    #[cfg(unix)]
+    fn put(&self, rel: &str, body: &str) {
+        let path = self.path(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(&path, body).expect("write");
+    }
+
     fn exists(&self, rel: &str) -> bool {
         self.path(rel).exists()
     }
@@ -319,18 +324,72 @@ impl Drop for FakeHome {
     }
 }
 
-fn run_userdata(home: &FakeHome, args: &[&str]) {
-    let script = userdata_script();
-    assert!(script.is_file(), "missing {}", script.display());
-    let status = Command::new("bash")
-        .arg(&script)
-        .args(args)
+/// A command that sees only the fake home: its services, processes, keychain
+/// and app binary are stand-ins, so no test reaches the real ones.
+fn isolated(home: &FakeHome, program: &str) -> Command {
+    let bin = home.path("stub-bin");
+    fs::create_dir_all(&bin).expect("stub dir");
+    for tool in [
+        "systemctl",
+        "pkill",
+        "launchctl",
+        "secret-tool",
+        "security",
+        "busctl",
+        "gdbus",
+        "update-desktop-database",
+    ] {
+        if !bin.join(tool).exists() {
+            stub(home, tool, "exit 1");
+        }
+    }
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let mut cmd = Command::new(program);
+    for var in [
+        "PREFIX",
+        "SUDO_USER",
+        "NYX_CONFIG",
+        "GROKHUB_CONFIG",
+        "NYX_KEEP_MODELS",
+        "NYX_KEEP_PROJECTS",
+        "NYX_WIPE_DATA",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("PATH", std::env::join_paths(paths).expect("PATH"))
+        .env("NYX_APP_BIN", "")
+        .env("XDG_RUNTIME_DIR", home.path("run"))
         .env("HOME", &home.root)
         .env("XDG_CONFIG_HOME", home.path(".config"))
         .env("XDG_DATA_HOME", home.path(".local/share"))
         .env("XDG_CACHE_HOME", home.path(".cache"))
         .env("XDG_STATE_HOME", home.path(".local/state"))
-        .env("XDG_DOCUMENTS_DIR", home.path("Documents"))
+        .env("XDG_DOCUMENTS_DIR", home.path("Documents"));
+    cmd
+}
+
+/// Put a shell script named `tool` first on the fake home's PATH.
+fn stub(home: &FakeHome, tool: &str, body: &str) {
+    let path = home.path("stub-bin").join(tool);
+    fs::create_dir_all(home.path("stub-bin")).expect("stub dir");
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+}
+
+fn run_userdata(home: &FakeHome, args: &[&str]) {
+    let script = userdata_script();
+    assert!(script.is_file(), "missing {}", script.display());
+    let status = isolated(home, "bash")
+        .arg(&script)
+        .args(args)
         .status()
         .expect("run uninstall-userdata.sh");
     assert!(
@@ -450,15 +509,9 @@ fn package_upgrade_scripts_skip_userdata_wipe() {
     let home = FakeHome::new();
     home.seed();
     let postrm = Path::new(env!("CARGO_MANIFEST_DIR")).join("linux/postrm.sh");
-    let status = Command::new("sh")
+    let status = isolated(&home, "sh")
         .arg(&postrm)
         .arg("upgrade")
-        .env("HOME", &home.root)
-        .env("XDG_CONFIG_HOME", home.path(".config"))
-        .env("XDG_DATA_HOME", home.path(".local/share"))
-        .env("XDG_CACHE_HOME", home.path(".cache"))
-        .env("XDG_STATE_HOME", home.path(".local/state"))
-        .env("XDG_DOCUMENTS_DIR", home.path("Documents"))
         .status()
         .expect("run postrm upgrade");
     assert!(status.success(), "postrm upgrade should exit 0");
@@ -498,14 +551,8 @@ fn uninstall_userdata_env_keep_flags_preserve_user_content() {
     let home = FakeHome::new();
     home.seed();
     let script = userdata_script();
-    let status = Command::new("bash")
+    let status = isolated(&home, "bash")
         .arg(&script)
-        .env("HOME", &home.root)
-        .env("XDG_CONFIG_HOME", home.path(".config"))
-        .env("XDG_DATA_HOME", home.path(".local/share"))
-        .env("XDG_CACHE_HOME", home.path(".cache"))
-        .env("XDG_STATE_HOME", home.path(".local/state"))
-        .env("XDG_DOCUMENTS_DIR", home.path("Documents"))
         .env("NYX_KEEP_MODELS", "1")
         .env("NYX_KEEP_PROJECTS", "1")
         .status()
@@ -543,4 +590,408 @@ fn uninstall_sh_appimage_globs_are_exact_release_names() {
         !text.contains("Nyx*.AppImage") && !text.contains("nyx-agent*.AppImage"),
         "must not use a broad Nyx*/nyx-agent* AppImage wildcard"
     );
+}
+
+#[test]
+fn windows_uninstall_spares_other_files_beside_models() {
+    let (_path, text) = hooks_text();
+    for id in ["NYX_INTERNAL_ID", "NYX_LEGACY_INTERNAL_ID"] {
+        assert!(!text.contains(&format!(r#"RMDir /r "$PROFILE\${{{id}}}""#)));
+        assert!(text.contains(&format!(r#"RMDir /r "$PROFILE\${{{id}}}\models""#)));
+        assert!(text.contains(&format!(r#"RMDir "$PROFILE\${{{id}}}""#)));
+    }
+    assert!(text.contains(r#"NYX_KEEP_MARKER "keep-models""#));
+    assert!(text.contains(r#"NYX_KEEP_MARKER "keep-projects""#));
+    let pre = text
+        .split("!macro NSIS_HOOK_PREUNINSTALL")
+        .nth(1)
+        .and_then(|rest| rest.split("!macroend").next())
+        .expect("PREUNINSTALL body");
+    assert!(pre.contains("--wipe-keychain"));
+}
+
+/// The text between two marker lines.
+fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let from = text.find(start).unwrap_or_else(|| panic!("no {start}")) + start.len();
+    let len = text[from..].find(end).unwrap_or_else(|| panic!("no {end}"));
+    &text[from..from + len]
+}
+
+#[test]
+fn bundled_copies_of_the_wipe_script_match_it() {
+    let read = |rel: &str| {
+        fs::read_to_string(repo_root().join(rel))
+            .expect(rel)
+            .replace("\r\n", "\n")
+    };
+    let wipe = read("scripts/uninstall-userdata.sh");
+    let postrm = read("src-tauri/linux/postrm.sh");
+    assert!(
+        between(
+            &postrm,
+            "<<'UNINSTALL_USERDATA_EOF'\n",
+            "UNINSTALL_USERDATA_EOF\n"
+        ) == wipe,
+        "copy scripts/uninstall-userdata.sh into src-tauri/linux/postrm.sh"
+    );
+
+    let install = read("scripts/install.sh");
+    let bundled = between(&install, "<<'NYX_UNINSTALL_EOF'\n", "NYX_UNINSTALL_EOF\n");
+    assert!(
+        between(bundled, "<<'NYX_USERDATA_EOF'\n", "NYX_USERDATA_EOF\n") == wipe,
+        "copy scripts/uninstall-userdata.sh into scripts/install.sh"
+    );
+    let uninstall = read("scripts/uninstall.sh");
+    let (head, rest) = uninstall
+        .split_once("# scripts/install.sh replaces this lookup")
+        .expect("lookup start");
+    let tail = rest
+        .split_once("# END userdata lookup\n")
+        .expect("lookup end")
+        .1;
+    let head = head.replace(
+        "PREFIX=\"${PREFIX:-$HOME_DIR/.local}\"\n",
+        "# This copy lives in <prefix>/bin.\nPREFIX=\"${PREFIX:-$ROOT}\"\n",
+    );
+    assert!(
+        bundled.starts_with(&head) && bundled.ends_with(tail),
+        "copy scripts/uninstall.sh into scripts/install.sh"
+    );
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Output, Stdio};
+
+    fn run(cmd: &mut Command) -> String {
+        let Output {
+            status,
+            stdout,
+            stderr,
+        } = cmd.output().expect("run");
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(status.success(), "{out}");
+        out
+    }
+
+    fn linux(home: &FakeHome) {
+        stub(
+            home,
+            "uname",
+            "case \"$1\" in -m) echo x86_64 ;; *) echo Linux ;; esac",
+        );
+    }
+
+    /// Stand-ins that let the package scripts act on the fake home as user 1001.
+    fn package_user(home: &FakeHome) {
+        linux(home);
+        stub(
+            home,
+            "getent",
+            &format!("echo 'user:x:1001:1001::{}:/bin/bash'", home.root.display()),
+        );
+        stub(home, "runuser", "shift 3\nexec \"$@\"");
+        stub(home, "su", "exit 1");
+        stub(home, "gtk-update-icon-cache", "exit 0");
+    }
+
+    /// A package script with its /usr paths moved into the fake home.
+    fn packaged(home: &FakeHome, rel: &str) -> PathBuf {
+        let wipe = fs::read_to_string(userdata_script()).expect("wipe");
+        home.put("pkg/uninstall-userdata.sh", &wipe);
+        let text = fs::read_to_string(repo_root().join(rel))
+            .expect(rel)
+            .replace(
+                "/usr/lib/nyx-agent/uninstall-userdata.sh",
+                &home.path("pkg/uninstall-userdata.sh").display().to_string(),
+            )
+            .replace("/run/user/", &format!("{}/run-", home.root.display()));
+        home.put("pkg/script", &text);
+        home.path("pkg/script")
+    }
+
+    #[test]
+    fn uninstall_spares_a_source_checkout_beside_the_models() {
+        let home = FakeHome::new();
+        home.seed();
+        home.put("GrokHub/.git/HEAD", "ref: refs/heads/beta");
+        home.put("GrokHub/recordings/1/frame-001.png", "png");
+        run_userdata(&home, &[]);
+        assert!(home.exists("GrokHub/.git/HEAD"));
+        assert!(!home.exists("GrokHub/models"));
+        assert!(!home.exists("GrokHub/recordings"));
+        assert!(!home.exists("NyxAgent"), "an emptied folder goes");
+    }
+
+    #[test]
+    fn keep_markers_in_the_config_folder_spare_user_content() {
+        let home = FakeHome::new();
+        home.seed();
+        home.put(".config/NyxAgent/keep-projects", "");
+        home.put(".config/GrokHub/keep-models", "");
+        run_userdata(&home, &[]);
+        assert!(!home.exists(".config/NyxAgent"));
+        assert!(home.exists("NyxAgent-Work/project/readme.txt"));
+        assert!(home.exists("NyxAgent/models/gguf.bin"));
+
+        // An explicit flag still wins over a marker.
+        home.put(".config/NyxAgent/keep-projects", "");
+        run_userdata(&home, &["--delete-projects"]);
+        assert!(!home.exists("NyxAgent-Work/project/readme.txt"));
+    }
+
+    /// A keychain of one file per entry, named "<service>|<account>".
+    fn keychain(home: &FakeHome) {
+        for entry in [
+            "NyxAgent provider keys|openrouter",
+            "NyxAgent|chatgpt-plan",
+            "NyxAgent|fleet-sync-root:x",
+            "GrokHub|xai-oauth",
+            "GrokHub provider keys|openrouter",
+            "my-app|openrouter",
+        ] {
+            home.put(&format!("keys/{entry}"), "secret");
+        }
+    }
+
+    fn keys_left(home: &FakeHome) -> Vec<String> {
+        let mut left: Vec<String> = fs::read_dir(home.path("keys"))
+            .expect("keys")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        left
+    }
+
+    #[test]
+    fn secret_tool_clears_whole_services() {
+        let home = FakeHome::new();
+        linux(&home);
+        keychain(&home);
+        stub(
+            &home,
+            "secret-tool",
+            r#"if [ "$#" = 5 ]; then rm -f "$HOME/keys/$3|$5"; else rm -f "$HOME/keys/$3|"*; fi"#,
+        );
+        run_userdata(&home, &[]);
+        assert_eq!(keys_left(&home), ["my-app|openrouter"]);
+    }
+
+    #[test]
+    fn macos_security_clears_whole_services() {
+        let home = FakeHome::new();
+        stub(&home, "uname", "echo Darwin");
+        keychain(&home);
+        stub(
+            &home,
+            "security",
+            r#"if [ "$#" = 5 ]; then rm "$HOME/keys/$3|$5"; exit; fi
+for f in "$HOME/keys/$3|"*; do [ -e "$f" ] && rm "$f" && exit 0; done
+exit 44"#,
+        );
+        run_userdata(&home, &[]);
+        assert_eq!(keys_left(&home), ["my-app|openrouter"]);
+    }
+
+    #[test]
+    fn the_app_binary_clears_the_keychain_before_data_goes() {
+        let home = FakeHome::new();
+        linux(&home);
+        home.seed();
+        keychain(&home);
+        stub(
+            &home,
+            "fake-app",
+            r#"[ "$1 $2" = "--wipe-keychain --version" ] || exit 9
+[ -e "$HOME/.config/NyxAgent/shell.json" ] || exit 8
+rm "$HOME"/keys/NyxAgent* "$HOME"/keys/GrokHub*
+echo 'keychain wiped: 5 entries'"#,
+        );
+        run(isolated(&home, "bash")
+            .arg(userdata_script())
+            .env("NYX_APP_BIN", home.path("stub-bin/fake-app")));
+        assert_eq!(keys_left(&home), ["my-app|openrouter"]);
+        assert!(!home.exists(".config/NyxAgent"));
+    }
+
+    #[test]
+    fn an_older_app_binary_falls_back_to_secret_tool() {
+        let home = FakeHome::new();
+        linux(&home);
+        keychain(&home);
+        stub(&home, "fake-app", "echo 'nyx-agent 3.0.0'");
+        stub(&home, "secret-tool", r#"rm -f "$HOME/keys/$3|"*"#);
+        run(isolated(&home, "bash")
+            .arg(userdata_script())
+            .env("NYX_APP_BIN", home.path("stub-bin/fake-app")));
+        assert_eq!(keys_left(&home), ["my-app|openrouter"]);
+    }
+
+    #[test]
+    fn without_secret_tool_the_keychain_is_cleared_over_d_bus() {
+        let home = FakeHome::new();
+        linux(&home);
+        keychain(&home);
+        // A PATH holding only what the script needs, so no real secret-tool.
+        let only = home.path("only-bin");
+        fs::create_dir_all(&only).expect("dir");
+        let path = std::env::var_os("PATH").expect("PATH");
+        for tool in ["bash", "cat", "rm", "rmdir", "sed", "id"] {
+            let real = std::env::split_paths(&path)
+                .map(|dir| dir.join(tool))
+                .find(|p| p.is_file())
+                .expect(tool);
+            std::os::unix::fs::symlink(real, only.join(tool)).expect("link");
+        }
+        stub(
+            &home,
+            "busctl",
+            r#"case "$7" in
+SearchItems)
+  for f in "$HOME/keys/${11}|"*; do
+    [ -e "$f" ] || continue
+    n=$(( ${n:-0} + 1 ))
+    echo "$f" > "$HOME/item$n"
+    list="$list \"/item$n\""
+  done
+  printf 'aoao %s%s 0\n' "${n:-0}" "$list" ;;
+Delete) rm "$(cat "$HOME$5")" ;;
+esac"#,
+        );
+        let mut cmd = isolated(&home, "bash");
+        fs::remove_file(home.path("stub-bin/secret-tool")).expect("drop stub");
+        let joined = std::env::join_paths([home.path("stub-bin"), only]).expect("PATH");
+        run(cmd.arg(userdata_script()).env("PATH", joined));
+        assert_eq!(keys_left(&home), ["my-app|openrouter"]);
+    }
+
+    #[test]
+    fn apt_remove_keeps_data_and_apt_purge_deletes_it() {
+        let home = FakeHome::new();
+        package_user(&home);
+        home.seed();
+        home.put(".config/NyxAgent/keep-projects", "");
+        home.put("GrokHub/.git/HEAD", "ref");
+        let prerm = packaged(&home, "src-tauri/linux/prerm.sh");
+        let postrm = repo_root().join("src-tauri/linux/postrm.sh");
+        run(isolated(&home, "sh")
+            .arg(&prerm)
+            .arg("remove")
+            .env("SUDO_USER", "user"));
+        run(isolated(&home, "sh")
+            .arg(&postrm)
+            .arg("remove")
+            .env("SUDO_USER", "user"));
+        assert!(home.exists(".config/NyxAgent/sessions/demo.jsonl"));
+        assert!(home.exists("NyxAgent/models/gguf.bin"));
+
+        run(isolated(&home, "sh")
+            .arg(&postrm)
+            .arg("purge")
+            .env("SUDO_USER", "user"));
+        assert!(!home.exists(".config/NyxAgent"));
+        assert!(!home.exists("NyxAgent/models"));
+        assert!(home.exists("GrokHub/.git/HEAD"));
+        assert!(home.exists("NyxAgent-Work/project/readme.txt"));
+    }
+
+    fn pacman_remove(home: &FakeHome, wipe: Option<&str>) -> String {
+        let script = packaged(home, "packaging/aur/grokhub.install");
+        let mut cmd = isolated(home, "bash");
+        cmd.args(["-c", ". \"$0\" && pre_remove"])
+            .arg(script)
+            .env("SUDO_USER", "user");
+        if let Some(wipe) = wipe {
+            cmd.env("NYX_WIPE_DATA", wipe);
+        }
+        run(&mut cmd)
+    }
+
+    #[test]
+    fn pacman_remove_keeps_data_unless_the_user_opts_in() {
+        let home = FakeHome::new();
+        package_user(&home);
+        home.seed();
+        let said = pacman_remove(&home, None);
+        assert!(said.contains("NYX_WIPE_DATA=1"), "{said}");
+        assert!(home.exists(".config/NyxAgent/sessions/demo.jsonl"));
+
+        stub(
+            &home,
+            "secret-tool",
+            r#"echo "$DBUS_SESSION_BUS_ADDRESS" > "$HOME/bus""#,
+        );
+        pacman_remove(&home, Some("1"));
+        assert!(!home.exists(".config/NyxAgent"));
+        assert_eq!(
+            fs::read_to_string(home.path("bus")).expect("bus").trim(),
+            format!("unix:path={}/run-1001/bus", home.root.display())
+        );
+
+        home.seed();
+        home.put(".config/NyxAgent/wipe-on-uninstall", "");
+        pacman_remove(&home, None);
+        assert!(!home.exists(".config/NyxAgent"));
+    }
+
+    #[test]
+    fn a_piped_install_leaves_a_working_uninstaller() {
+        let home = FakeHome::new();
+        linux(&home);
+        stub(&home, "minisign", "exit 0");
+        stub(&home, "sha256sum", &format!("echo '{}  x'", "a".repeat(64)));
+        home.put("rel/nyx-agent-v9.9.9-linux-amd64.AppImage", "app");
+        home.put(
+            "rel/SHA256SUMS",
+            &format!(
+                "{}  nyx-agent-v9.9.9-linux-amd64.AppImage\n",
+                "a".repeat(64)
+            ),
+        );
+        home.put("rel/SHA256SUMS.minisig", "");
+        let prefix = home.path("my apps");
+        let mut child = isolated(&home, "bash")
+            .current_dir(&home.root)
+            .args(["-s", "--", "--from-dir"])
+            .arg(home.path("rel"))
+            .arg(format!("--prefix={}", prefix.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let script = fs::read(repo_root().join("scripts/install.sh")).expect("install.sh");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(&script)
+            .expect("pipe");
+        let out = child.wait_with_output().expect("install");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(home.exists("my apps/bin/nyx-agent"));
+        assert!(home.exists(".config/NyxAgent/channel"));
+
+        home.put("NyxAgent-Work/project/readme.txt", "work");
+        let said = run(isolated(&home, "bash")
+            .current_dir(&home.root)
+            .arg(prefix.join("bin/nyx-agent-uninstall"))
+            .arg("--keep-projects"));
+        assert!(said.contains("Nyx Agent removed"), "{said}");
+        assert!(!home.exists("my apps/bin/nyx-agent"));
+        assert!(!home.exists("my apps/bin/nyx-agent-uninstall"));
+        assert!(!home.exists("my apps/share/applications/nyx-agent.desktop"));
+        assert!(!home.exists(".config/NyxAgent"));
+        assert!(home.exists("NyxAgent-Work/project/readme.txt"));
+    }
 }

@@ -753,6 +753,54 @@ if openssl version 2>/dev/null | grep -q '^OpenSSL [3-9]'; then
     "install.sh checks signatures with a LibreSSL that has Ed25519 and BLAKE2b" "$TMP/libressl-full"
 fi
 
+# ---- scripts/install.sh: legacy data folder and the installed uninstaller ----
+# A full prebuilt install from --from-dir, piped into bash like the one-line
+# install. The minisign shim accepts the signature; every tool that could
+# reach this machine's services, processes or keychain is a stub.
+FBIN="$TMP/full-bin"
+FREL="$TMP/full-rel"
+FHOME="$TMP/full-home"
+mkdir -p "$FBIN" "$FREL" "$FHOME/.config/GrokHub"
+printf '#!/bin/sh\ncase "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac\n' >"$FBIN/uname"
+for tool in minisign systemctl pkill secret-tool update-desktop-database; do
+  printf '#!/bin/sh\nexit 0\n' >"$FBIN/$tool"
+done
+chmod +x "$FBIN"/*
+printf '#!/bin/sh\nexit 0\n' >"$FREL/nyx-agent-v9.9.9-linux-amd64.AppImage"
+(cd "$FREL" && { sha256sum ./*.AppImage 2>/dev/null || shasum -a 256 ./*.AppImage; } | sed 's| \./| |') >"$FREL/SHA256SUMS"
+: >"$FREL/SHA256SUMS.minisig"
+printf 'beta\n' >"$FHOME/.config/GrokHub/channel"
+printf '{"theme":"ops"}' >"$FHOME/.config/GrokHub/shell.json"
+
+full_env() {
+  env -i PATH="$FBIN:/usr/bin:/bin" HOME="$FHOME" TMPDIR="$TMP" NYX_APP_BIN="" \
+    XDG_RUNTIME_DIR="$TMP/no-run" "$@"
+}
+full_check() {
+  local name="$1"
+  shift
+  if "$@"; then
+    echo "ok   $name"
+    pass=$((pass + 1))
+  else
+    echo "FAIL $name"
+    sed 's/^/    | /' "$TMP/out.log"
+    failed=$((failed + 1))
+  fi
+}
+full_env "$BASH" -s -- --user --from-dir "$FREL" <"$SRC/scripts/install.sh" >"$TMP/out.log" 2>&1 || true
+full_check "install.sh over legacy data creates no NyxAgent folder" test ! -e "$FHOME/.config/NyxAgent"
+full_check "install.sh over legacy data keeps its channel" grep -q "(channel beta," "$TMP/out.log"
+full_check "install.sh over legacy data keeps its settings" test "$(cat "$FHOME/.config/GrokHub/shell.json")" = '{"theme":"ops"}'
+full_env "$BASH" -s -- --user --channel stable --from-dir "$FREL" <"$SRC/scripts/install.sh" >"$TMP/out.log" 2>&1 || true
+full_check "install.sh writes a new channel to the legacy folder" test "$(cat "$FHOME/.config/GrokHub/channel")" = stable
+
+full_check "a piped install leaves an uninstaller" test -x "$FHOME/.local/bin/nyx-agent-uninstall"
+(cd "$FHOME" && full_env "$FHOME/.local/bin/nyx-agent-uninstall") >"$TMP/out.log" 2>&1 || true
+full_check "the installed uninstaller removes the app" test ! -e "$FHOME/.local/bin/nyx-agent"
+full_check "the installed uninstaller removes the data" test ! -e "$FHOME/.config/GrokHub"
+full_check "the installed uninstaller removes itself" test ! -e "$FHOME/.local/bin/nyx-agent-uninstall"
+
 # ---- scripts/catalog-hf-head.sh: a gone file fails, an unreachable host warns ----
 mkdir -p "$TMP/hf-shim"
 printf '[[model]]\nrepo = "org/one"\nfile = "a.gguf"\n[[model]]\nrepo = "org/two"\nfile = "b.gguf"\n' >"$TMP/hf-catalog.toml"
