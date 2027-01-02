@@ -36,9 +36,10 @@ These rules apply to every contributor and every bot (Cursor, Claude, GrokHub). 
 
 ## Channels on your machine
 
-- `./scripts/install.sh --user --channel beta` switches a Linux install to beta.
-- `./scripts/install.sh --user --channel stable` switches it back to `main`.
-- `./scripts/install.sh --user` builds and installs the Tauri app and the hub.
+- `./scripts/install.sh --user --from-source --channel beta` switches a Linux clone to `beta` and builds it.
+- `./scripts/install.sh --user --from-source --channel stable` switches it back to `main`.
+- `./scripts/install.sh --user --from-source` builds and installs the Tauri app and the hub.
+- Without `--from-source`, `./scripts/install.sh --user` installs the prebuilt release.
 - See the **Channels** section of [docs/REFERENCE.md](docs/REFERENCE.md) for details.
 
 ## Branch cleanup

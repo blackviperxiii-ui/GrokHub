@@ -97,12 +97,18 @@ pub fn migrate_dir_if_needed(
 
 /// Back up `old` alongside itself before calling [`migrate_dir_if_needed`] so
 /// small data/config directories always keep a recoverable pre-migration copy.
+/// A `new` folder that holds only installer receipts doesn't block the move;
+/// those receipts are kept.
 pub fn migrate_dir_with_backup(
     old: &std::path::Path,
     new: &std::path::Path,
 ) -> Result<DirMigration, std::io::Error> {
+    let mut receipts = Vec::new();
     if new.exists() {
-        return Ok(DirMigration::KeptExistingNew);
+        match installer_receipts_only(new) {
+            Some(found) if old.is_dir() => receipts = found,
+            _ => return Ok(DirMigration::KeptExistingNew),
+        }
     }
     if !old.exists() {
         return Ok(DirMigration::NothingToMigrate);
@@ -113,7 +119,36 @@ pub fn migrate_dir_with_backup(
             copy_dir_recursive(old, &backup)?;
         }
     }
+    if !receipts.is_empty() {
+        // Copy before removing anything, so a stop halfway loses no receipt.
+        for name in &receipts {
+            std::fs::copy(new.join(name), old.join(name))?;
+        }
+        for name in &receipts {
+            std::fs::remove_file(new.join(name))?;
+        }
+        std::fs::remove_dir(new)?;
+    }
     migrate_dir_if_needed(old, new)
+}
+
+/// Files `scripts/install.sh` and `scripts/install.ps1` write to the config
+/// folder.
+const INSTALLER_RECEIPTS: [&str; 4] =
+    ["channel", "channel.beta-since", "source", "skip-pkg-prompt"];
+
+/// The receipt names in `dir` when it holds at least one and nothing else.
+fn installer_receipts_only(dir: &Path) -> Option<Vec<&'static str>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        let name = entry.file_name();
+        found.push(*INSTALLER_RECEIPTS.iter().find(|r| name == **r)?);
+    }
+    (!found.is_empty()).then_some(found)
 }
 
 /// Summary of startup legacy-folder migrations.
@@ -811,6 +846,47 @@ mod tests {
             "new"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_folder_holding_only_installer_receipts_still_takes_legacy_data() {
+        let root = std::env::temp_dir().join(format!("gh-receipt-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old_cfg = root.join(".config").join("GrokHub");
+        let new_cfg = root.join(".config").join("NyxAgent");
+        std::fs::create_dir_all(&old_cfg).unwrap();
+        std::fs::create_dir_all(&new_cfg).unwrap();
+        std::fs::write(old_cfg.join("shell.json"), r#"{"theme":"ops"}"#).unwrap();
+        std::fs::write(old_cfg.join("channel"), "stable\n").unwrap();
+        std::fs::write(new_cfg.join("channel"), "beta\n").unwrap();
+        std::fs::write(new_cfg.join("source"), "/home/user/clone\n").unwrap();
+
+        let report = migrate_startup_dirs_in(false, None, Some(root.clone()), false);
+        assert_eq!(report.config, DirMigration::Moved);
+        assert!(!old_cfg.exists());
+        let read = |name: &str| std::fs::read_to_string(new_cfg.join(name)).unwrap();
+        assert_eq!(read("shell.json"), r#"{"theme":"ops"}"#);
+        assert_eq!(read("channel"), "beta\n");
+        assert_eq!(read("source"), "/home/user/clone\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join(".config/GrokHub.pre-nyx-backup/channel")).unwrap(),
+            "stable\n"
+        );
+        let mut left: Vec<String> = std::fs::read_dir(root.join(".config"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["GrokHub.pre-nyx-backup", "NyxAgent"]);
+
+        // A receipt beside real app data is an existing install: leave both.
+        std::fs::create_dir_all(&old_cfg).unwrap();
+        std::fs::write(old_cfg.join("other.txt"), "old").unwrap();
+        let again = migrate_startup_dirs_in(false, None, Some(root.clone()), false);
+        assert_eq!(again.config, DirMigration::KeptExistingNew);
+        assert!(old_cfg.join("other.txt").is_file());
+        assert!(!new_cfg.join("other.txt").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

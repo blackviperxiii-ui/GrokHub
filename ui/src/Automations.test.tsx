@@ -254,6 +254,30 @@ describe("Automations", () => {
     ).toBeInTheDocument();
   });
 
+  it.each([
+    ["bash", "~/it's here", "~'/it'\\''s here'"],
+    ["powershell", "~\\it's here", "($HOME + '\\it''s here')"],
+    ["powershell", "D:\\my files", "'D:\\my files'"],
+  ] as const)("quotes a Blueprint path for %s: %s", async (pathShell, typed, want) => {
+    api.listAutomations.mockResolvedValue([]);
+    api.addAutomation.mockResolvedValue([]);
+    api.listAutomationBlueprints.mockResolvedValue([
+      {
+        ...DISK,
+        seed: "every day at {time} run `ls '{path}'`",
+        slots: [
+          { key: "path", label: "Path", placeholder: typed, pathShell },
+          { key: "time", label: "Time", placeholder: "09:00" },
+        ],
+      },
+    ]);
+    render(<Automations />);
+    const tile = within(await screen.findByRole("listitem", { name: "Disk watch" }));
+    await userEvent.click(tile.getByRole("button", { name: "Use" }));
+    await userEvent.click(tile.getByRole("button", { name: "Save" }));
+    expect(api.addAutomation).toHaveBeenCalledWith(`every day at 09:00 run \`ls ${want}\``);
+  });
+
   it("shows no Blueprints section when the catalog cannot load", async () => {
     api.listAutomations.mockResolvedValue([]);
     api.listAutomationBlueprints.mockRejectedValue("unknown command");

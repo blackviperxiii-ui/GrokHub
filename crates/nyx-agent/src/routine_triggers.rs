@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 
 /// The trigger state file, in the routines folder.
 pub const STATE_FILE: &str = "state.json";
-/// Files one file trigger tracks, at most.
+/// Files one file trigger tracks, at most: the newest.
 pub const MAX_FILES: usize = 500;
 /// Runs one routine's file triggers start per tick, at most; the rest wait.
 pub const FILES_PER_TICK: usize = 5;
@@ -43,6 +43,10 @@ pub struct RoutineState {
     /// File path to modified time (ms), once primed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<BTreeMap<String, u64>>,
+    /// Per crowded file trigger, the newest file left out under
+    /// [`MAX_FILES`] as (modified ms, path). Unseen files up to it are old.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub floors: BTreeMap<String, (u64, String)>,
     /// The timers `next_run` was worked out for, as written in the
     /// routine. When the routine's timers change, the slot is worked out
     /// again instead of firing at the old time.
@@ -91,21 +95,72 @@ pub fn routines(config_dir: &Path) -> Vec<(PathBuf, Routine)> {
 
 /// The next slot after `clock` for `timer`.
 pub fn next_slot(timer: Timer, clock: LocalClock) -> u64 {
-    let (schedule, at_min) = match timer {
-        Timer::Every { minutes } => return clock.now_ms + u64::from(minutes) * 60_000,
-        Timer::Daily { at_min } => ("daily", at_min),
-        Timer::Weekdays { at_min } => ("weekdays", at_min),
-    };
+    if let Timer::Every { minutes } = timer {
+        return clock.now_ms + u64::from(minutes) * 60_000;
+    }
+    match clock_job(&[timer]) {
+        Some(job) => nyx_core::compute_next_run(&job, clock),
+        None => clock.now_ms + 24 * 3_600_000,
+    }
+}
+
+/// Clock timers as the automation with the same slots, whose helpers follow
+/// a daylight saving change. `None` when any timer is an interval.
+fn clock_job(timers: &[Timer]) -> Option<nyx_core::Automation> {
+    let mut schedule = "weekdays";
+    let mut times = Vec::new();
+    for timer in timers {
+        let at_min = match *timer {
+            Timer::Every { .. } => return None,
+            Timer::Daily { at_min } => {
+                schedule = "daily";
+                at_min
+            }
+            Timer::Weekdays { at_min } => at_min,
+        };
+        times.push(format!("{:02}:{:02}", at_min / 60, at_min % 60));
+    }
     let job = json!({
         "name": "routine",
         "schedule": schedule,
-        "time": format!("{:02}:{:02}", at_min / 60, at_min % 60),
+        "time": times.first()?,
+        "times": times,
         "instructions": "",
     });
-    match serde_json::from_value::<nyx_core::Automation>(job) {
-        Ok(job) => nyx_core::compute_next_run(&job, clock),
-        Err(_) => clock.now_ms + 24 * 3_600_000,
+    serde_json::from_value(job).ok()
+}
+
+/// Whether one of `timers` has its slot at `at`, by `clock`.
+fn owns_slot(timers: &[Timer], at: u64, clock: LocalClock) -> bool {
+    const DAY_MIN: i64 = 24 * 60;
+    let now_min = i64::from(clock.hour * 60 + clock.minute);
+    let ahead = (at / 60_000) as i64 - (clock.now_ms / 60_000) as i64;
+    let minute = now_min + ahead;
+    let weekday = (i64::from(clock.weekday) + minute.div_euclid(DAY_MIN)).rem_euclid(7);
+    let of_day = minute.rem_euclid(DAY_MIN);
+    timers.iter().any(|timer| match *timer {
+        Timer::Daily { at_min } => i64::from(at_min) == of_day,
+        Timer::Weekdays { at_min } => i64::from(at_min) == of_day && (1..=5).contains(&weekday),
+        Timer::Every { .. } => true,
+    })
+}
+
+/// The slot to use for one worked out before the UTC offset moved, as
+/// automations do: earlier after clocks go forward, and `None` while a due
+/// slot is still ahead because clocks went back.
+fn follow_offset(timers: &[Timer], at: u64, clock: LocalClock) -> Option<u64> {
+    let Some(mut job) = clock_job(timers) else {
+        return Some(at);
+    };
+    job.next_run = Some(at);
+    if let Some(earlier) = nyx_core::automation::slot_moved_earlier(&job, clock) {
+        return Some(if owns_slot(timers, earlier, clock) {
+            earlier
+        } else {
+            at
+        });
     }
+    (!nyx_core::automation::due_before_its_slot(&job, clock)).then_some(at)
 }
 
 static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -124,13 +179,11 @@ pub fn due(config_dir: &Path, clock: LocalClock) -> Vec<Start> {
             continue;
         }
         let mut timers = Vec::new();
-        let mut files: Option<BTreeMap<String, u64>> = None;
+        let mut watches = Vec::new();
         for trigger in &r.triggers {
             match trigger {
                 Trigger::Timer(timer) => timers.push(*timer),
-                Trigger::File { folder, glob } => files
-                    .get_or_insert_with(BTreeMap::new)
-                    .extend(scan(&folder_path(folder), glob)),
+                Trigger::File { folder, glob } => watches.push((folder_path(folder), glob.trim())),
                 Trigger::Webhook(_) | Trigger::Chat => {}
             }
         }
@@ -144,6 +197,13 @@ pub fn due(config_dir: &Path, clock: LocalClock) -> Vec<Start> {
         // A state file from before timers were kept has none: its slot stays.
         let edited = row.timers.as_ref().is_some_and(|was| *was != key);
         row.timers = (!timers.is_empty()).then_some(key);
+        if let Some(at) = row.next_run.filter(|_| !edited) {
+            match follow_offset(&timers, at, clock) {
+                Some(at) => row.next_run = Some(at),
+                // Due early: it waits for its slot on this clock.
+                None => row.next_run = next,
+            }
+        }
         match row.next_run {
             _ if next.is_none() => row.next_run = None,
             _ if edited => row.next_run = next,
@@ -154,20 +214,15 @@ pub fn due(config_dir: &Path, clock: LocalClock) -> Vec<Start> {
             Some(_) => {}
             None => row.next_run = next,
         }
-        let Some(mut now) = files else {
+        if watches.is_empty() {
             row.files = None;
+            row.floors.clear();
+            continue;
+        }
+        let Some((mut now, changed)) = changes(&watches, row) else {
             continue;
         };
-        // The first scan only primes.
-        let Some(seen) = row.files.take() else {
-            row.files = Some(now);
-            continue;
-        };
-        let changed: Vec<String> = now
-            .iter()
-            .filter(|(path, mtime)| seen.get(*path) != Some(*mtime))
-            .map(|(path, _)| path.clone())
-            .collect();
+        let seen = row.files.take().unwrap_or_default();
         for (n, path) in changed.into_iter().enumerate() {
             if n >= FILES_PER_TICK {
                 // No run yet: it stays as last seen, so the next tick takes it.
@@ -223,17 +278,80 @@ fn folder_path(folder: &str) -> PathBuf {
     }
 }
 
-/// The files directly in `dir` whose names match `glob`, with their
-/// modified times (ms), at most [`MAX_FILES`].
-pub fn scan(dir: &Path, glob: &str) -> BTreeMap<String, u64> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return BTreeMap::new();
-    };
-    let mut out = BTreeMap::new();
-    for entry in rd.flatten() {
+/// The files to remember and those that changed since last seen. `None`
+/// leaves the seen files as they are: on the first scan, which only primes,
+/// and while no watched folder can be read.
+fn changes(
+    watches: &[(PathBuf, &str)],
+    row: &mut RoutineState,
+) -> Option<(BTreeMap<String, u64>, Vec<String>)> {
+    let seen = row.files.as_ref();
+    // A full set saved before floors were kept holds any 500 files.
+    let legacy = row.floors.is_empty() && seen.is_some_and(|s| s.len() >= MAX_FILES);
+    let mut now = BTreeMap::new();
+    let mut changed = std::collections::BTreeSet::new();
+    let mut floors = BTreeMap::new();
+    let mut read_any = false;
+    for (dir, glob) in watches {
+        let key = format!("{}\n{glob}", dir.display());
+        let mut floor = row.floors.get(&key).cloned();
+        match scan(dir, glob) {
+            Ok((files, cut)) => {
+                read_any = true;
+                for (path, mtime) in &files {
+                    let known = seen.and_then(|s| s.get(path));
+                    let old = floor
+                        .as_ref()
+                        .is_some_and(|(at, last)| (*mtime, path) <= (*at, last));
+                    let prime = legacy && cut.is_some();
+                    if !prime && (known.is_some_and(|k| k != mtime) || (known.is_none() && !old)) {
+                        changed.insert(path.clone());
+                    }
+                }
+                floor = floor.max(cut);
+                now.extend(files);
+            }
+            // A share or drive that dropped out keeps what was seen in it.
+            Err(_) => {
+                for (path, mtime) in seen.into_iter().flatten() {
+                    let path_in = Path::new(path);
+                    let name = path_in.file_name().unwrap_or_default().to_string_lossy();
+                    if path_in.parent() == Some(dir.as_path()) && wildcard(glob, &name) {
+                        now.insert(path.clone(), *mtime);
+                    }
+                }
+            }
+        }
+        if let Some(floor) = floor {
+            floors.insert(key, floor);
+        }
+    }
+    if !read_any {
+        return None;
+    }
+    row.floors = floors;
+    if row.files.is_none() {
+        row.files = Some(now);
+        return None;
+    }
+    Some((now, changed.into_iter().collect()))
+}
+
+/// Files with their modified times (ms), and the newest one left out.
+type Scan = (BTreeMap<String, u64>, Option<(u64, String)>);
+
+/// The newest [`MAX_FILES`] files directly in `dir` whose names match
+/// `glob`. An error when the folder can't be read in full.
+fn scan(dir: &Path, glob: &str) -> std::io::Result<Scan> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !wildcard(glob.trim(), &name) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() || name.starts_with('.') || !wildcard(glob.trim(), &name) {
+        if !meta.is_file() {
             continue;
         }
         let mtime = meta
@@ -241,12 +359,17 @@ pub fn scan(dir: &Path, glob: &str) -> BTreeMap<String, u64> {
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        out.insert(entry.path().to_string_lossy().into_owned(), mtime);
-        if out.len() >= MAX_FILES {
-            break;
-        }
+        found.push((mtime, entry.path().to_string_lossy().into_owned()));
     }
-    out
+    let mut cut = None;
+    if found.len() > MAX_FILES {
+        found.sort_unstable_by(|a, b| b.cmp(a));
+        cut = found.drain(MAX_FILES..).next();
+    }
+    Ok((
+        found.into_iter().map(|(at, path)| (path, at)).collect(),
+        cut,
+    ))
 }
 
 /// `*` and `?` over a file name, case-insensitive on Windows and macOS.

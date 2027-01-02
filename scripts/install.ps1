@@ -43,7 +43,11 @@ $ConfigDir = if ($env:NYX_CONFIG -and $env:NYX_CONFIG.Trim()) {
 } elseif ($env:GROKHUB_CONFIG -and $env:GROKHUB_CONFIG.Trim()) {
     $env:GROKHUB_CONFIG.Trim()
 } else {
-    Join-Path $env:APPDATA 'NyxAgent'
+    $new = Join-Path $env:APPDATA 'NyxAgent'
+    $legacy = Join-Path $env:APPDATA 'GrokHub'
+    # Data from before the rename: keep the receipt there. A new NyxAgent
+    # folder would hide that data; the app moves the whole folder later.
+    if (-not (Test-Path -LiteralPath $new) -and (Test-Path -LiteralPath $legacy -PathType Container)) { $legacy } else { $new }
 }
 $Receipt = Join-Path $ConfigDir 'channel'
 $Switch = [bool]$Channel

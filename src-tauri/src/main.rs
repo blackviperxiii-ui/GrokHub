@@ -11,6 +11,15 @@ fn main() {
         std::process::exit(nyx_fps_probe::run_probe());
     }
     nyx_fps_probe::drop_privileges();
+    // Before `cli_reply`: uninstall scripts add `--version` so that an older
+    // build, which doesn't know this flag, prints its version and leaves.
+    #[cfg(desktop)]
+    if std::env::args().nth(1).as_deref() == Some(WIPE_KEYCHAIN_ARG) {
+        finish(
+            nyx_agent::keyring_blob::wipe_app_credentials()
+                .map(|n| format!("keychain wiped: {n} entries\n")),
+        );
+    }
     // Print and leave before the single-instance plugin, which would hand
     // these to an already running shell.
     if let Some(text) = cli_reply(std::env::args()) {
@@ -36,6 +45,10 @@ fn main() {
     }
     nyx_shell::run()
 }
+
+/// Delete every credential the app saved in the OS keychain (uninstall).
+#[cfg(desktop)]
+const WIPE_KEYCHAIN_ARG: &str = "--wipe-keychain";
 
 /// Set up, or remove, the login service that runs automations with the app
 /// closed.
@@ -76,6 +89,7 @@ nyx-agent --remove-automations   stop that\n  \
 nyx-agent --fleet-service        keep paired Fleet links connected with no window\n  \
 nyx-agent --install-fleet-service  keep Fleet links running when the app is quit\n  \
 nyx-agent --remove-fleet-service   stop that\n  \
+nyx-agent --wipe-keychain  delete every credential the app saved (for uninstalling)\n  \
 nyx-agent --version\n\n\
 Headless tools (--mcp-self, bench local, --askpass) are in nyx-hub.\n"
                 ))

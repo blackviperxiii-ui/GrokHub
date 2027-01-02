@@ -19,7 +19,8 @@
 #   --app shell       the Tauri shell, the only app since the egui cabin was
 #                     retired
 # The channel is remembered in $NYX_CONFIG/channel (falling back to
-# $GROKHUB_CONFIG/channel, else ~/.config/NyxAgent/channel), so a plain
+# $GROKHUB_CONFIG/channel, else ~/.config/NyxAgent/channel, or the older
+# ~/.config/GrokHub/channel until the app moves it), so a plain
 # ./scripts/install.sh --user and the in-app Update stay on it.
 set -euo pipefail
 
@@ -137,6 +138,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 CONFIG_DIR="${NYX_CONFIG:-${GROKHUB_CONFIG:-$HOME/.config/NyxAgent}}"
+# Data from before the rename: keep the receipts there. A new NyxAgent folder
+# would hide that data; the app moves the whole folder on its next start.
+if [[ -z "${NYX_CONFIG:-}${GROKHUB_CONFIG:-}" && ! -e "$CONFIG_DIR" && -d "$HOME/.config/GrokHub" ]]; then
+  CONFIG_DIR="$HOME/.config/GrokHub"
+fi
 RECEIPT="$CONFIG_DIR/channel"
 SWITCH=0
 if [[ -n "$CHANNEL" ]]; then
@@ -328,6 +334,7 @@ install_prebuilt() {
     Linux) place_appimage "$WORK/$asset" ;;
     Darwin) place_mac_app "$WORK/$asset" ;;
   esac
+  install_uninstaller
 
   mkdir -p "$CONFIG_DIR"
   printf '%s\n' "$CHANNEL" >"$RECEIPT"
@@ -407,6 +414,428 @@ install_desktop_entry() {
   install -Dm644 "$tmp" "$dst"
   rm -f "$tmp"
 }
+
+# ---- uninstaller -------------------------------------------------------
+# A piped install has no clone to uninstall from, so this writes a
+# self-contained nyx-agent-uninstall. The text below is scripts/uninstall.sh
+# with scripts/uninstall-userdata.sh inside it; a test keeps them equal.
+install_uninstaller() {
+  local out="$PREFIX/bin/nyx-agent-uninstall"
+  mkdir -p "$PREFIX/bin"
+  rm -f "$out"
+  cat >"$out" <<'NYX_UNINSTALL_EOF'
+#!/usr/bin/env bash
+# Remove Nyx Agent from this user account: stop services, wipe data, then
+# remove common install locations (AppImage, ~/.local bin, /Applications).
+#
+# Usage:
+#   ./scripts/uninstall.sh              # wipe data (defaults) + remove binaries/app
+#   ./scripts/uninstall.sh --data       # wipe data only (keep the app files)
+#   ./scripts/uninstall.sh --keep-models
+#   ./scripts/uninstall.sh --keep-projects
+#
+# User-content flags are forwarded to uninstall-userdata.sh (both delete by
+# default). A custom files folder from Settings → Storage is left alone.
+# Override dirs via NYX_CONFIG / GROKHUB_CONFIG are wiped when they still live
+# under the default ~/.config/NyxAgent tree; a custom env path outside that
+# tree is left alone. scripts/install.sh carries a copy of this file.
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]:-}"
+ROOT=""
+if [[ -n "$SELF" && -f "$SELF" ]]; then
+  ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+fi
+
+DATA_ONLY=0
+USERDATA_ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --data) DATA_ONLY=1 ;;
+    --keep-models|--keep-projects|--delete-models|--delete-projects)
+      USERDATA_ARGS+=("$arg")
+      ;;
+    -h|--help)
+      sed -n '2,15p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "usage: $0 [--data] [--keep-models] [--keep-projects]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+HOME_DIR="${HOME:-/home/user}"
+# This copy lives in <prefix>/bin.
+PREFIX="${PREFIX:-$ROOT}"
+export PREFIX
+
+USERDATA="$(mktemp)"
+trap 'rm -f "$USERDATA"' EXIT
+cat >"$USERDATA" <<'NYX_USERDATA_EOF'
+#!/usr/bin/env bash
+# Wipe Nyx Agent user data (conversations, settings, caches, services, keychain).
+# Shared by the .deb purge, the Arch opt-in wipe, and scripts/uninstall.sh.
+#
+# Always removes the app's own config/runtime data. User-content folders are
+# optional (both on by default):
+#   --keep-models / NYX_KEEP_MODELS=1      keep ~/NyxAgent/models and ~/GrokHub/models
+#   --keep-projects / NYX_KEEP_PROJECTS=1  keep *-Work and Documents trees
+#   --delete-models / --delete-projects    force delete (default)
+# An empty file named keep-models or keep-projects in ~/.config/NyxAgent does
+# the same as the variable, and survives sudo.
+#
+# Does not remove a custom files folder the user picked in Settings → Storage.
+# Safe to run when nothing is installed; missing paths are ignored.
+# src-tauri/linux/postrm.sh and scripts/install.sh carry copies of this file;
+# update them with it.
+set -euo pipefail
+
+HOME_DIR="${HOME:-/home/user}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME_DIR/.config}"
+DATA_HOME="${XDG_DATA_HOME:-$HOME_DIR/.local/share}"
+CACHE_HOME="${XDG_CACHE_HOME:-$HOME_DIR/.cache}"
+STATE_HOME="${XDG_STATE_HOME:-$HOME_DIR/.local/state}"
+
+INTERNAL_ID="NyxAgent"
+LEGACY_INTERNAL_ID="GrokHub"
+BUNDLE_ID="dev.nyxagent.shell"
+LEGACY_BUNDLE_ID="dev.grokhub.shell"
+PRODUCT="Nyx Agent"
+LEGACY_PRODUCTS=("Loadout" "GrokHub Shell" "GrokHub")
+KEYCHAIN_SERVICES=("NyxAgent" "GrokHub" "NyxAgent provider keys" "GrokHub provider keys")
+
+has_marker() {
+  [[ -e "$CONFIG_HOME/$INTERNAL_ID/$1" || -e "$CONFIG_HOME/$LEGACY_INTERNAL_ID/$1" ]]
+}
+
+DELETE_MODELS=1
+DELETE_PROJECTS=1
+# Env and markers first (apt purge has no flags); CLI flags below can override.
+if [[ "${NYX_KEEP_MODELS:-}" == "1" ]] || has_marker keep-models; then DELETE_MODELS=0; fi
+if [[ "${NYX_KEEP_PROJECTS:-}" == "1" ]] || has_marker keep-projects; then DELETE_PROJECTS=0; fi
+
+usage() {
+  sed -n '2,14p' "$0"
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --keep-models) DELETE_MODELS=0 ;;
+    --keep-projects) DELETE_PROJECTS=0 ;;
+    --delete-models) DELETE_MODELS=1 ;;
+    --delete-projects) DELETE_PROJECTS=1 ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "usage: $0 [--keep-models] [--keep-projects] [--delete-models] [--delete-projects]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+rm_rf() {
+  local path="$1"
+  if [[ -e "$path" || -L "$path" ]]; then
+    rm -rf -- "$path"
+  fi
+}
+
+stop_linux_units() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local unit
+  for unit in nyx-hub.service nyx-automations.service nyx-fleet.service grokhub.service; do
+    systemctl --user disable --now "$unit" 2>/dev/null || true
+    rm_rf "$CONFIG_HOME/systemd/user/$unit"
+  done
+  systemctl --user daemon-reload 2>/dev/null || true
+}
+
+stop_macos_agents() {
+  local label
+  for label in "${BUNDLE_ID}.automations" "${BUNDLE_ID}.fleet"; do
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    launchctl unload "$HOME_DIR/Library/LaunchAgents/${label}.plist" 2>/dev/null || true
+    rm_rf "$HOME_DIR/Library/LaunchAgents/${label}.plist"
+  done
+}
+
+kill_app_processes() {
+  # Best-effort: only exact install paths and exact process names — never a
+  # broad -f match that would kill an editor open on a grokhub path.
+  command -v pkill >/dev/null 2>&1 || return 0
+  local bin escaped name
+  for bin in \
+    "$HOME_DIR/.local/bin/nyx-agent" \
+    "$HOME_DIR/.local/bin/nyx-hub" \
+    "$HOME_DIR/.local/bin/grokhub" \
+    /usr/bin/nyx-agent \
+    /usr/bin/nyx-hub \
+    /usr/bin/grokhub \
+    /usr/lib/nyx-agent/nyx-agent \
+    /usr/lib/nyx-agent/nyx-hub
+  do
+    escaped=$(printf '%s' "$bin" | sed 's/[][(){}.^$|*+?\\]/\\&/g')
+    pkill -f "^${escaped}( |$)" 2>/dev/null || true
+  done
+  for name in nyx-agent nyx-hub grokhub-shell grokhub-hub Loadout grokhub; do
+    pkill -x "$name" 2>/dev/null || true
+  done
+}
+
+wipe_app_owned() {
+  rm_rf "$CONFIG_HOME/$INTERNAL_ID"
+  rm_rf "$CONFIG_HOME/$LEGACY_INTERNAL_ID"
+  rm_rf "$CONFIG_HOME/${LEGACY_INTERNAL_ID}.pre-nyx-backup"
+  rm_rf "$DATA_HOME/$BUNDLE_ID"
+  rm_rf "$DATA_HOME/$LEGACY_BUNDLE_ID"
+  rm_rf "$CACHE_HOME/$BUNDLE_ID"
+  rm_rf "$CACHE_HOME/$LEGACY_BUNDLE_ID"
+  rm_rf "$STATE_HOME/$BUNDLE_ID"
+  rm_rf "$STATE_HOME/$LEGACY_BUNDLE_ID"
+}
+
+# Only the folders the app writes there: ~/GrokHub is also where a source
+# checkout cloned from the home folder lands.
+wipe_models() {
+  [[ "$DELETE_MODELS" -eq 1 ]] || return 0
+  local dir
+  for dir in "$HOME_DIR/$INTERNAL_ID" "$HOME_DIR/$LEGACY_INTERNAL_ID"; do
+    rm_rf "$dir/models"
+    rm_rf "$dir/recordings"
+    rmdir -- "$dir" 2>/dev/null || true
+  done
+}
+
+wipe_projects() {
+  [[ "$DELETE_PROJECTS" -eq 1 ]] || return 0
+  rm_rf "$HOME_DIR/${INTERNAL_ID}-Work"
+  rm_rf "$HOME_DIR/${LEGACY_INTERNAL_ID}-Work"
+  local docs="${XDG_DOCUMENTS_DIR:-$HOME_DIR/Documents}"
+  rm_rf "$docs/$PRODUCT"
+  local name
+  for name in "${LEGACY_PRODUCTS[@]}"; do
+    rm_rf "$docs/$name"
+  done
+}
+
+wipe_linux_desktop_entries() {
+  rm_rf "$CONFIG_HOME/autostart/${PRODUCT}.desktop"
+  rm_rf "$CONFIG_HOME/autostart/Loadout.desktop"
+  rm_rf "$DATA_HOME/applications/nyx-agent.desktop"
+  rm_rf "$DATA_HOME/applications/nyx-agent-dev.desktop"
+  rm_rf "$DATA_HOME/applications/nyx-hub.desktop"
+  rm_rf "$DATA_HOME/applications/grokhub.desktop"
+  rm_rf "$DATA_HOME/applications/grokhub-shell.desktop"
+  command -v update-desktop-database >/dev/null 2>&1 && \
+    update-desktop-database "$DATA_HOME/applications" 2>/dev/null || true
+}
+
+wipe_macos_support() {
+  rm_rf "$HOME_DIR/Library/Application Support/$BUNDLE_ID"
+  rm_rf "$HOME_DIR/Library/Application Support/$LEGACY_BUNDLE_ID"
+  rm_rf "$HOME_DIR/Library/Application Support/$INTERNAL_ID"
+  rm_rf "$HOME_DIR/Library/Application Support/$LEGACY_INTERNAL_ID"
+  rm_rf "$HOME_DIR/Library/Caches/$BUNDLE_ID"
+  rm_rf "$HOME_DIR/Library/Caches/$LEGACY_BUNDLE_ID"
+  rm_rf "$HOME_DIR/Library/WebKit/$BUNDLE_ID"
+  rm_rf "$HOME_DIR/Library/WebKit/$LEGACY_BUNDLE_ID"
+  rm_rf "$HOME_DIR/Library/Logs/$BUNDLE_ID"
+  rm_rf "$HOME_DIR/Library/Logs/$LEGACY_BUNDLE_ID"
+  rm_rf "$HOME_DIR/Library/Saved Application State/${BUNDLE_ID}.savedState"
+  rm_rf "$HOME_DIR/Library/Saved Application State/${LEGACY_BUNDLE_ID}.savedState"
+}
+
+# Run a command that may wait on a keychain prompt, for a minute at most.
+bounded() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 60 "$@" </dev/null
+  else
+    "$@" </dev/null
+  fi
+}
+
+# runuser and su start with no session bus; find this user's.
+find_session_bus() {
+  [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]] || return 0
+  local run="${XDG_RUNTIME_DIR:-}"
+  if [[ -z "$run" ]] && command -v id >/dev/null 2>&1; then
+    run="/run/user/$(id -u)"
+  fi
+  if [[ -n "$run" && -S "$run/bus" ]]; then
+    export XDG_RUNTIME_DIR="$run" DBUS_SESSION_BUS_ADDRESS="unix:path=$run/bus"
+  fi
+}
+
+# The app clears every entry under its services through its own keychain
+# code. `--version` makes a build too old for the flag print and leave.
+# NYX_APP_BIN, when set, names the only binary to try (empty: none).
+wipe_keychain_with_app() {
+  local bin out
+  local -a bins=()
+  if [[ -n "${NYX_APP_BIN+set}" ]]; then
+    bins=("$NYX_APP_BIN")
+  else
+    bins=(
+      "${PREFIX:-$HOME_DIR/.local}/bin/nyx-agent"
+      "$HOME_DIR/.local/bin/nyx-agent"
+      /usr/bin/nyx-agent
+      "$HOME_DIR/Applications/$PRODUCT.app/Contents/MacOS/nyx-agent"
+      "/Applications/$PRODUCT.app/Contents/MacOS/nyx-agent"
+    )
+  fi
+  for bin in "${bins[@]}"; do
+    [[ -n "$bin" && -f "$bin" && -x "$bin" ]] || continue
+    out="$(bounded "$bin" --wipe-keychain --version 2>/dev/null)" || continue
+    [[ "$out" == *"keychain wiped"* ]] && return 0
+  done
+  return 1
+}
+
+# Secret Service over D-Bus, for a purge with no app and no secret-tool left.
+# Prints the reply; the callers pick the object paths out of it.
+secrets_search() {
+  if command -v busctl >/dev/null 2>&1; then
+    busctl --user --timeout=10 call org.freedesktop.secrets /org/freedesktop/secrets \
+      org.freedesktop.Secret.Service SearchItems 'a{ss}' 1 service "$1" 2>/dev/null
+  else
+    gdbus call --session --timeout 10 -d org.freedesktop.secrets -o /org/freedesktop/secrets \
+      -m org.freedesktop.Secret.Service.SearchItems "{'service': '$1'}" 2>/dev/null
+  fi
+}
+
+secrets_delete() {
+  if command -v busctl >/dev/null 2>&1; then
+    busctl --user --timeout=10 call org.freedesktop.secrets "$1" \
+      org.freedesktop.Secret.Item Delete >/dev/null 2>&1
+  else
+    gdbus call --session --timeout 10 -d org.freedesktop.secrets -o "$1" \
+      -m org.freedesktop.Secret.Item.Delete >/dev/null 2>&1
+  fi
+}
+
+wipe_keychain_dbus() {
+  command -v busctl >/dev/null 2>&1 || command -v gdbus >/dev/null 2>&1 || return 1
+  local service reply item
+  for service in "${KEYCHAIN_SERVICES[@]}"; do
+    reply="$(secrets_search "$service")" || return 1
+    reply="${reply//[\"\'\[\],()]/ }"
+    for item in $reply; do
+      [[ "$item" == /?* ]] || continue
+      secrets_delete "$item" || true
+    done
+  done
+}
+
+wipe_keychain_linux() {
+  wipe_keychain_with_app && return 0
+  local service
+  if command -v secret-tool >/dev/null 2>&1; then
+    for service in "${KEYCHAIN_SERVICES[@]}"; do
+      bounded secret-tool clear service "$service" 2>/dev/null || true
+    done
+  else
+    wipe_keychain_dbus || true
+  fi
+}
+
+wipe_keychain_macos() {
+  wipe_keychain_with_app && return 0
+  command -v security >/dev/null 2>&1 || return 0
+  local service n
+  for service in "${KEYCHAIN_SERVICES[@]}"; do
+    # Each call removes one entry; the cap guards against a loop that never ends.
+    n=0
+    while [[ "$n" -lt 1000 ]] && security delete-generic-password -s "$service" >/dev/null 2>&1; do
+      n=$((n + 1))
+    done
+  done
+}
+
+main() {
+  local os=Linux
+  if command -v uname >/dev/null 2>&1; then os="$(uname -s)"; fi
+  case "$os" in
+    Darwin)
+      stop_macos_agents
+      kill_app_processes
+      wipe_keychain_macos
+      wipe_app_owned
+      wipe_models
+      wipe_projects
+      wipe_macos_support
+      ;;
+    *)
+      find_session_bus
+      stop_linux_units
+      kill_app_processes
+      wipe_keychain_linux
+      wipe_app_owned
+      wipe_models
+      wipe_projects
+      wipe_linux_desktop_entries
+      ;;
+  esac
+}
+
+main
+NYX_USERDATA_EOF
+bash "$USERDATA" ${USERDATA_ARGS[@]+"${USERDATA_ARGS[@]}"}
+
+if [[ "$DATA_ONLY" -eq 1 ]]; then
+  echo "Nyx Agent user data removed."
+  exit 0
+fi
+
+rm_f() {
+  [[ -e "$1" || -L "$1" ]] && rm -f -- "$1" || true
+}
+
+rm_rf() {
+  [[ -e "$1" || -L "$1" ]] && rm -rf -- "$1" || true
+}
+
+# User installs put binaries in ~/.local/bin on Linux and macOS alike.
+rm_f "$PREFIX/bin/nyx-agent"
+rm_f "$PREFIX/bin/nyx-hub"
+rm_f "$PREFIX/bin/grokhub"
+rm_f "$PREFIX/bin/nyx-agent-uninstall"
+rm_f "$PREFIX/share/applications/nyx-agent.desktop"
+
+case "$(uname -s)" in
+  Darwin)
+    rm_rf "/Applications/Nyx Agent.app"
+    rm_rf "$HOME_DIR/Applications/Nyx Agent.app"
+    ;;
+  *)
+    # Only this app's release AppImage names (not a broad Nyx* wildcard).
+    shopt -s nullglob
+    for appimage in \
+      "$HOME_DIR/Applications"/nyx-agent-v*-linux-amd64.AppImage \
+      "$HOME_DIR/Applications"/grokhub-shell-v*-linux-amd64.AppImage \
+      "$HOME_DIR/Downloads"/nyx-agent-v*-linux-amd64.AppImage \
+      "$HOME_DIR/Downloads"/grokhub-shell-v*-linux-amd64.AppImage \
+      "$PREFIX/bin"/nyx-agent-v*-linux-amd64.AppImage \
+      "$PREFIX/bin"/grokhub-shell-v*-linux-amd64.AppImage
+    do
+      rm_f "$appimage"
+    done
+    shopt -u nullglob
+    ;;
+esac
+
+echo "Nyx Agent removed for this user (app files + data)."
+echo "Package installs: use your package manager (apt remove/purge / pacman -R) instead."
+# Bash reads scripts as it goes; stop here now that this file may be gone.
+exit 0
+NYX_UNINSTALL_EOF
+  chmod 755 "$out"
+  echo "to remove it later: $out"
+}
+# ---- end uninstaller ---------------------------------------------------
 
 if [[ "$MODE" == prebuilt ]]; then
   install_prebuilt
@@ -638,6 +1067,7 @@ if command -v systemctl >/dev/null && [[ "$SYSTEM" -eq 0 ]]; then
 fi
 
 move_cabin_login
+install_uninstaller
 
 mkdir -p "$CONFIG_DIR"
 printf '%s\n' "$ROOT" > "$CONFIG_DIR/source"

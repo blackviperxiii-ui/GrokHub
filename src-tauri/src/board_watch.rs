@@ -1,7 +1,8 @@
 //! Shell host for the board watcher. The loop polls only while the saved
 //! toggle is on (it defaults off) and this process holds the scheduler lease.
-//! A start writes a chat with the card's project attached. It does not
-//! approve anything.
+//! A start writes a chat with the card's project attached and queues one
+//! run of it on the Workboard, whose queue waits out Halt and runs one card
+//! at a time. It does not approve anything.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,7 +10,11 @@ use std::time::Duration;
 use nyx_agent::perm::ConfigGuard;
 use nyx_agent::{ContentPart, InputItem, Usage};
 use nyx_core::board_watch::{tick as tick_board_watch, StartOrder};
-use nyx_core::ProjectKind;
+use nyx_core::work_triage as wt;
+use nyx_core::{BoardStatus, KanbanColumn, ProjectKind};
+
+/// How soon a poll Halt held looks again.
+const HALT_RECHECK: Duration = Duration::from_secs(30);
 
 /// Background poll. Does nothing until a saved config turns the watcher on.
 pub fn start(config_dir: PathBuf) {
@@ -22,19 +27,32 @@ pub fn start(config_dir: PathBuf) {
 }
 
 fn tick_once(config_dir: &Path) -> Duration {
+    let now = nyx_core::now_ms();
+    // Under Halt no card is claimed.
+    if crate::automations::halt_holds(config_dir, now) {
+        return HALT_RECHECK;
+    }
     let _pin = nyx_agent::perm::ConfigGuard::set(config_dir);
     let registry = crate::board_watch_cmd::registry();
     let tick = tick_board_watch(
         config_dir,
         &registry,
-        nyx_core::now_ms(),
+        now,
         std::process::id(),
-        &mut |order| start_code_session(config_dir, order),
+        &mut |order| {
+            // A Halt during the poll: the watcher releases the card.
+            if crate::automations::halt_holds(config_dir, nyx_core::now_ms()) {
+                return Err("Stopped by Halt.".into());
+            }
+            start_code_session(config_dir, order)
+        },
     );
     nyx_core::board_watch_wait(&tick)
 }
 
-/// Opens a chat bound to the card's project. Ask only: no approval is granted.
+/// Opens a chat bound to the card's project and queues one run in it. A card
+/// already queued, running or finished is left as it is. No approval is
+/// granted.
 pub fn start_code_session(config_dir: &Path, order: &StartOrder) -> Result<String, String> {
     if order.grants_approval() || !matches!(order.permission, nyx_core::StartPermission::Ask) {
         return Err("board watcher never auto-approves".into());
@@ -48,6 +66,15 @@ pub fn start_code_session(config_dir: &Path, order: &StartOrder) -> Result<Strin
         return Err(format!("project {} has no folder", order.project_id));
     }
     let id = session_id(&order.card_key);
+    let board = crate::workboard::path(config_dir);
+    let queued = |cards: &[nyx_core::BoardCard]| {
+        cards
+            .iter()
+            .any(|c| c.thread_id.as_deref() == Some(id.as_str()))
+    };
+    if queued(&nyx_core::work_file::read_board(&board)?) {
+        return Ok(id);
+    }
     let _config = ConfigGuard::set(config_dir);
     nyx_agent::record_turn(
         &id,
@@ -63,6 +90,27 @@ pub fn start_code_session(config_dir: &Path, order: &StartOrder) -> Result<Strin
     )?;
     nyx_agent::rename_session(&id, &order.title)?;
     crate::projects::chat::attach(config_dir, &id, Path::new(&project.path))?;
+    let title = match order.title.trim() {
+        "" => order.card_id.as_str(),
+        title => title,
+    };
+    let mut card = nyx_core::BoardCard::new(title, &order.url, "");
+    card.notes = format!(
+        "This is card {} on the project's linked board: {}\nRead the card's full text first (the board_cards tool with with_body, or its link), then do the work it asks for in this project.",
+        order.card_id, order.url
+    );
+    card.status = BoardStatus::Todo;
+    card.thread_id = Some(id.clone());
+    crate::workboard::change(config_dir, |cards| {
+        if queued(cards) {
+            return Ok(());
+        }
+        card.rank = wt::end_rank(cards, KanbanColumn::Todo);
+        let card_id = card.id.clone();
+        cards.push(card);
+        wt::queue_card(cards, &card_id, nyx_core::now_ms())?;
+        Ok(())
+    })?;
     Ok(id)
 }
 
@@ -183,6 +231,87 @@ mod tests {
             .collect();
         ids.sort();
         assert_eq!(ids, vec![first, second]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_claimed_card_runs_once_from_the_queue() {
+        use crate::card_chat::{Look, Queue};
+        use nyx_core::work_triage::QueueGate;
+        let d = dir("queue");
+        save_project(&d);
+        let order = StartOrder::new(
+            &ProjectBoard::notion("proj-1", "collection://board", "Code"),
+            &mine_card(),
+        );
+        let id = start_code_session(&d, &order).unwrap();
+        assert_eq!(start_code_session(&d, &order).unwrap(), id);
+        let board = || nyx_core::work_file::read_board(&crate::workboard::path(&d)).unwrap();
+        assert_eq!(board().len(), 1);
+        assert_eq!(crate::history::load(&d, &id, 20).unwrap().lines.len(), 1);
+
+        let now = nyx_core::now_ms();
+        let mut queue = Queue::default();
+        let mut look = |at: u64, halted: bool| {
+            queue.tick(
+                &d,
+                Look {
+                    now: at,
+                    gate: QueueGate {
+                        halted,
+                        ..Default::default()
+                    },
+                    ready: &|| true,
+                    new_chat: &|| "shell-other".to_string(),
+                    mode: nyx_core::wire::PermissionMode::Auto,
+                },
+            )
+        };
+        assert!(look(now, true).is_none());
+        assert!(look(now + 10_000, true).is_none());
+        assert!(look(now + 11_000, false).is_none());
+        let start = look(now + 20_000, false).expect("the queued card starts");
+        assert_eq!(start.chat, id);
+        assert!(
+            start
+                .message
+                .starts_with("Work on this workboard card: Mine card\n"),
+            "{}",
+            start.message
+        );
+        assert!(start.message.contains("https://example.com/card-mine"));
+
+        assert!(crate::card_chat::turn_ended(
+            &d,
+            &id,
+            &Ok("end_turn".into())
+        ));
+        assert_eq!(board()[0].status, nyx_core::BoardStatus::Done);
+        start_code_session(&d, &order).unwrap();
+        assert_eq!(board().len(), 1);
+        assert!(look(now + 30_000, false).is_none());
+        assert!(look(now + 40_000, false).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn halt_holds_the_poll() {
+        use nyx_core::board_watch::{activities, set_enabled, upsert_project};
+        let d = dir("halt");
+        let mut board = ProjectBoard::notion("proj-1", "collection://board", "Code");
+        board.provider = "no-such-provider".into();
+        upsert_project(&d, board).unwrap();
+        set_enabled(&d, true).unwrap();
+        let stamp = d.join(nyx_core::desktop_mcp::HALT_STAMP_FILE);
+        std::fs::write(&stamp, nyx_core::now_ms().to_string()).unwrap();
+        assert_eq!(tick_once(&d), HALT_RECHECK);
+        assert!(activities(&d).is_empty());
+
+        std::fs::remove_file(&stamp).unwrap();
+        tick_once(&d);
+        assert!(activities(&d)
+            .iter()
+            .any(|a| a.detail == "no board provider no-such-provider"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

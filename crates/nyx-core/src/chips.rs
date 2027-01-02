@@ -26,6 +26,8 @@ pub const TRANSITION_PRUNE_MIN: f32 = 0.01;
 pub const TRANSITION_LAPLACE_ALPHA: f32 = 1.0;
 const CHIP_SCAN_CAP: usize = 4096;
 const MAX_HITS: usize = 80;
+/// Muted chips kept beside [`MAX_HITS`], newest first.
+const MAX_MUTED_HITS: usize = 400;
 const MAX_TRANSITIONS: usize = 12;
 /// Hex chars kept from the sha256 of a normalized value (`kind:v1:{hex}`).
 const VALUE_KEY_HASH_HEX: usize = 16;
@@ -451,6 +453,14 @@ pub struct ChipMemory {
     /// 400-row event log). See [`crate::chip_rank::SlotExam`].
     #[serde(default, skip_serializing_if = "crate::chip_rank::SlotExam::is_empty")]
     pub slot_exam: crate::chip_rank::SlotExam,
+    /// This install's own number in each row's seed; 0 until the first row.
+    /// See [`crate::chip_health::daily_seed`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seed_salt: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// A chip the person wrote in Settings → Behavior.
@@ -506,6 +516,7 @@ impl Default for ChipMemory {
             snoozed: BTreeMap::new(),
             custom: Vec::new(),
             slot_exam: crate::chip_rank::SlotExam::default(),
+            seed_salt: 0,
         }
     }
 }
@@ -730,7 +741,23 @@ pub fn empty_chip_memory() -> ChipMemory {
     ChipMemory::default()
 }
 
+/// The ids of a learned hit's copies: `pred-tod-learn-<key>` and
+/// `pred-tx-<key>`.
+const COPY_PREFIXES: [&str; 2] = ["pred-tod-learn-", "pred-tx-"];
+
+/// The key of the hit `chip` is a learned copy of.
+fn copied_key(chip: &QuickChip) -> Option<&str> {
+    COPY_PREFIXES
+        .iter()
+        .find_map(|p| chip.id.strip_prefix(p))
+        .filter(|key| key.starts_with("id:"))
+}
+
 pub fn chip_memory_key(chip: &QuickChip) -> String {
+    // A copy's taps and mutes are the original's.
+    if let Some(key) = copied_key(chip) {
+        return key.to_string();
+    }
     // A reply's chips reuse `reply-0..2` for every reply, and older model
     // chips put their label in the id (`llm-0-Fix the blen`): key by value.
     if chip.id.starts_with("learn-")
@@ -1493,6 +1520,16 @@ pub fn top_intent_label(intents: &BTreeMap<PredictedIntent, f32>) -> Option<&'st
     })
 }
 
+/// Id prefix of a chip the person wrote in Settings.
+const CUSTOM_PREFIX: &str = "custom:";
+
+/// Whether `chip` is a custom chip the person pinned.
+pub(crate) fn user_pinned(memory: &ChipMemory, chip: &QuickChip) -> bool {
+    chip.id
+        .strip_prefix(CUSTOM_PREFIX)
+        .is_some_and(|id| memory.custom.iter().any(|c| c.pinned && c.id == id))
+}
+
 /// Custom chips the person wrote in Settings, as pool candidates.
 pub fn custom_chips_from_memory(memory: &ChipMemory) -> Vec<QuickChip> {
     memory
@@ -1501,7 +1538,7 @@ pub fn custom_chips_from_memory(memory: &ChipMemory) -> Vec<QuickChip> {
         .filter(|c| !c.label.trim().is_empty() && !c.value.trim().is_empty())
         .map(|c| {
             chip(
-                &format!("custom:{}", c.id),
+                &format!("{CUSTOM_PREFIX}{}", c.id),
                 c.label.trim(),
                 c.value.trim(),
                 ChipKind::Chat,
@@ -2099,7 +2136,7 @@ fn draft_prediction_chips(draft_raw: &str) -> Vec<QuickChip> {
     if draft.len() >= 8 && draft.len() <= 60 && out.len() < 2 {
         out.push(chip(
             "pred-expand-draft",
-            "Expand & send",
+            "Expand this",
             &format!("{draft}. Be concrete and complete the goal. Use your tools if you need machine data."),
             ChipKind::Chat,
             100.0,
@@ -2201,9 +2238,35 @@ fn upsert_hit(
         let sb = b.uses * 2 + b.typed_uses;
         sb.cmp(&sa)
     });
-    memory.hits.truncate(MAX_HITS);
+    trim_hits(&mut memory.hits);
     memory.total_events = memory.total_events.saturating_add(1);
     memory.updated_at = now_ms;
+}
+
+/// Keep the [`MAX_HITS`] most used hits. Muted ones have a budget of their
+/// own: most were never used, so taps would push them out first.
+fn trim_hits(hits: &mut Vec<ChipHit>) {
+    let mut muted: Vec<u64> = hits
+        .iter()
+        .filter(|h| h.dismisses > 0)
+        .map(|h| h.last_dismissed_at)
+        .collect();
+    let oldest_kept = if muted.len() > MAX_MUTED_HITS {
+        muted.sort_unstable_by(|a, b| b.cmp(a));
+        muted[MAX_MUTED_HITS - 1]
+    } else {
+        0
+    };
+    let (mut used, mut kept_muted) = (0, 0);
+    hits.retain(|h| {
+        if h.dismisses > 0 {
+            kept_muted += usize::from(h.last_dismissed_at >= oldest_kept);
+            h.last_dismissed_at >= oldest_kept && kept_muted <= MAX_MUTED_HITS
+        } else {
+            used += 1;
+            used <= MAX_HITS
+        }
+    });
 }
 
 fn record_transition(memory: &mut ChipMemory, from: Option<String>, to: String, now_ms: u64) {
@@ -2323,6 +2386,19 @@ fn stored_text(chip: &QuickChip) -> (&str, &str) {
     }
 }
 
+/// [`stored_text`], except that a learned copy keeps the text its original
+/// hit holds.
+fn kept_text(memory: &ChipMemory, chip: &QuickChip, key: &str) -> (String, String) {
+    let original = copied_key(chip).and_then(|_| memory.hits.iter().find(|h| h.key == key));
+    match original {
+        Some(h) => (h.label.clone(), h.value.clone()),
+        None => {
+            let (label, value) = stored_text(chip);
+            (label.to_string(), value.to_string())
+        }
+    }
+}
+
 pub fn remember_chip_click(
     memory: &mut ChipMemory,
     chip: &QuickChip,
@@ -2332,12 +2408,12 @@ pub fn remember_chip_click(
 ) {
     let key = chip_memory_key(chip);
     let from = memory.last_chip_key.clone();
-    let (label, value) = stored_text(chip);
+    let (label, value) = kept_text(memory, chip, &key);
     upsert_hit(
         memory,
         key.clone(),
-        label,
-        value,
+        &label,
+        &value,
         chip.kind,
         1,
         0,
@@ -2364,9 +2440,9 @@ pub fn chip_dismissed_for_good(memory: &ChipMemory, chip: &QuickChip) -> bool {
 /// snoozes it ([`crate::chip_store::snooze_chip`]).
 pub fn remember_chip_dismiss(memory: &mut ChipMemory, chip: &QuickChip, now_ms: u64, hour: u8) {
     let key = chip_memory_key(chip);
-    let (label, value) = stored_text(chip);
+    let (label, value) = kept_text(memory, chip, &key);
     upsert_hit(
-        memory, key, label, value, chip.kind, 0, 0, 1, None, now_ms, hour,
+        memory, key, &label, &value, chip.kind, 0, 0, 1, None, now_ms, hour,
     );
 }
 
@@ -2778,6 +2854,26 @@ fn learned_hit_earned(h: &ChipHit) -> bool {
     h.picks > 0 || h.typed_uses >= TYPED_HABIT_MIN
 }
 
+/// Chips only their own source offers: the person's custom chips, the last
+/// project, due habits, and what only fits a chat under way. A learned copy
+/// would outlive the source.
+const SOURCE_BOUND_CHIP_IDS: &[&str] = &[
+    CUSTOM_PREFIX,
+    "home-continue",
+    crate::learn::habit::CHIP_PREFIX,
+    "mid-",
+    "err-",
+    "tools-",
+    "long-",
+    "ctx-",
+    "idea-",
+];
+
+fn source_bound(key: &str) -> bool {
+    key.strip_prefix("id:")
+        .is_some_and(|id| SOURCE_BOUND_CHIP_IDS.iter().any(|p| id.starts_with(p)))
+}
+
 fn learned_chips_from_memory(memory: &ChipMemory, now_ms: u64) -> Vec<QuickChip> {
     let mut out: Vec<QuickChip> = memory
         .hits
@@ -2786,6 +2882,7 @@ fn learned_chips_from_memory(memory: &ChipMemory, now_ms: u64) -> Vec<QuickChip>
         .filter(|h| matches!(h.kind, ChipKind::Chat | ChipKind::Shell))
         .filter(|h| h.dismisses == 0)
         .filter(|h| learned_hit_earned(h))
+        .filter(|h| !source_bound(&h.key))
         .filter(|h| !retired_host_copy(&h.key, &h.label, &h.value))
         .map(|h| {
             let age_days = now_ms.saturating_sub(h.last_used_at) as f32 / 86_400_000.0;
@@ -2794,7 +2891,7 @@ fn learned_chips_from_memory(memory: &ChipMemory, now_ms: u64) -> Vec<QuickChip>
                 + (15.0 - age_days * 2.0).max(0.0)
                 + if h.typed_uses > 0 { 5.0 } else { 0.0 };
             chip(
-                &format!("learn-{}", h.key.chars().take(40).collect::<String>()),
+                &format!("learn-{}", h.key),
                 &h.label,
                 &h.value,
                 h.kind,
@@ -3329,8 +3426,15 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
     if pace == CabinPace::Guide {
         // A feature offer is about what the PC is doing now, so it shows
         // even while the first-run guide holds the row.
-        let mut chips: Vec<QuickChip> = input.extra.to_vec();
+        // The person's pinned chips lead here too; their other custom chips
+        // join after the guide's three, to compete for a slot.
+        let (mut chips, custom): (Vec<QuickChip>, Vec<QuickChip>) =
+            custom_chips_from_memory(input.memory)
+                .into_iter()
+                .partition(|c| user_pinned(input.memory, c));
+        chips.extend(input.extra.iter().cloned());
         chips.extend(guide_chips(input.ai_ready));
+        chips.extend(custom);
         chips.retain(|c| {
             let id = c.id.to_ascii_lowercase();
             let val = c.value.trim().to_ascii_lowercase();
@@ -3343,7 +3447,11 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
                 && !(input.signals.gaming && waits_while_gaming(c))
                 && (input.can_show)(c)
         });
+        let (mut chips, custom): (Vec<QuickChip>, Vec<QuickChip>) = chips
+            .into_iter()
+            .partition(|c| !c.id.starts_with(CUSTOM_PREFIX) || user_pinned(input.memory, c));
         chips.truncate(3);
+        chips.extend(custom.into_iter().take(max.saturating_sub(chips.len())));
         if let Some(first) = chips.first_mut() {
             first.primary = true;
         }
@@ -3410,7 +3518,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
                 .weights
                 .keys()
                 .map(|key| (key, row.decayed_weight(key, input.now_ms)))
-                .filter(|(_, w)| *w >= 1.0)
+                .filter(|(key, w)| *w >= 1.0 && !source_bound(key))
                 .collect();
             ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
             for (key, w) in ranked.into_iter().take(4) {
@@ -3420,7 +3528,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
                     }
                     let count = w.round() as u32;
                     chips.push(chip(
-                        &format!("pred-tx-{}", key.chars().take(24).collect::<String>()),
+                        &format!("pred-tx-{key}"),
                         &hit.label,
                         &hit.value,
                         hit.kind,
@@ -3635,6 +3743,8 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         }
     }
 
+    // A pinned chip wins over another chip with the same text.
+    chips.sort_by_key(|c| !user_pinned(input.memory, c));
     chips = uniq_by_value(chips);
     chips.sort_by(|a, b| {
         b.score
@@ -3648,6 +3758,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
             .filter(|c| {
                 let hay = format!("{} {} {}", c.label, c.value, c.hint).to_ascii_lowercase();
                 c.score >= 85.0
+                    || user_pinned(input.memory, c)
                     || c.id.starts_with("pred-")
                     || hay.contains(&draft)
                     || draft
@@ -3669,6 +3780,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
             let id = c.id.as_str();
             id == "ctx-connect"
                 || id.starts_with("home-")
+                || id.starts_with(CUSTOM_PREFIX)
                 || id.starts_with(SEED_PREFIX)
                 || id.starts_with("pred-tod")
                 || id.starts_with("pred-tx")
@@ -3687,7 +3799,14 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
     habits.truncate(crate::learn::habit::CHIPS_MAX);
     let max = max.saturating_sub(habits.len());
 
-    let mut picked = vec![];
+    // So do the chips the person pinned, as many as a row holds.
+    let mut picked: Vec<QuickChip> = chips
+        .iter()
+        .filter(|c| user_pinned(input.memory, c))
+        .take(max.min(crate::chip_rank::CHIP_ROW_MAX))
+        .cloned()
+        .collect();
+    let reserved = picked.len();
     let mut kind_count: BTreeMap<u8, usize> = BTreeMap::new();
     let kind_id = |k: ChipKind| match k {
         ChipKind::Chat => 0,
@@ -3697,6 +3816,9 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
     for c in &chips {
         if picked.len() >= max {
             break;
+        }
+        if picked[..reserved].iter().any(|p| p.id == c.id) {
+            continue;
         }
         let n = *kind_count.get(&kind_id(c.kind)).unwrap_or(&0);
         if c.kind == ChipKind::Shell && n >= 1 && max <= 5 {
@@ -3723,6 +3845,9 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         }
     }
     picked.truncate(max);
+    if reserved > 0 {
+        picked.sort_by(|a, b| b.score.total_cmp(&a.score));
+    }
     picked.append(&mut habits);
     if let Some(first) = picked.first_mut() {
         first.primary = true;
@@ -6565,5 +6690,247 @@ mod tests {
         assert_eq!(after.ranker, crate::chip_rank::ChipRanker::default());
         assert_eq!(after.hits[0].dismisses, 1, "explicit dismissal preserved");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn standup(pinned: bool) -> UserChip {
+        UserChip {
+            id: "c1".into(),
+            label: "Standup".into(),
+            value: "Write my standup notes for today.".into(),
+            pinned,
+        }
+    }
+
+    fn wide_row(chat: &[(String, String)], mem: &ChipMemory, project: &str) -> Vec<QuickChip> {
+        let mut i = input(chat, "", mem, &[], &[]);
+        i.skill_count = 1;
+        i.last_project = project;
+        i.max = CHIP_HARD_MAX;
+        build_quick_chips(i)
+    }
+
+    #[test]
+    fn a_pinned_custom_chip_is_in_the_pool_at_every_pace() {
+        let mut mem = ChipMemory::default();
+        set_custom_chips(&mut mem, vec![standup(true)]);
+        for (skills, pace) in [
+            (0, CabinPace::Guide),
+            (1, CabinPace::With),
+            (2, CabinPace::Quiet),
+        ] {
+            let mut i = input(&[], "", &mem, &[], &[]);
+            i.skill_count = skills;
+            assert_eq!(cabin_pace(&i), pace);
+            let row = build_quick_chips(i);
+            assert!(
+                ids(&row).contains(&"custom:c1"),
+                "{skills}: {:?}",
+                ids(&row)
+            );
+        }
+        // Eight stronger offers don't push it out of the pool.
+        let extra: Vec<QuickChip> = (0..8)
+            .map(|n| {
+                let text = format!("Offer number {n}");
+                chip(
+                    &format!("focus:{n}"),
+                    &text,
+                    &text,
+                    ChipKind::Chat,
+                    500.0,
+                    "",
+                )
+            })
+            .collect();
+        for skills in [0, 1] {
+            let mut i = input(&[], "", &mem, &[], &[]);
+            i.extra = &extra;
+            i.skill_count = skills;
+            i.max = CHIP_HARD_MAX;
+            let row = build_quick_chips(i);
+            assert!(
+                ids(&row).contains(&"custom:c1"),
+                "{skills}: {:?}",
+                ids(&row)
+            );
+        }
+    }
+
+    #[test]
+    fn a_removed_custom_chip_stays_gone_after_a_tap() {
+        let mut mem = ChipMemory::default();
+        set_custom_chips(&mut mem, vec![standup(true)]);
+        let other = chip(
+            "empty-brief",
+            "Brief",
+            "Give me a brief.",
+            ChipKind::Chat,
+            50.0,
+            "",
+        );
+        remember_chip_click(&mut mem, &other, None, 1_000, 21);
+        let mine = custom_chips_from_memory(&mem).remove(0);
+        remember_chip_click(&mut mem, &mine, None, 2_000, 21);
+        assert!(ids(&wide_row(&[], &mem, "")).contains(&"custom:c1"));
+        // Twice after the other chip, so the next-step guess would offer it too.
+        remember_chip_click(&mut mem, &other, None, 3_000, 21);
+        remember_chip_click(&mut mem, &mine, None, 4_000, 21);
+        remember_chip_click(&mut mem, &other, None, 5_000, 21);
+        set_custom_chips(&mut mem, vec![]);
+        let row = wide_row(&[], &mem, "");
+        assert!(row.iter().all(|c| c.value != mine.value), "{:?}", ids(&row));
+    }
+
+    #[test]
+    fn only_the_current_project_is_offered_after_a_switch() {
+        let mut mem = ChipMemory::default();
+        let other = chip(
+            "empty-brief",
+            "Brief",
+            "Give me a brief.",
+            ChipKind::Chat,
+            50.0,
+            "",
+        );
+        remember_chip_click(&mut mem, &other, None, 1_000, 21);
+        let alpha = wide_row(&[], &mem, "alpha")
+            .into_iter()
+            .find(|c| c.id == "home-continue")
+            .unwrap();
+        assert_eq!(alpha.label, "Continue alpha");
+        for at in [2_000, 3_000] {
+            remember_chip_click(&mut mem, &alpha, None, at, 21);
+            remember_chip_click(&mut mem, &other, None, at + 1, 21);
+        }
+        let chat = [msg("user", "run the tests"), msg("assistant", "Done.")];
+        for chat in [&[][..], &chat[..]] {
+            let row = wide_row(chat, &mem, "beta");
+            assert!(
+                row.iter().all(|c| !c.value.contains("alpha")),
+                "{:?}",
+                ids(&row)
+            );
+        }
+        let row = wide_row(&[], &mem, "beta");
+        let projects: Vec<_> = row
+            .iter()
+            .filter(|c| c.label.starts_with("Continue"))
+            .map(|c| c.label.as_str())
+            .collect();
+        assert_eq!(projects, ["Continue beta"]);
+    }
+
+    #[test]
+    fn mid_chat_and_habit_chips_are_not_replayed_on_an_empty_chat() {
+        let mut mem = ChipMemory::default();
+        for id in [
+            "mid-continue",
+            "err-retry",
+            "tools-sum",
+            "long-sum",
+            "ctx-decide",
+            "habit-morning-tidy",
+        ] {
+            let text = format!("Do the {id} thing");
+            let c = chip(id, &text, &text, ChipKind::Chat, 50.0, "");
+            remember_chip_click(&mut mem, &c, None, 1_000, 21);
+        }
+        let row = wide_row(&[], &mem, "");
+        assert!(
+            row.iter().all(|c| !c.value.ends_with(" thing")),
+            "{:?}",
+            ids(&row)
+        );
+    }
+
+    #[test]
+    fn a_tap_on_a_learned_copy_counts_for_the_original() {
+        let mut mem = ChipMemory::default();
+        let brief = chip(
+            "empty-brief",
+            "Cabin brief",
+            "Give me a short cabin brief.",
+            ChipKind::Chat,
+            64.0,
+            "",
+        );
+        let chat = [msg("user", "run the tests"), msg("assistant", "Done.")];
+        remember_chip_click(&mut mem, &brief, None, 1_000, 21);
+        let copy = wide_row(&chat, &mem, "")
+            .into_iter()
+            .find(|c| c.value == brief.value)
+            .unwrap();
+        assert_eq!(copy.id, "pred-tod-learn-id:empty-brief");
+        remember_chip_click(&mut mem, &copy, None, 2_000, 21);
+        let hits: Vec<_> = mem
+            .hits
+            .iter()
+            .map(|h| (h.key.as_str(), h.uses, h.value.as_str()))
+            .collect();
+        assert_eq!(
+            hits,
+            [("id:empty-brief", 2, "Give me a short cabin brief.")]
+        );
+        // The next-step copy of a page counts for its original too.
+        let page = chip(
+            "empty-history",
+            "History",
+            "__nav:history",
+            ChipKind::Nav,
+            50.0,
+            "",
+        );
+        for at in [3_000, 4_000] {
+            remember_chip_click(&mut mem, &page, None, at, 21);
+            remember_chip_click(&mut mem, &brief, None, at + 1, 21);
+        }
+        let copy = wide_row(&chat, &mem, "")
+            .into_iter()
+            .find(|c| c.value == page.value)
+            .unwrap();
+        assert_eq!(copy.id, "pred-tx-id:empty-history");
+        remember_chip_click(&mut mem, &copy, None, 5_000, 21);
+        assert_eq!(mem.hits.len(), 2);
+        assert_eq!(mem.last_chip_key.as_deref(), Some("id:empty-history"));
+    }
+
+    #[test]
+    fn a_mute_survives_a_hundred_other_taps() {
+        let mut mem = ChipMemory::default();
+        let muted = chip(
+            "seed-x",
+            "Mute me",
+            "Never offer this.",
+            ChipKind::Chat,
+            5.0,
+            "",
+        );
+        remember_chip_dismiss(&mut mem, &muted, 1_000, 9);
+        for n in 0..100 {
+            let text = format!("Suggestion {n}");
+            let c = chip(&format!("other-{n}"), &text, &text, ChipKind::Chat, 5.0, "");
+            remember_chip_click(&mut mem, &c, None, 2_000 + n, 9);
+        }
+        assert!(chip_dismissed_for_good(&mem, &muted));
+        assert_eq!(mem.hits.iter().filter(|h| h.dismisses == 0).count(), 80);
+        // A mute made when the list is full holds too.
+        let late = chip(
+            "seed-y",
+            "Mute this",
+            "Nor this one.",
+            ChipKind::Chat,
+            5.0,
+            "",
+        );
+        remember_chip_dismiss(&mut mem, &late, 9_000, 9);
+        assert!(chip_dismissed_for_good(&mem, &late));
+    }
+
+    #[test]
+    fn the_draft_expansion_chip_offers_to_expand_only() {
+        let row = draft_prediction_chips("plan a trip");
+        assert_eq!(ids(&row), ["pred-expand-draft"]);
+        assert_eq!(row[0].label, "Expand this");
+        assert!(row[0].value.starts_with("plan a trip. "));
     }
 }
