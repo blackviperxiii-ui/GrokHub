@@ -287,17 +287,15 @@ fn the_commit_made_here_is_pushed_by_its_id_with_no_confirm() {
 }
 
 #[test]
-fn a_session_with_no_commit_made_here_pushes_nothing() {
+fn a_commit_made_by_hand_waits_for_a_settled_project() {
     let fx = fixture("none");
-    // The agent's own commit is not one made from the Tasks panel.
-    write(&fx, "src/a.txt", "one\n");
-    git(&fx.project, &["add", "src/a.txt"]);
-    git(&fx.project, &["commit", "-q", "-m", "agent"]);
-    let sha = head(&fx);
+    let sha = by_hand(&fx, "src/a.txt");
+    std::fs::write(fx.project.join(".git/BISECT_LOG"), "").unwrap();
     refused_with(
         &fx,
         &sha,
-        "Commit the change here first: only the commit made here is pushed.",
+        "The project is in the middle of a merge or rebase, or has unresolved conflicts. Finish \
+         or abort it first.",
     );
 }
 
@@ -314,21 +312,21 @@ fn a_commit_made_in_another_folder_is_not_pushed_from_this_one() {
 // -- gate 2: HEAD is the commit, on its branch --------------------------------
 
 #[test]
-fn a_commit_on_top_of_the_one_made_here_is_never_pushed() {
+fn a_commit_on_top_of_the_one_made_here_never_rides_its_push() {
     let fx = fixture("moved");
     let sha = committed(&fx);
-    write(&fx, "src/b.txt", "two\n");
-    git(&fx.project, &["add", "src/b.txt"]);
-    git(&fx.project, &["commit", "-q", "-m", "after"]);
-    refused_with(
-        &fx,
-        &sha,
-        "HEAD moved since the commit was made here; push from your terminal.",
+    let after = by_hand(&fx, "src/b.txt");
+    assert_eq!(plan_of(&fx, Action::Push).command, push_command(&after));
+    assert_eq!(
+        push(&fx, Some(&push_command(&sha))),
+        Err(ship::STALE.to_string())
     );
+    assert_eq!(on_origin(&fx, "work/one"), None);
+    assert!(!shipped(&fx).pushed);
 }
 
 #[test]
-fn a_same_tree_commit_with_another_parent_moved_onto_the_branch_is_refused() {
+fn a_same_tree_commit_with_another_parent_never_rides_the_push_shown() {
     // Attack B2: the tree id is the same, and HEAD carries a side history.
     let fx = fixture("b2");
     let sha = committed(&fx);
@@ -348,10 +346,9 @@ fn a_same_tree_commit_with_another_parent_moved_onto_the_branch_is_refused() {
         ],
     );
     git(&fx.project, &["update-ref", "refs/heads/work/one", &merge]);
-    refused_with(
-        &fx,
-        &sha,
-        "HEAD moved since the commit was made here; push from your terminal.",
+    assert_eq!(
+        push(&fx, Some(&push_command(&sha))),
+        Err(ship::STALE.to_string())
     );
     assert!(!origin_has(&fx, &side));
 }
@@ -584,37 +581,53 @@ fn a_program_set_in_the_repositorys_config_after_the_commit_never_runs() {
     assert_eq!(on_origin(&fx, "work/one"), None);
 }
 
-/// Trust m1: a `pushurl` set after the commit would send the push
-/// of "origin" to another repository, and `pushInsteadOf` would too.
+/// The host a push goes to is the one of the push address, so a host that
+/// is switched off stays off behind a GitHub fetch address.
 #[test]
-fn a_push_address_set_in_the_repositorys_config_after_the_commit_is_refused() {
+fn a_push_address_is_judged_by_its_own_host() {
     let fx = fixture("pushurl");
     let sha = committed(&fx);
     let other = fx.base.join("other.git");
     git(&fx.base, &["init", "-q", "--bare", "other.git"]);
     git(
         &fx.project,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/owner/my-app.git",
+        ],
+    );
+    git(
+        &fx.project,
         &["config", "remote.origin.pushurl", other.to_str().unwrap()],
     );
-    refused_with(
-        &fx,
-        &sha,
-        "This repository's own git config sets remote.origin.pushurl; push from your terminal.",
+    let github_only = CodeShip {
+        hosts: Hosts {
+            github: true,
+            other: false,
+        },
+        ..CodeShip::default()
+    };
+    let plan = plan(
+        &fx.cfg,
+        &fx.project,
+        &fx.session,
+        &github_only,
+        Action::Push,
     );
-    assert!(
-        !origin_has_in(&other, &sha),
-        "the other repository got the commit"
-    );
-    git(&fx.project, &["config", "--unset", "remote.origin.pushurl"]);
-    let key = format!("url.{}.pushInsteadOf", other.display());
-    git(&fx.project, &["config", &key, fx.origin.to_str().unwrap()]);
-    let plan = plan_of(&fx, Action::Push);
+    let why = "Pushing to this git host is off in Settings → Code.".to_string();
+    assert_eq!(plan.blocked, Some(why.clone()));
     assert_eq!(
-        plan.blocked,
-        Some(format!(
-            "This repository's own git config sets url.{}.pushinsteadof; push from your terminal.",
-            other.display()
-        ))
+        push_with(
+            &fx.cfg,
+            &fx.project,
+            &fx.session,
+            &github_only,
+            Action::Push,
+            Some(&push_command(&sha)),
+        ),
+        Err(why)
     );
     assert!(!origin_has_in(&other, &sha));
 }
@@ -836,4 +849,109 @@ fn a_project_chat_on_main_pushes_nothing_until_its_change_is_on_a_branch_then_pu
     assert_eq!(done.exit, 0, "{}", done.output);
     assert_eq!(on_origin(&fx, "work/one").as_deref(), Some(sha.as_str()));
     assert_eq!(on_origin(&fx, "main"), main_before);
+}
+
+fn by_hand(fx: &Fixture, file: &str) -> String {
+    write(fx, file, "by hand\n");
+    git(&fx.project, &["add", file]);
+    git(&fx.project, &["commit", "-q", "-m", "by hand"]);
+    head(fx)
+}
+
+#[test]
+fn a_commit_made_by_hand_is_pushed_through_the_guard() {
+    let fx = fixture("by-hand");
+    let sha = by_hand(&fx, "src/a.txt");
+    let pr_plan = || {
+        plan_with(
+            &fx.cfg,
+            &fx.project,
+            &fx.session,
+            &cfg(),
+            Action::Pr,
+            GITHUB_NO_PR,
+        )
+    };
+    let plan_now = plan_of(&fx, Action::Push);
+    assert_eq!(plan_now.blocked, None);
+    assert_eq!(plan_now.command, push_command(&sha));
+    assert_eq!(
+        pr_plan().blocked.as_deref(),
+        Some("Push the commit first: the pull request is opened for it.")
+    );
+    let guarded = CodeShip {
+        extra_protected: vec!["work/one".into()],
+        ..cfg()
+    };
+    let why = "work/one is protected in Settings → Code, so it isn't pushed.";
+    assert_eq!(
+        push_with(
+            &fx.cfg,
+            &fx.project,
+            &fx.session,
+            &guarded,
+            Action::Push,
+            Some(&plan_now.command)
+        ),
+        Err(why.to_string())
+    );
+    // An open blocker of this commit's review still holds it.
+    reviewed(&fx, 1);
+    refused_with(&fx, &sha, "The review found 1 blocker.");
+    reviewed(&fx, 0);
+
+    let done = push(&fx, Some(&plan_now.command)).unwrap();
+    assert_eq!(done.exit, 0, "{}", done.output);
+    assert_eq!(on_origin(&fx, "work/one").as_deref(), Some(sha.as_str()));
+    let pr = pr_plan();
+    assert_eq!(pr.blocked, None);
+    assert_eq!(
+        pr.command,
+        "gh pr create --base beta --head work/one --fill"
+    );
+}
+
+#[test]
+fn a_commit_made_by_hand_after_one_made_here_is_pushed_by_its_own_id() {
+    let fx = fixture("after");
+    let first = committed(&fx);
+    let sha = by_hand(&fx, "src/b.txt");
+    assert_eq!(
+        push(&fx, Some(&push_command(&first))),
+        Err("The branch changed since the command was shown. Check it and try again.".to_string())
+    );
+    assert_eq!(on_origin(&fx, "work/one"), None);
+    let done = push(&fx, Some(&push_command(&sha))).unwrap();
+    assert_eq!(done.exit, 0, "{}", done.output);
+    assert_eq!(on_origin(&fx, "work/one").as_deref(), Some(sha.as_str()));
+}
+
+#[test]
+fn a_push_goes_where_the_repositorys_push_address_says() {
+    let fx = fixture("push-address");
+    let sha = committed(&fx);
+    let other = fx.base.join("other.git");
+    git(&fx.base, &["init", "-q", "--bare", "other.git"]);
+    git(
+        &fx.project,
+        &["config", "remote.origin.pushurl", other.to_str().unwrap()],
+    );
+    git(&fx.project, &["config", "core.sshCommand", "ssh -i key"]);
+    let done = push(&fx, Some(&push_command(&sha))).unwrap();
+    assert_eq!(done.exit, 0, "{}", done.output);
+    assert_eq!(git(&other, &["rev-parse", "refs/heads/work/one"]), sha);
+    assert_eq!(on_origin(&fx, "work/one"), None);
+    let pr = plan_with(
+        &fx.cfg,
+        &fx.project,
+        &fx.session,
+        &cfg(),
+        Action::Pr,
+        GITHUB_NO_PR,
+    );
+    assert_eq!(pr.blocked, None);
+    assert_eq!(
+        crate::ship::origin_branch(&fx.project, "work/one"),
+        Ok(Some(sha))
+    );
 }

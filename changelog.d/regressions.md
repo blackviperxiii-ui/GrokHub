@@ -1,0 +1,3 @@
+- Pulse: local model suggestions now read Hugging Face's model list, so cards for new releases appear.
+- Evals: the offline technique comparison gives the same result whether or not build123d or ComfyUI is installed.
+- Automations: a background run renewing its turn no longer overwrites the open app taking over at the same moment.

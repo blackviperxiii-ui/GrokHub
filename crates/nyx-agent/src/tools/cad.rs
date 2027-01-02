@@ -13,6 +13,7 @@
 //! - `cad_repair_export`: run the mandatory repair gate and build-volume check
 //!   on an existing mesh and export a verified watertight `.3mf`.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -237,10 +238,33 @@ fn remember_brep(launch: &WorkerLaunch, caps: &CadCapabilities) {
     support(|s| s.brep = Some((launch.program.clone(), caps.available)));
 }
 
+thread_local! {
+    static HOST_HIDDEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While held, tool lists on this thread offer no optional CAD backend, so
+/// an offline eval measures the same tools on every computer.
+pub(crate) struct HideHostBackends(bool);
+
+impl HideHostBackends {
+    pub(crate) fn enter() -> Self {
+        Self(HOST_HIDDEN.replace(true))
+    }
+}
+
+impl Drop for HideHostBackends {
+    fn drop(&mut self) {
+        HOST_HIDDEN.set(self.0);
+    }
+}
+
 /// Whether the mesh worker here reports `build123d`. The worker the app
 /// downloads ships without it, so only one the person provides is started
 /// to ask.
 fn brep_offered() -> bool {
+    if HOST_HIDDEN.get() {
+        return false;
+    }
     let config = crate::perm::app_config_dir();
     let launch = find_worker_launch(&config, Path::new("")).or_else(|| {
         if cfg!(test) {
@@ -288,6 +312,9 @@ fn ask_gen3d(url: &str, timeout: Duration) -> Vec<&'static Gen3dModel> {
 
 /// The ComfyUI server tool lists look at, and the models it can run.
 fn gen3d_offered() -> (String, Vec<&'static Gen3dModel>) {
+    if HOST_HIDDEN.get() {
+        return (DEFAULT_COMFYUI_URL.to_string(), Vec::new());
+    }
     #[cfg(test)]
     let Some(default) = FORCED_COMFY.with(|slot| slot.borrow().clone()) else {
         return (DEFAULT_COMFYUI_URL.to_string(), Vec::new());

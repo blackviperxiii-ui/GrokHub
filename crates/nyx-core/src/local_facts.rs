@@ -10,6 +10,8 @@ use serde::Deserialize;
 
 use crate::local_setup::Budgets;
 
+pub mod routing;
+
 /// A row's licence, as its two publishers state it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct LicenseRecord {
@@ -139,7 +141,8 @@ impl EngineIssue {
 }
 
 /// How well a model's tool calls work on an engine build, worst first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolStanding {
     /// Kept off coding tool turns.
     Held,

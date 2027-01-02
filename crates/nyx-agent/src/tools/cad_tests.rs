@@ -728,3 +728,23 @@ fn build123d_is_offered_only_when_the_worker_has_it() {
     assert!(properties().get("output_step").is_some());
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn the_offline_eval_measures_the_same_tools_on_every_computer() {
+    let mut tasks = crate::load_tasks().unwrap();
+    tasks.truncate(1);
+    let measured = || -> Vec<u64> {
+        let report = crate::run_technique_matrix(crate::DEFAULT_MODEL, &tasks).unwrap();
+        report.arms.iter().map(|a| a.metrics.schema_bytes).collect()
+    };
+    let bare = measured();
+    assert!(bare.iter().all(|&bytes| bytes > 0), "{bare:?}");
+
+    let _worker = measuring_worker("brep");
+    let _comfy = super::ForceComfy::set(&spawn_fake_comfyui(ALL_NODES));
+    assert_eq!(measured(), bare);
+
+    // Outside the eval the same backends are offered.
+    assert!(super::brep_offered());
+    assert!(super::gen3d_available());
+}
