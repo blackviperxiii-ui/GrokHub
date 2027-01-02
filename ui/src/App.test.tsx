@@ -1205,6 +1205,19 @@ describe("App", () => {
       expect(screen.queryByText(HALT_DONE)).toBeNull();
     });
 
+    it("stays on a computer without desktop control", async () => {
+      api.getCapabilities.mockResolvedValue({ ...DESKTOP, desktopControl: false, desktopApp: true });
+      api.haltDesktop.mockResolvedValue(["shell-1"]);
+      render(<App />);
+      await waitFor(() => expect(chatHandlers.length).toBe(1));
+      act(() => chatHandlers[0]({ conversationId: "shell-1", event: { kind: "text", text: "Typing" } }));
+
+      await userEvent.click(await screen.findByRole("button", { name: "Halt" }));
+      expect(api.haltDesktop).toHaveBeenCalledTimes(1);
+      await userEvent.click(screen.getByRole("button", { name: "Command" }));
+      expect(await screen.findByRole("option", { name: "Halt" })).toBeInTheDocument();
+    });
+
     it("shows whenever desktop control is on", async () => {
       api.getCapabilities.mockResolvedValue(DESKTOP);
       api.getSettings.mockResolvedValue({ theme: "light", desktopControl: true });

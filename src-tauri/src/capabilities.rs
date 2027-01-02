@@ -9,6 +9,9 @@ use serde::Serialize;
 pub struct Capabilities {
     /// Settings → Let Grok control the desktop (computer-use).
     pub desktop_control: bool,
+    /// The app runs on a computer: Halt and the browser setting stay even
+    /// where desktop control can't run.
+    pub desktop_app: bool,
     /// The Pulse page, which reads the desktop indexers.
     pub pulse: bool,
     /// Settings → Local AI (on-device models).
@@ -51,8 +54,9 @@ pub struct Capabilities {
 }
 
 /// The report for an OS name as `std::env::consts::OS` spells it. Linux,
-/// Windows and macOS get everything; phones get chat, memory, automations,
-/// connectors and voice; any other OS gets no voice either.
+/// Windows and macOS get everything (macOS has no desktop backend of its
+/// own); phones get chat, memory, automations, connectors and voice; any
+/// other OS gets no voice either.
 pub fn for_os(os: &str) -> Capabilities {
     for_env(os, false)
 }
@@ -63,7 +67,8 @@ pub fn for_env(os: &str, wayland: bool) -> Capabilities {
     let desktop = matches!(os, "linux" | "windows" | "macos");
     let phone = matches!(os, "android" | "ios");
     Capabilities {
-        desktop_control: desktop,
+        desktop_control: desktop && os != "macos",
+        desktop_app: desktop,
         pulse: desktop,
         local_ai: desktop,
         tray: desktop,
@@ -83,6 +88,16 @@ pub fn for_env(os: &str, wayland: bool) -> Capabilities {
     }
 }
 
+/// [`for_env`] with what `config_dir` has set up: macOS gets desktop control
+/// only through the Cua driver.
+pub fn for_host(os: &str, wayland: bool, config_dir: &std::path::Path) -> Capabilities {
+    let mut caps = for_env(os, wayland);
+    if os == "macos" {
+        caps.desktop_control = crate::episode::cua_flag(config_dir);
+    }
+    caps
+}
+
 /// Whether this Linux session is a Wayland one, from the variables the
 /// session sets.
 pub fn wayland_session(session_type: Option<&str>, wayland_display: Option<&str>) -> bool {
@@ -94,10 +109,16 @@ pub fn wayland_session(session_type: Option<&str>, wayland_display: Option<&str>
 pub fn current() -> Capabilities {
     let session_type = std::env::var("XDG_SESSION_TYPE").ok();
     let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
-    for_env(
-        std::env::consts::OS,
-        wayland_session(session_type.as_deref(), wayland_display.as_deref()),
-    )
+    let wayland = wayland_session(session_type.as_deref(), wayland_display.as_deref());
+    let os = std::env::consts::OS;
+    if os != "macos" {
+        return for_env(os, wayland);
+    }
+    let mut caps = for_host(os, wayland, &nyx_agent::perm::app_config_dir());
+    // Unit tests of routing expect a desktop on every computer; `for_host`
+    // has its own test.
+    caps.desktop_control |= cfg!(test);
+    caps
 }
 
 /// `Err` with a plain note when this platform lacks the feature, for the
@@ -118,6 +139,7 @@ mod tests {
     fn desktops_get_every_feature() {
         let all = Capabilities {
             desktop_control: true,
+            desktop_app: true,
             pulse: true,
             local_ai: true,
             tray: true,
@@ -137,10 +159,11 @@ mod tests {
         };
         assert_eq!(for_os("linux"), all);
         assert_eq!(for_os("windows"), all);
-        // macOS keeps its own title bar and window buttons.
+        // macOS keeps its own title bar and window buttons, and has no desktop backend.
         assert_eq!(
             for_os("macos"),
             Capabilities {
+                desktop_control: false,
                 window_controls: false,
                 ..all
             }
@@ -148,9 +171,25 @@ mod tests {
     }
 
     #[test]
+    fn macos_offers_desktop_control_only_with_the_cua_driver() {
+        let dir = std::env::temp_dir().join(format!("grokhub-caps-cua-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!for_host("macos", false, &dir).desktop_control);
+        assert!(for_host("linux", false, &dir).desktop_control);
+        assert!(for_host("windows", false, &dir).desktop_control);
+
+        std::fs::write(dir.join("app.json"), r#"{"cuaDriver":true}"#).unwrap();
+        assert!(for_host("macos", false, &dir).desktop_control);
+        assert!(!for_host("android", false, &dir).desktop_control);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn phones_get_no_desktop_only_feature() {
         let none = Capabilities {
             desktop_control: false,
+            desktop_app: false,
             pulse: false,
             local_ai: false,
             tray: false,
@@ -224,6 +263,7 @@ mod tests {
             json,
             serde_json::json!({
                 "desktopControl": false,
+                "desktopApp": false,
                 "pulse": false,
                 "localAi": false,
                 "tray": false,
