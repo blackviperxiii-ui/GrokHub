@@ -28,9 +28,8 @@
 - `offline_guard` and `egress_coverage` count its connections. Printers saved for print alerts join its fleet (`FLEET_FILE`).
 
 ## Non-obvious
-- A permit is spent by value and a `Receipt` starts one print. The printer is probed and read again right before each command.
-- `watch_slots` is the one command with no tap of its own: it can only pause, and only a print the person started.
-- Opening a USB port can restart an older board, so nothing opens one before a person presses Connect.
+- A permit is spent by value and a `Receipt` starts one print. The printer is probed and read again right before each command. `watch_slots` is the one command with no tap of its own: it can only pause, and only a print the person started. Opening a USB port can restart an older board, so nothing opens one before a person presses Connect.
 - `MODEL_CODES` in `router.rs` maps firmware codes such as `F008` to catalog models. `ProfileRegistry::model_of` matches whole names only.
+
 ## See also
 - [print-ledger](print-ledger.md), [print-alerts](print-alerts.md), [harness](harness.md), [nyx-agent](nyx-agent.md)
