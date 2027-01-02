@@ -139,9 +139,9 @@ mod mcp_app_frame;
 mod md_fixtures;
 pub mod memory;
 mod mission;
+pub mod mod_keys;
 pub mod model_library;
 pub mod model_wait;
-pub mod mod_keys;
 pub mod mods;
 pub mod mods_agent;
 pub mod mods_art;
@@ -857,7 +857,7 @@ async fn slash_hits(
     code_session: Option<bool>,
 ) -> Result<Vec<slash::Hit>, String> {
     let config_dir = state.config_dir.clone();
-    let work = workspace(&state);
+    let work = workspace_of(&state, conversation_id.as_deref());
     let coding =
         code_session.unwrap_or_else(|| is_code_session(&state, conversation_id.as_deref()));
     off_main(move || {
@@ -967,7 +967,8 @@ fn run_slash_line(
         return Ok(done);
     }
     let bound = current(state).workspace;
-    let done = slash_ops::run(
+    let done = commands::chat_project::run_slash_op(
+        state,
         op,
         &slash_ops::Ctx {
             config_dir: &state.config_dir,
