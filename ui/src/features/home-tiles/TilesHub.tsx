@@ -36,6 +36,7 @@ import { dialogOpen } from "../../chatKeys";
 import { errorText } from "../../errorText";
 import { useRovingTabs } from "../roving-tabs/useRovingTabs";
 import {
+  clonePick,
   findModuleSlot,
   placedCount,
   readSlot,
@@ -51,6 +52,26 @@ import { TileIcon } from "./tileVisuals";
 import "./TilesHub.css";
 
 const ALL_CATEGORY = "All";
+const MAX_UNDO_HISTORY = 20;
+
+function describeLayoutChange(
+  prev: HomePick,
+  next: HomePick,
+  modules: HomeCatalog["modules"],
+): string {
+  const nameOf = (id: string) => modules.find((m) => m.id === id)?.name ?? id;
+  const changed = SLOTS.filter((slot) => readSlot(prev, slot.key) !== readSlot(next, slot.key));
+  if (changed.length === 0) return "Layout updated.";
+  const parts = changed.slice(0, 3).map((slot) => {
+    const before = readSlot(prev, slot.key);
+    const after = readSlot(next, slot.key);
+    if (before && after) return `${slot.label}: replaced ${nameOf(before)} with ${nameOf(after)}`;
+    if (after) return `${slot.label}: added ${nameOf(after)}`;
+    return `${slot.label}: removed ${nameOf(before)}`;
+  });
+  const extra = changed.length > 3 ? ` (+${changed.length - 3} more)` : "";
+  return `${parts.join("; ")}${extra}.`;
+}
 
 interface SortableSlotProps {
   slot: (typeof SLOTS)[number];
@@ -155,7 +176,7 @@ function SortableSlotCard({
   );
 }
 
-/** Redesigned Tiles Hub: presets with Undo, unsaved-changes guard,
+/** Redesigned Tiles Hub: edit history with Undo, unsaved-changes guard,
  * `@dnd-kit/sortable` placed strip, category tabs, `match-sorter` fuzzy
  * search, grouped multi-size gallery cards with previews, and safe swaps. */
 export function TilesHub({
@@ -168,19 +189,25 @@ export function TilesHub({
   const [cat, setCat] = useState<HomeCatalog | null>(null);
   const [savedPick, setSavedPick] = useState<HomePick | null>(null);
   const [pick, setPick] = useState<HomePick | null>(null);
-  const [presetUndo, setPresetUndo] = useState<{ label: string; prev: HomePick } | null>(null);
+  const [undoStack, setUndoStack] = useState<HomePick[]>([]);
+  const [bannerMessage, setBannerMessage] = useState<string | null>(null);
   const [activeCategory, setActiveCategory] = useState<string>(ALL_CATEGORY);
   const [query, setQuery] = useState("");
   const [selectedSizes, setSelectedSizes] = useState<Record<string, SlotSize>>({});
   const [note, setNote] = useState<string | null>(null);
-  const [announce, setAnnounce] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [saving, setSaving] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
 
   const ids = useId();
   const headingId = useId();
+  const discardDescId = useId();
   const panelRef = useRef<HTMLElement>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
+  const keepEditingBtnRef = useRef<HTMLButtonElement>(null);
+  const undoBtnRef = useRef<HTMLButtonElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const restoreFocusOnCloseRef = useRef(false);
   const rovingTabs = useRovingTabs({ orientation: "horizontal" });
 
   const isDirty = Boolean(pick && savedPick && !samePick(pick, savedPick));
@@ -190,17 +217,38 @@ export function TilesHub({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const requestClose = useCallback(() => {
-    if (saving) return;
-    if (isDirty) {
-      setConfirmDiscard(true);
-      return;
-    }
-    onDone(false);
-  }, [isDirty, onDone, saving]);
+  const clearSessionHistory = useCallback(() => {
+    setUndoStack([]);
+    setBannerMessage(null);
+  }, []);
+
+  const dismissDiscardWithoutRestore = useCallback(() => {
+    restoreFocusOnCloseRef.current = false;
+    openerRef.current = null;
+    setConfirmDiscard(false);
+  }, []);
+
+  const requestClose = useCallback(
+    (trigger?: HTMLElement | null) => {
+      if (saving) return;
+      if (isDirty) {
+        if (!confirmDiscard) {
+          openerRef.current =
+            trigger ??
+            (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+          setConfirmDiscard(true);
+        }
+        return;
+      }
+      clearSessionHistory();
+      onDone(false);
+    },
+    [clearSessionHistory, confirmDiscard, isDirty, onDone, saving],
+  );
 
   const cancelOnEscape = useEffectEvent(() => {
     if (confirmDiscard) {
+      restoreFocusOnCloseRef.current = true;
       setConfirmDiscard(false);
       return;
     }
@@ -210,6 +258,28 @@ export function TilesHub({
   useEffect(() => {
     panelRef.current?.focus({ preventScroll: true });
   }, []);
+
+  useEffect(() => {
+    if (confirmDiscard) {
+      keepEditingBtnRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (!restoreFocusOnCloseRef.current) return;
+    restoreFocusOnCloseRef.current = false;
+    const opener = openerRef.current;
+    openerRef.current = null;
+    const canFocusOpener =
+      opener &&
+      opener.isConnected &&
+      panelRef.current?.contains(opener) &&
+      !(opener as HTMLButtonElement).disabled &&
+      opener.getAttribute("aria-disabled") !== "true";
+    if (canFocusOpener) {
+      opener.focus({ preventScroll: true });
+    } else {
+      cancelBtnRef.current?.focus({ preventScroll: true });
+    }
+  }, [confirmDiscard]);
 
   useEffect(() => {
     if (!cat && !note) return;
@@ -285,14 +355,45 @@ export function TilesHub({
     return matchSorter(inCat, q, { keys: ["name", "purpose", "category", "id"] });
   }, [cat, activeCategory, query]);
 
+  function commitEdit(nextPick: HomePick, message: string | null) {
+    if (!pick || !cat || samePick(pick, nextPick)) return;
+    const prevSnapshot = clonePick(pick);
+    setUndoStack((stack) => [...stack.slice(-(MAX_UNDO_HISTORY - 1)), prevSnapshot]);
+    setNote(null);
+    dismissDiscardWithoutRestore();
+    setPick(nextPick);
+    setBannerMessage(message || describeLayoutChange(prevSnapshot, nextPick, cat.modules));
+  }
+
+  function handleUndo() {
+    if (saving || undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    const remaining = undoStack.length - 1;
+    const undoWasFocused = document.activeElement === undoBtnRef.current;
+    setPick(prev);
+    setUndoStack((stack) => stack.slice(0, -1));
+    setNote(null);
+    dismissDiscardWithoutRestore();
+    setBannerMessage(
+      remaining > 0
+        ? `Restored previous layout (${remaining} undo ${remaining === 1 ? "step" : "steps"} left).`
+        : "Restored previous layout.",
+    );
+    if (remaining === 0 && undoWasFocused) {
+      panelRef.current?.focus({ preventScroll: true });
+    }
+  }
+
   async function save(layout: HomePick | null = pick) {
     if (!layout || !layout.large || saving) return;
     setSaving(true);
     try {
       await setHomeLayout(layout);
       setSavedPick(layout);
-      setConfirmDiscard(false);
-      setPresetUndo(null);
+      dismissDiscardWithoutRestore();
+      clearSessionHistory();
+      setNote(null);
+      setSaving(false);
       onDone(true);
     } catch (err) {
       setNote(errorText(err, "Couldn't save Home. Try again."));
@@ -307,16 +408,17 @@ export function TilesHub({
       const msg =
         "Those tiles can't swap places. Each tile has to fit its new size, and the Big tile can't be empty.";
       setNote(msg);
-      setAnnounce(msg);
       return;
     }
-    setNote(null);
-    setConfirmDiscard(false);
-    setPick(next);
-    const fromName =
-      cat.modules.find((m) => m.id === readSlot(pick, from))?.name ?? from;
+    const fromId = readSlot(pick, from);
+    const toId = readSlot(pick, to);
+    const fromName = cat.modules.find((m) => m.id === fromId)?.name ?? fromId;
+    const toName = toId ? (cat.modules.find((m) => m.id === toId)?.name ?? toId) : null;
     const toLabel = SLOTS.find((s) => s.key === to)?.label ?? to;
-    setAnnounce(`${fromName} moved to ${toLabel}. Save to keep this order.`);
+    const msg = toName
+      ? `${fromName} moved to ${toLabel}. Swapped with ${toName}.`
+      : `${fromName} moved to ${toLabel}.`;
+    commitEdit(next, msg);
   }
 
   function handleDragEnd(event: DragEndEvent) {
@@ -325,13 +427,15 @@ export function TilesHub({
     applySwap(String(active.id), String(over.id));
   }
 
-  function handlePreset(presetId: string, label: string, presetPick: HomePick) {
+  function handlePreset(
+    presetId: string,
+    label: string,
+    presetPick: HomePick,
+    customMessage?: string,
+  ) {
     if (!pick || saving) return;
-    setPresetUndo({ label, prev: pick });
-    setNote(null);
-    setConfirmDiscard(false);
-    setPick({ ...presetPick, preset: presetId });
-    setAnnounce(`Switched to ${label} preset. Undo is available.`);
+    const nextPick = clonePick({ ...presetPick, preset: presetId });
+    commitEdit(nextPick, customMessage ?? `Switched to ${label} preset.`);
   }
 
   function handleAddOrResize(moduleId: string, size: SlotSize) {
@@ -342,10 +446,7 @@ export function TilesHub({
       setNote("That tile doesn't fit in that size right now.");
       return;
     }
-    setNote(null);
-    setConfirmDiscard(false);
-    setPick(res.pick);
-    if (res.note) setAnnounce(res.note);
+    commitEdit(res.pick, res.note);
   }
 
   function handleRemove(moduleId: string) {
@@ -355,10 +456,7 @@ export function TilesHub({
       setNote("Keep at least one Big tile available.");
       return;
     }
-    setNote(null);
-    setConfirmDiscard(false);
-    setPick(res.pick);
-    if (res.note) setAnnounce(res.note);
+    commitEdit(res.pick, res.note);
   }
 
   const slotAnnouncements = useMemo(() => {
@@ -429,7 +527,14 @@ export function TilesHub({
                 disabled={saving || !cat.presets.some((p) => p.id === "command_center")}
                 onClick={() => {
                   const defaults = cat.presets.find((p) => p.id === "command_center");
-                  if (defaults) handlePreset(defaults.id, defaults.label, defaults.pick);
+                  if (defaults) {
+                    handlePreset(
+                      defaults.id,
+                      defaults.label,
+                      defaults.pick,
+                      `Reset to ${defaults.label} layout.`,
+                    );
+                  }
                 }}
               >
                 Reset to default
@@ -437,10 +542,11 @@ export function TilesHub({
             </>
           )}
           <button
+            ref={cancelBtnRef}
             type="button"
             className="quiet"
             disabled={saving}
-            onClick={requestClose}
+            onClick={(event) => requestClose(event.currentTarget)}
           >
             Cancel
           </button>
@@ -465,7 +571,14 @@ export function TilesHub({
           >
             Try again
           </button>
-          <button type="button" className="quiet" onClick={() => onDone(false)}>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              clearSessionHistory();
+              onDone(false);
+            }}
+          >
             Close
           </button>
         </div>
@@ -473,23 +586,35 @@ export function TilesHub({
       {!cat && !note && <p className="empty">Loading tiles…</p>}
 
       {confirmDiscard && (
-        <div className="tiles-hub-discard" role="alertdialog" aria-label="Unsaved changes">
-          <p>You have unsaved tile changes.</p>
+        <div
+          className="tiles-hub-discard"
+          role="alertdialog"
+          aria-label="Unsaved changes"
+          aria-describedby={discardDescId}
+        >
+          <p id={discardDescId}>You have unsaved tile changes.</p>
           <div className="tiles-hub-head-actions">
             <button
               type="button"
               className="quiet"
               onClick={() => {
-                setConfirmDiscard(false);
+                dismissDiscardWithoutRestore();
+                clearSessionHistory();
+                setNote(null);
+                if (savedPick) setPick(savedPick);
                 onDone(false);
               }}
             >
               Discard changes
             </button>
             <button
+              ref={keepEditingBtnRef}
               type="button"
               className="primary"
-              onClick={() => setConfirmDiscard(false)}
+              onClick={() => {
+                restoreFocusOnCloseRef.current = true;
+                setConfirmDiscard(false);
+              }}
             >
               Keep editing
             </button>
@@ -497,26 +622,22 @@ export function TilesHub({
         </div>
       )}
 
-      {presetUndo && (
-        <div className="tiles-hub-banner" role="status">
-          <span>Switched to {presetUndo.label}.</span>
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => {
-              setPick(presetUndo.prev);
-              setPresetUndo(null);
-              setAnnounce("Restored previous layout.");
-            }}
-          >
-            Undo preset
-          </button>
+      {bannerMessage && (
+        <div className="tiles-hub-banner" role="status" aria-live="polite" aria-atomic="true">
+          <span className="tiles-hub-banner-text">{bannerMessage}</span>
+          {undoStack.length > 0 && (
+            <button
+              ref={undoBtnRef}
+              type="button"
+              className="quiet"
+              disabled={saving}
+              onClick={handleUndo}
+            >
+              Undo
+            </button>
+          )}
         </div>
       )}
-
-      <span className="sr-only" aria-live="polite">
-        {announce}
-      </span>
 
       {cat && pick && (
         <>
