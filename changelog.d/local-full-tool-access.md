@@ -1,0 +1,1 @@
+- Local AI: coding turns on a local model can now load any tool the chat allows, including web search, and the tools shown and the prompt size follow how capable the model is.

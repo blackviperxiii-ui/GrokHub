@@ -434,6 +434,9 @@ pub fn dispatch_for_job(
             return ToolOutput::err(set::tool_set_refusal(name));
         }
     }
+    if let Some(why) = ctx.session.and_then(|s| coding::refusal(s, name)) {
+        return ToolOutput::err(why);
+    }
     if let Some(session) = ctx.session {
         workspace_tools::note_use(&crate::perm::config_dir(), session, name);
     }
