@@ -13970,6 +13970,159 @@ fn no_board_prepare_note_tells_model_to_call_board_cards_for_local_cards() {
 }
 
 #[test]
+fn chat_only_no_board_disconnected_notion_runs_board_cards_local_fallback() {
+    struct Disconnected;
+    impl crate::board_notion::NotionCall for Disconnected {
+        fn call(
+            &self,
+            _tool: &str,
+            _args: &serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            Err("Notion connector is not connected".into())
+        }
+    }
+
+    let run_case = |label: &str, with_local_card: bool| -> (Vec<Vec<String>>, String, bool) {
+        let dir = workspace(&format!("chat-no-board-{label}"));
+        let cfg = dir.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let _board = crate::tools::board_cards::BoardForTests::set(None);
+        let _notion =
+            crate::tools::board_cards::NotionForTests::set(std::sync::Arc::new(Disconnected));
+        if with_local_card {
+            let mut card =
+                nyx_core::workboard::BoardCard::new("Local chat card", "Read without Notion", "");
+            card.id = "wb-chat-1".into();
+            card.status = nyx_core::workboard::BoardStatus::Todo;
+            card.origin = Some(nyx_core::work_item::WorkOrigin::Agent);
+            card.rank = 1;
+            let wb_path = nyx_core::work_run::board_path(&cfg);
+            std::fs::write(&wb_path, serde_json::to_string(&vec![card]).unwrap()).unwrap();
+        }
+        let conv = format!("chat-no-board-{label}-{}", std::process::id());
+        crate::code_guard::set_chat_only(&conv, true);
+        let _lists = ToolListRecord::start();
+        let goal = "you have a card in the notion command center";
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(vec![call("bc-chat", "board_cards", "{}")], Usage::default()),
+                ScriptTurn::text("Checked."),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let mut history = vec![user_message(goal, None)];
+        let _out = run_loop(
+            &LoopIn {
+                client: &script,
+                workspace: &dir,
+                model: "gpt-oss:20b",
+                effort: None,
+                system: "",
+                conversation_id: &conv,
+                depth: 0,
+                max_turns: 4,
+                usage_base: Usage::default(),
+                context_length: 0,
+                cancel: &CancelToken::new(),
+                steer: &SteerQueue::new(),
+                halt: &NeverHalt,
+                gate: chat(gate::PermMode::Always, true, false),
+                desktop: None,
+                permits: &Answer {
+                    answer: PermAnswer::Allow,
+                    asks: AtomicUsize::new(0),
+                },
+                perms: None,
+                tasks: None,
+                agent_id: None,
+                shared_client: None,
+                shared_permits: None,
+                shared_desktop: None,
+                plan: Default::default(),
+            },
+            &mut history,
+            goal,
+            None,
+            &mut |_| {},
+        );
+        crate::code_guard::set_chat_only(&conv, false);
+        let lists = ToolListRecord::lists();
+        let noted = history.iter().any(|item| match item {
+            InputItem::Message { content, .. } => content.iter().any(|part| match part {
+                ContentPart::InputText(text) => {
+                    text.contains(crate::tools::board_cards::NO_BOARD_PREPARE_NOTE)
+                }
+                _ => false,
+            }),
+            _ => false,
+        });
+        let tool_out = history
+            .iter()
+            .find_map(|item| match item {
+                InputItem::FunctionCallOutput { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        (lists, tool_out, noted)
+    };
+
+    // Case A: local Workboard card exists in Chat with no saved board + disconnected Notion.
+    let (lists_a, out_a, noted_a) = run_case("with-card", true);
+    assert!(noted_a, "expected NO_BOARD_PREPARE_NOTE in Chat history");
+    assert!(
+        lists_a[0].iter().any(|name| name == "board_cards"),
+        "expected board_cards in turn 1 Chat tools: {:?}",
+        lists_a[0]
+    );
+    assert!(
+        !out_a.contains(crate::tools::CHAT_CODE_TOOL_REFUSED),
+        "board_cards must not be refused in Chat: {out_a}"
+    );
+    assert!(
+        out_a.contains("Local chat card"),
+        "expected local Workboard card in output: {out_a}"
+    );
+
+    // Case B: no local cards -> plain explanation, never a refusal.
+    let (lists_b, out_b, noted_b) = run_case("empty", false);
+    assert!(noted_b, "expected NO_BOARD_PREPARE_NOTE in Chat history");
+    assert!(
+        lists_b[0].iter().any(|name| name == "board_cards"),
+        "expected board_cards in turn 1 Chat tools: {:?}",
+        lists_b[0]
+    );
+    assert!(
+        !out_b.contains(crate::tools::CHAT_CODE_TOOL_REFUSED),
+        "board_cards must not be refused in Chat: {out_b}"
+    );
+    assert!(
+        out_b.contains("No board is linked to this project"),
+        "expected plain no-board explanation: {out_b}"
+    );
+
+    // Hangout small-talk stripping must not strip tools from a board-card ask.
+    let small_conv = format!("chat-no-board-smalltalk-{}", std::process::id());
+    crate::checkpoint::set_turn_brief(
+        &small_conv,
+        crate::brain::Brief {
+            intent: crate::brain::Intent::Chat,
+            domain: "general".into(),
+            by: "rules".into(),
+            confidence: 100,
+            ..Default::default()
+        },
+    );
+    assert!(!crate::run::prepare::turn_is_chat_only(
+        &small_conv,
+        "you have a card in the notion command center"
+    ));
+}
+
+#[test]
 fn scripted_code_turn_use_notion_connection_calls_notion_first_without_read_file() {
     let dir = workspace("0119-notion-turn");
     let cfg = dir.join("cfg");

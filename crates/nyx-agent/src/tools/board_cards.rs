@@ -410,6 +410,7 @@ fn try_notion_fallback(
                 if !rows.is_empty() {
                     return Ok(rows);
                 }
+                return Err(NotionState::Empty);
             }
             Err(err) => last_err = Some(err),
         }
@@ -613,11 +614,67 @@ fn workboard_body(card: &LocalWorkCard) -> String {
     }
 }
 
+const MAX_LISTED_FILES: usize = 3;
+const MAX_LISTED_FILES_BYTES: usize = 200;
+const MAX_LISTED_ERRORS: usize = 3;
+const MAX_LISTED_ERRORS_BYTES: usize = 240;
+const MAX_NOTION_SUMMARY_BYTES: usize = 240;
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_string();
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+fn summarize_list(items: &[String], sep: &str, max_items: usize, max_bytes: usize) -> String {
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for item in items.iter().take(max_items) {
+        let add = if kept.is_empty() {
+            item.len()
+        } else {
+            sep.len() + item.len()
+        };
+        if used + add > max_bytes {
+            break;
+        }
+        used += add;
+        kept.push(item.as_str());
+    }
+    if kept.len() == items.len() {
+        return kept.join(sep);
+    }
+    if kept.is_empty() {
+        let head = truncate_utf8(&items[0], max_bytes.saturating_sub(12));
+        if items.len() > 1 {
+            return format!("{head}{sep}+{} more", items.len() - 1);
+        }
+        return head;
+    }
+    let remaining = items.len() - kept.len();
+    format!("{}{sep}+{} more", kept.join(sep), remaining)
+}
+
 fn obsidian_source_label(files: &[String]) -> String {
     if files.is_empty() {
         "project Obsidian Kanban files".into()
     } else {
-        format!("project Obsidian Kanban file(s) ({})", files.join(", "))
+        format!(
+            "project Obsidian Kanban file(s) ({})",
+            summarize_list(files, ", ", MAX_LISTED_FILES, MAX_LISTED_FILES_BYTES)
+        )
     }
 }
 
@@ -627,6 +684,89 @@ fn format_workboard_error(err: &str) -> String {
     } else {
         format!("workboard.json: {err}")
     }
+}
+
+fn serialize_note_only(note: &str) -> String {
+    serde_json::to_string(&json!({
+        "cards": [],
+        "note": note,
+    }))
+    .unwrap_or_default()
+}
+
+fn fit_prefix_in_budget<F>(text: &str, budget: usize, build: F) -> Option<String>
+where
+    F: Fn(&str) -> String,
+{
+    let full = build(text);
+    if full.len() <= budget {
+        return Some(full);
+    }
+    let mut bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    bounds.push(text.len());
+    let mut lo = 0usize;
+    let mut hi = bounds.len() - 1;
+    let mut best: Option<String> = None;
+    let mut has_best = false;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let end = bounds[mid];
+        let cand_text = if end == text.len() {
+            text.to_string()
+        } else if end == 0 {
+            String::new()
+        } else {
+            format!("{}...", &text[..end])
+        };
+        let payload = build(&cand_text);
+        if payload.len() <= budget {
+            best = Some(payload);
+            has_best = true;
+            if mid == bounds.len() - 1 {
+                break;
+            }
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if has_best {
+        return best;
+    }
+    // Check an empty prefix without ellipsis as well.
+    let empty = build("");
+    if empty.len() <= budget {
+        return Some(empty);
+    }
+    None
+}
+
+fn fit_note_only_payload(base_note: &str, suffix: Option<&str>, budget: usize) -> String {
+    if let Some(suffix) = suffix {
+        if let Some(fitted) = fit_prefix_in_budget(base_note, budget, |prefix| {
+            let note = if prefix.is_empty() {
+                suffix.to_string()
+            } else {
+                format!("{prefix} {suffix}")
+            };
+            serialize_note_only(&note)
+        }) {
+            return fitted;
+        }
+        if let Some(fitted) = fit_prefix_in_budget(suffix, budget, serialize_note_only) {
+            return fitted;
+        }
+    } else if let Some(fitted) = fit_prefix_in_budget(base_note, budget, serialize_note_only) {
+        return fitted;
+    }
+    let minimal = serialize_note_only("");
+    let mut end = budget.min(minimal.len());
+    while end > 0 && !minimal.is_char_boundary(end) {
+        end -= 1;
+    }
+    minimal[..end].to_string()
 }
 
 fn local_cards_output(
@@ -639,7 +779,7 @@ fn local_cards_output(
 ) -> ToolOutput {
     let mut parts = vec![
         format!("No board is linked to this project. Reading cards from {source} instead."),
-        notion_state.summary(),
+        truncate_utf8(&notion_state.summary(), MAX_NOTION_SUMMARY_BYTES),
     ];
     if matched.is_empty() {
         let active = filters.describe();
@@ -655,7 +795,12 @@ fn local_cards_output(
     if !local_errors.is_empty() {
         parts.push(format!(
             "Could not read some local file(s): {}.",
-            local_errors.join("; ")
+            summarize_list(
+                local_errors,
+                "; ",
+                MAX_LISTED_ERRORS,
+                MAX_LISTED_ERRORS_BYTES
+            )
         ));
     }
     parts.push(
@@ -675,15 +820,20 @@ fn local_cards_output(
     }
     let total_matched = full["cards"].as_array().map_or(0, Vec::len);
     let all_cards = full["cards"].as_array().cloned().unwrap_or_default();
-    let make_payload = |keep: usize| {
-        let mut trunc_note = base_note.clone();
-        trunc_note.push(' ');
-        trunc_note.push_str(&format!(
+    if total_matched == 0 {
+        return ToolOutput::ok(fit_note_only_payload(&base_note, None, budget));
+    }
+    let trunc_suffix = |keep: usize| {
+        let mut s = format!(
             "Showing {keep} of {total_matched} matching cards due to output budget; pass title, status, assigned, or order filters to narrow results."
-        ));
+        );
         if keep == 0 && filters.with_body {
-            trunc_note.push_str(" You can also omit with_body.");
+            s.push_str(" You can also omit with_body.");
         }
+        s
+    };
+    let make_payload = |keep: usize| {
+        let trunc_note = format!("{base_note} {}", trunc_suffix(keep));
         serde_json::to_string(&json!({
             "cards": &all_cards[..keep],
             "note": trunc_note,
@@ -700,7 +850,18 @@ fn local_cards_output(
             hi = mid - 1;
         }
     }
-    ToolOutput::ok(make_payload(lo))
+    if lo >= 1 {
+        return ToolOutput::ok(make_payload(lo));
+    }
+    let p0 = make_payload(0);
+    if p0.len() <= budget {
+        return ToolOutput::ok(p0);
+    }
+    ToolOutput::ok(fit_note_only_payload(
+        &base_note,
+        Some(&trunc_suffix(0)),
+        budget,
+    ))
 }
 
 fn no_cards_error(notion_state: &NotionState, local_errors: &[String]) -> String {
@@ -2121,5 +2282,263 @@ kanban-plugin: board
         );
         assert!(note.contains("filters"), "{note}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_cards_output_truncation_note_fits_exact_budget_boundary() {
+        let (root, cfg, workspace) = temp_env("budget-exact-boundary");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let _notion = NotionForTests::set(ErrNotion::new("Notion connector is not connected"));
+        let _board = BoardForTests::set(None);
+
+        let cards: Vec<LocalWorkCard> = (1..=6)
+            .map(|i| {
+                make_work_card(
+                    &format!("w-{i}"),
+                    &format!("Boundary task number {i} with padding text"),
+                    BoardStatus::Todo,
+                    WorkOrigin::User,
+                    i,
+                    "Detail text",
+                    "",
+                )
+            })
+            .collect();
+        write_workboard(&cfg, &cards);
+
+        // Measure exact full output length under a generous budget.
+        std::fs::write(cfg.join("tool_output_budget.toml"), "max_chars = 10000\n").unwrap();
+        let full_out = run(&workspace, &json!({}));
+        assert!(!full_out.failed, "{}", full_out.text);
+        let exact_full = full_out.text.len();
+
+        // At exact_full: all cards fit with no truncation note.
+        std::fs::write(
+            cfg.join("tool_output_budget.toml"),
+            format!("max_chars = {exact_full}\n"),
+        )
+        .unwrap();
+        let at_exact = run(&workspace, &json!({}));
+        assert!(!at_exact.failed, "{}", at_exact.text);
+        assert_eq!(at_exact.text.len(), exact_full);
+        let parsed_exact: Value = serde_json::from_str(&at_exact.text).unwrap();
+        assert_eq!(parsed_exact["cards"].as_array().unwrap().len(), 6);
+        assert!(
+            !parsed_exact["note"].as_str().unwrap().contains("Showing "),
+            "{}",
+            parsed_exact["note"]
+        );
+
+        // At exact_full - 1: truncation note itself must fit inside the budget.
+        std::fs::write(
+            cfg.join("tool_output_budget.toml"),
+            format!("max_chars = {}\n", exact_full - 1),
+        )
+        .unwrap();
+        let below_exact = run(&workspace, &json!({}));
+        assert!(!below_exact.failed, "{}", below_exact.text);
+        assert!(
+            below_exact.text.len() < exact_full,
+            "expected <= {}, got {}",
+            exact_full - 1,
+            below_exact.text.len()
+        );
+        let parsed_below: Value = serde_json::from_str(&below_exact.text).unwrap();
+        let kept = parsed_below["cards"].as_array().unwrap().len();
+        assert!(kept < 6, "expected truncation, kept {kept}");
+        let note = parsed_below["note"].as_str().unwrap();
+        assert!(
+            note.contains(&format!("Showing {kept} of 6 matching cards")),
+            "{note}"
+        );
+
+        // Tight budgets smaller than base_note + truncation suffix still stay <= budget.
+        for tight in [180usize, 60usize] {
+            std::fs::write(
+                cfg.join("tool_output_budget.toml"),
+                format!("max_chars = {tight}\n"),
+            )
+            .unwrap();
+            let tight_out = run(&workspace, &json!({}));
+            assert!(!tight_out.failed, "{}", tight_out.text);
+            assert!(
+                tight_out.text.len() <= tight,
+                "expected <= {tight}, got {}: {}",
+                tight_out.text.len(),
+                tight_out.text
+            );
+            let parsed_tight: Value = serde_json::from_str(&tight_out.text).unwrap();
+            assert_eq!(parsed_tight["cards"].as_array().unwrap().len(), 0);
+            assert!(parsed_tight["note"].is_string());
+        }
+
+        // Zero matching cards under a tight budget never emits "Showing 0 of 0".
+        std::fs::write(cfg.join("tool_output_budget.toml"), "max_chars = 180\n").unwrap();
+        let nomatch_out = run(&workspace, &json!({"assigned": "nobody"}));
+        assert!(!nomatch_out.failed, "{}", nomatch_out.text);
+        assert!(
+            nomatch_out.text.len() <= 180,
+            "expected <= 180, got {}",
+            nomatch_out.text.len()
+        );
+        let parsed_nm: Value = serde_json::from_str(&nomatch_out.text).unwrap();
+        assert!(
+            !parsed_nm["note"]
+                .as_str()
+                .unwrap()
+                .contains("Showing 0 of 0"),
+            "{}",
+            parsed_nm["note"]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn many_nested_obsidian_boards_summarize_note_and_keep_cards_within_budget() {
+        let (root, cfg, workspace) = temp_env("many-nested-obsidian");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let _notion = NotionForTests::set(ErrNotion::new("Notion connector is not connected"));
+        let _board = BoardForTests::set(None);
+        let _budget = super::super::output_budget::bind(0);
+
+        // Create 50 valid Obsidian Kanban files under nested dirs whose joined
+        // paths exceed the default 4,000-char output budget (> 5,000 bytes).
+        for i in 0..50 {
+            let dir = workspace.join(format!(
+                "team-{i:02}/sprint-alpha-beta-gamma/nested-folder-level-one/nested-folder-level-two"
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let content = format!(
+                "---\nkanban-plugin: board\n---\n\n## Todo\n\n- [ ] Nested board task {i:02} #Nyx\n"
+            );
+            std::fs::write(dir.join(format!("kanban-board-{i:02}.md")), content).unwrap();
+        }
+
+        let out = run(&workspace, &json!({}));
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.len() <= super::super::output_budget::MIN_CHARS,
+            "expected <= {}, got {}",
+            super::super::output_budget::MIN_CHARS,
+            out.text.len()
+        );
+        let parsed: Value = serde_json::from_str(&out.text).unwrap();
+        let cards = parsed["cards"].as_array().unwrap();
+        assert!(
+            !cards.is_empty(),
+            "summarized source note must still leave room for cards: {}",
+            out.text
+        );
+        let note = parsed["note"].as_str().unwrap();
+        assert!(
+            note.contains("more"),
+            "expected summarized file list: {note}"
+        );
+        assert!(note.contains('+'), "expected +N more marker: {note}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_discovered_notion_board_query_never_returns_unrelated_pages() {
+        struct BoardPlusLandingPage {
+            calls: Mutex<Vec<String>>,
+        }
+        impl crate::board_notion::NotionCall for BoardPlusLandingPage {
+            fn call(&self, tool: &str, _args: &Value) -> Result<Value, String> {
+                self.calls.lock().unwrap().push(tool.to_string());
+                match tool {
+                    SEARCH => Ok(json!({
+                        "results": [
+                            {
+                                "type": "data_source",
+                                "data_source_url": "collection://db-cc",
+                                "title": "Command Center"
+                            },
+                            {
+                                "id": "page-home",
+                                "type": "page",
+                                "title": "Command Center home"
+                            }
+                        ]
+                    })),
+                    QUERY => Ok(json!({ "results": [] })),
+                    other => Err(format!("unexpected tool {other}")),
+                }
+            }
+        }
+
+        // Case A: no local cards -> error stating no matching cards, no landing page leaked, no 2nd search.
+        let (root_a, cfg_a, ws_a) = temp_env("empty-db-no-local");
+        {
+            let _cfg = crate::perm::ConfigGuard::set(&cfg_a);
+            let fake = Arc::new(BoardPlusLandingPage {
+                calls: Mutex::new(Vec::new()),
+            });
+            let _notion = NotionForTests::set(fake.clone());
+            let _board = BoardForTests::set(None);
+
+            let out = run(&ws_a, &json!({}));
+            assert!(out.failed, "{}", out.text);
+            assert!(out.text.contains("found no matching cards"), "{}", out.text);
+            assert!(
+                !out.text.contains("Command Center home"),
+                "must not leak unrelated search page: {}",
+                out.text
+            );
+            assert_eq!(
+                *fake.calls.lock().unwrap(),
+                vec![SEARCH.to_string(), QUERY.to_string()]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root_a);
+
+        // Case B: local Workboard card exists -> returns local card with empty Notion note, never landing page.
+        let (root_b, cfg_b, ws_b) = temp_env("empty-db-with-local");
+        {
+            let _cfg = crate::perm::ConfigGuard::set(&cfg_b);
+            let fake = Arc::new(BoardPlusLandingPage {
+                calls: Mutex::new(Vec::new()),
+            });
+            let _notion = NotionForTests::set(fake.clone());
+            let _board = BoardForTests::set(None);
+            write_workboard(
+                &cfg_b,
+                &[make_work_card(
+                    "w-local",
+                    "Real local task",
+                    BoardStatus::Todo,
+                    WorkOrigin::Agent,
+                    1,
+                    "",
+                    "",
+                )],
+            );
+
+            let out = run(&ws_b, &json!({}));
+            assert!(!out.failed, "{}", out.text);
+            assert!(
+                !out.text.contains("Command Center home"),
+                "must not leak unrelated search page: {}",
+                out.text
+            );
+            let parsed: Value = serde_json::from_str(&out.text).unwrap();
+            let cards = parsed["cards"].as_array().unwrap();
+            assert_eq!(cards.len(), 1, "{cards:?}");
+            assert_eq!(cards[0]["title"], "Real local task");
+            assert!(
+                parsed["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("found no matching cards"),
+                "{}",
+                parsed["note"]
+            );
+            assert_eq!(
+                *fake.calls.lock().unwrap(),
+                vec![SEARCH.to_string(), QUERY.to_string()]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root_b);
     }
 }

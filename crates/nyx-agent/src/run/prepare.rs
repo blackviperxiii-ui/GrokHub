@@ -156,6 +156,7 @@ pub(super) fn turn_is_chat_only(conversation_id: &str, user_text: &str) -> bool 
     // Lab's chat needs the printer tools.
     !crate::code_guard::is_set(conversation_id)
         && !crate::print_lab_chat::is_print_lab(conversation_id)
+        && !crate::tools::board_cards::names_board_card(user_text)
         && crate::checkpoint::turn_brief(conversation_id)
             .is_some_and(|brief| tools::hangout::chat_only(&brief, user_text))
 }
@@ -789,10 +790,8 @@ pub(super) fn build_step_request(
     req.tools.extend(tools::written_stub_schemas());
     // Card asks: offer board_cards even in unbound Chat (single saved board
     // or a choice prompt). Project-folder binds stay available alongside.
-    if state.turns == 1
-        && crate::tools::board_cards::names_board_card(user_text)
-        && (board.is_some() || board_ask.is_some())
-    {
+    let card_ask = crate::tools::board_cards::names_board_card(user_text);
+    if state.turns == 1 && card_ask && (board.is_some() || board_ask.is_some()) {
         let mut card_tools = vec![crate::tools::board_cards::schema()];
         if !req.tools.iter().any(|t| {
             t.get("name").and_then(|n| n.as_str()) == Some(crate::tools::project_folder::NAME)
@@ -804,6 +803,14 @@ pub(super) fn build_step_request(
             }
         }
         req.tools = card_tools;
+    } else if chat_isolated
+        && card_ask
+        && crate::tools::set::board_cards_allowed_in_chat(workspace)
+        && !req.tools.iter().any(|t| {
+            t.get("name").and_then(|n| n.as_str()) == Some(crate::tools::board_cards::NAME)
+        })
+    {
+        req.tools.push(crate::tools::board_cards::schema());
     }
     // Each request should extend the last one; a rewrite logs its first changed segment.
     crate::prefix_guard::observe(&state.guard_key, &req);
