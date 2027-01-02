@@ -307,6 +307,56 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// Deterministic work counters captured during a single `live::decide` call in tests.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DecideWorkCounters {
+    pub(super) snapshot_reloads: usize,
+    pub(super) table_reloads: usize,
+    pub(super) config_reads: usize,
+    pub(super) choose_calls: usize,
+    pub(super) stage_evals: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WORK_COUNTERS: std::cell::Cell<Option<DecideWorkCounters>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn count_work(f: impl FnOnce(&mut DecideWorkCounters)) {
+    WORK_COUNTERS.with(|slot| {
+        if let Some(mut c) = slot.get() {
+            f(&mut c);
+            slot.set(Some(c));
+        }
+    });
+}
+
+#[cfg(test)]
+struct WorkCounterGuard(Option<DecideWorkCounters>);
+
+#[cfg(test)]
+impl Drop for WorkCounterGuard {
+    fn drop(&mut self) {
+        WORK_COUNTERS.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn decide_counted(
+    config_dir: &Path,
+    call: &RouteCall<'_>,
+    now_ms: u64,
+) -> (Decision, DecideWorkCounters) {
+    let prev = WORK_COUNTERS.with(|slot| slot.replace(Some(DecideWorkCounters::default())));
+    let _guard = WorkCounterGuard(prev);
+    let decision = decide(config_dir, call, now_ms);
+    let counts = WORK_COUNTERS.with(|slot| slot.get()).unwrap_or_default();
+    (decision, counts)
+}
+
 /// The saved registry and profiles, re-read only when their files change.
 pub fn snapshot(config_dir: &Path) -> (Arc<Registry>, Arc<BTreeMap<String, ModelProfile>>) {
     let reg_stamp = (config_dir.to_path_buf(), mtime(&registry_path(config_dir)));
@@ -315,6 +365,8 @@ pub fn snapshot(config_dir: &Path) -> (Arc<Registry>, Arc<BTreeMap<String, Model
     let reg = match &c.reg {
         Some((s, r)) if *s == reg_stamp => r.clone(),
         _ => {
+            #[cfg(test)]
+            count_work(|w| w.snapshot_reloads += 1);
             let r = Arc::new(load_registry(config_dir));
             c.reg = Some((reg_stamp, r.clone()));
             r
@@ -323,6 +375,8 @@ pub fn snapshot(config_dir: &Path) -> (Arc<Registry>, Arc<BTreeMap<String, Model
     let profiles = match &c.profiles {
         Some((s, p)) if *s == prof_stamp => p.clone(),
         _ => {
+            #[cfg(test)]
+            count_work(|w| w.snapshot_reloads += 1);
             let p = Arc::new(read_profiles(config_dir));
             c.profiles = Some((prof_stamp, p.clone()));
             p
@@ -335,7 +389,20 @@ pub fn snapshot(config_dir: &Path) -> (Arc<Registry>, Arc<BTreeMap<String, Model
 /// reads as busy (degraded), so failover takes the next one. Internal request
 /// counters never mark a model busy. See [`free_only`] too.
 pub(super) fn paced(config_dir: &Path, reg: Arc<Registry>, now_ms: u64) -> Arc<Registry> {
-    let reg = free_only(config_dir, reg);
+    paced_with(config_dir, reg, now_ms, super::free_roster::on(config_dir))
+}
+
+fn paced_with(
+    config_dir: &Path,
+    reg: Arc<Registry>,
+    now_ms: u64,
+    free_roster_on: bool,
+) -> Arc<Registry> {
+    let reg = if free_roster_on {
+        free_only_view(reg)
+    } else {
+        reg
+    };
     let busy: Vec<String> = reg
         .models
         .iter()
@@ -370,6 +437,10 @@ fn free_only(config_dir: &Path, reg: Arc<Registry>) -> Arc<Registry> {
     if !super::free_roster::on(config_dir) {
         return reg;
     }
+    free_only_view(reg)
+}
+
+fn free_only_view(reg: Arc<Registry>) -> Arc<Registry> {
     let mut view = (*reg).clone();
     view.models.retain(|id, r| {
         r.route() == nyx_core::model_registry::Route::Local
@@ -581,6 +652,8 @@ pub fn table_snapshot(config_dir: &Path) -> Arc<RoutingTable> {
     match &c.table {
         Some((s, t)) if *s == stamp => t.clone(),
         _ => {
+            #[cfg(test)]
+            count_work(|w| w.table_reloads += 1);
             let t = Arc::new(load_table(config_dir));
             c.table = Some((stamp, t.clone()));
             t
@@ -1128,8 +1201,13 @@ fn decide_inspect_inner(
 ) -> Decision {
     let mut laps = Breakdown::start();
     let (reg, profiles) = snapshot(config_dir);
-    let reg = paced(config_dir, reg, now_ms);
+    #[cfg(test)]
+    count_work(|w| w.config_reads += 1);
+    let free_roster_on = super::free_roster::on(config_dir);
+    let reg = paced_with(config_dir, reg, now_ms, free_roster_on);
     laps.mark("route:snapshot");
+    #[cfg(test)]
+    count_work(|w| w.config_reads += 1);
     let user_bench = super::user_bench::load(config_dir);
     // Inside an agent's turn (pinned to its home), the agent's profile: its
     // tier narrows the pick.
@@ -1205,22 +1283,32 @@ fn decide_inspect_inner(
             rt.as_deref(),
         ),
     };
+    #[cfg(test)]
+    count_work(|w| w.config_reads += 1);
     let care_first = crate::brain::care_first_enabled(config_dir);
     let steer = ladder::steer_for_turn(call.text, care_first);
     laps.mark("route:difficulty");
     let row = lane.and_then(class_row).or(base_row);
     let bump = row
-        .and_then(|r| load_overrides(config_dir).get(r.class).map(|o| o.steps))
+        .and_then(|r| {
+            #[cfg(test)]
+            count_work(|w| w.config_reads += 1);
+            load_overrides(config_dir).get(r.class).map(|o| o.steps)
+        })
         .unwrap_or(0);
     laps.mark("route:overrides");
     let holdout = holdout_eligible(call.class) && in_holdout(key);
     let facing = row.is_some_and(|r| user_facing(r.class));
     let (rejects, verify_ok) = if facing && !key.is_empty() {
+        #[cfg(test)]
+        count_work(|w| w.config_reads += 1);
         verify_counts(config_dir, call)
     } else {
         (None, false)
     };
     laps.mark("route:verify_counts");
+    #[cfg(test)]
+    count_work(|w| w.config_reads += 1);
     let tuned = learn::live_tune(config_dir);
     let risk = StepRisk {
         class: call.class,
@@ -1363,6 +1451,8 @@ fn decide_inspect_inner(
         "{key}\u{1f}{}",
         base_row.map(|r| r.class).unwrap_or(call.class)
     );
+    #[cfg(test)]
+    count_work(|w| w.config_reads += 1);
     let voice_reply = super::voice_route::active_reply_pref(config_dir);
     // Project-chat local-only follows the conversation being answered. A Code
     // chat in `session` does not force a different episode (Chat, Pulse).
@@ -1393,12 +1483,16 @@ fn decide_inspect_inner(
     let raw_stall_model = super::escalate::held(call.session);
     super::local_vision::HelperScope::note_privacy(call.sensitive, call.cloud_grant);
     let mut local_gate = LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool);
+    #[cfg(test)]
+    count_work(|w| w.config_reads += 1);
     if crate::code_panel::app_wide_local_only(config_dir) {
         local_gate.offline_switch = true;
     }
     // Key by the chat session so the pill, the one-turn override, and later
     // steps of this turn all look up the same conversation.
     let steer_key = chat_key(call);
+    #[cfg(test)]
+    count_work(|w| w.config_reads += 1);
     let route_steer = super::route_mode::steer(config_dir, steer_key);
     // Always Local / Keep Local: same local-only gate as the Settings offline
     // switch. `offline` opens the local pick; `offline_switch` then refuses
@@ -1410,13 +1504,23 @@ fn decide_inspect_inner(
     // Settings preferred model: force every surface onto the local home (and
     // block online escape). Setting offline opens the offline:local pick so a
     // cold start still loads the pin instead of pausing with no_route.
+    #[cfg(test)]
+    count_work(|w| w.config_reads += 1);
     if super::local_sidecar::preferred_set(config_dir) {
         local_gate.offline_switch = true;
         local_gate.offline = true;
     }
+    #[cfg(test)]
+    count_work(|w| w.config_reads += 1);
     local_gate.connector_malformed =
         super::session_metrics::malformed_over_threshold(config_dir, call.session)
-            || super::session_metrics::malformed_over_threshold(config_dir, call.episode);
+            || (call.episode != call.session && {
+                #[cfg(test)]
+                count_work(|w| w.config_reads += 1);
+                super::session_metrics::malformed_over_threshold(config_dir, call.episode)
+            });
+    #[cfg(test)]
+    count_work(|w| w.config_reads += 1);
     let services = crate::mcp::connected_service_names();
     local_gate.connector_ask = Some(super::is_connector_ask(call.text, &services));
     let chat_online_first = is_chat_surface(
@@ -1542,6 +1646,8 @@ fn decide_inspect_inner(
             && !super::connectivity::is_cloud_only(call.class)
     });
     let class_key_for_bias = row.map(|r| r.class).unwrap_or(call.class);
+    #[cfg(test)]
+    count_work(|w| w.config_reads += 1);
     let escalate_bias = super::feedback::load(config_dir).bias(class_key_for_bias);
     let same_turn_sticky = if key.is_empty() {
         None
@@ -1628,32 +1734,6 @@ fn decide_inspect_inner(
         })
         || call.class.trim().starts_with("code:")
         || call.class.trim() == "debug";
-    // What casual chat or a cold coding turn would start with nothing loaded yet.
-    let start_candidates: Vec<&str> = installed
-        .iter()
-        .copied()
-        .filter(|id| !super::local::TIERS.contains(id))
-        .collect();
-    let to_start = if coding_turn {
-        super::local_ladder::pick_for_tier(
-            super::local_ladder::LocalSurface::Code,
-            super::local_ladder::LocalTier::Standard,
-            &start_candidates,
-        )
-        .or_else(|| {
-            super::local_ladder::pick_for_tier(
-                super::local_ladder::LocalSurface::Chat,
-                super::local_ladder::LocalTier::Light,
-                &start_candidates,
-            )
-        })
-    } else {
-        super::local_ladder::pick_for_tier(
-            super::local_ladder::LocalSurface::Chat,
-            super::local_ladder::LocalTier::Light,
-            &start_candidates,
-        )
-    };
     let could_start = judged
         && !warm
         && super::local::installed()
@@ -1663,6 +1743,34 @@ fn decide_inspect_inner(
         && local_gate.enabled
         && !local_gate.hard_tool;
     let cold = if could_start {
+        // What casual chat or a cold coding turn would start with nothing loaded yet.
+        let start_candidates: Vec<&str> = installed
+            .iter()
+            .copied()
+            .filter(|id| !super::local::TIERS.contains(id))
+            .collect();
+        let to_start = if coding_turn {
+            super::local_ladder::pick_for_tier(
+                super::local_ladder::LocalSurface::Code,
+                super::local_ladder::LocalTier::Standard,
+                &start_candidates,
+            )
+            .or_else(|| {
+                super::local_ladder::pick_for_tier(
+                    super::local_ladder::LocalSurface::Chat,
+                    super::local_ladder::LocalTier::Light,
+                    &start_candidates,
+                )
+            })
+        } else {
+            super::local_ladder::pick_for_tier(
+                super::local_ladder::LocalSurface::Chat,
+                super::local_ladder::LocalTier::Light,
+                &start_candidates,
+            )
+        };
+        #[cfg(test)]
+        count_work(|w| w.config_reads += 1);
         super::cold_start::window(config_dir, to_start)
     } else {
         super::cold_start::Window::Unknown
@@ -1696,12 +1804,17 @@ fn decide_inspect_inner(
     });
     // Prefer Cloud is the dial (and a one-turn Retry). Always Local / Keep
     // Local / offline already set the local-only gate, so this pin stays off.
-    let prefer_cloud = (route_steer.prefer_cloud || super::prefs::read(config_dir).prefer_cloud)
-        && !route_steer.force_local;
+    let prefer_cloud = (route_steer.prefer_cloud || {
+        #[cfg(test)]
+        count_work(|w| w.config_reads += 1);
+        super::prefs::read(config_dir).prefer_cloud
+    }) && !route_steer.force_local;
     let mut stage = (facing && !retry && call.provider != PROVIDER_GROK_BUILD)
         .then(|| {
             use super::escalate::Frontier;
             use super::stages::{decide, Side, StageInput};
+            #[cfg(test)]
+            count_work(|w| w.stage_evals += 1);
             decide(&StageInput {
                 local_only: code_local_only
                     || local_gate.offline_switch
@@ -1883,6 +1996,8 @@ fn decide_inspect_inner(
     };
     // R3b: a provider you added only with its key and a grant covering this call's data.
     let providers = if call.providers {
+        #[cfg(test)]
+        count_work(|w| w.config_reads += 1);
         super::providers::usable(config_dir, super::providers::call_data(call.sensitive))
     } else {
         Vec::new()
@@ -1896,8 +2011,11 @@ fn decide_inspect_inner(
         latency,
         background: !facing || spend::background_origin(origin),
         providers,
-        chatgpt_plan: call.providers
-            && crate::chatgpt_plan::usable(config_dir, super::providers::call_data(call.sensitive)),
+        chatgpt_plan: call.providers && {
+            #[cfg(test)]
+            count_work(|w| w.config_reads += 1);
+            crate::chatgpt_plan::usable(config_dir, super::providers::call_data(call.sensitive))
+        },
     };
     let prior_escalated = same_turn_prior_escalated;
     // Failover PR 5: size the turn before it runs (a long task goes to Grok,
@@ -1990,6 +2108,8 @@ fn decide_inspect_inner(
         // Failover PR 6: the scorer's hard filters read the quota ledger
         // (PR 3) and the turn's explicitness, decided by the call site.
         quota: {
+            #[cfg(test)]
+            count_work(|w| w.config_reads += 1);
             let mut quota = super::quota::standing(config_dir, now_ms);
             if reg.entitlement.credential == nyx_core::model_registry::Credential::Plan
                 && quota.xai.team_blocked == Some(true)
@@ -2152,10 +2272,14 @@ fn decide_inspect_inner(
         input.episode_model = None;
         input.pin_turns = None;
     }
+    #[cfg(test)]
+    count_work(|w| w.choose_calls += 1);
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);
     if stage_fits && sticky.is_some() && !super::local::is_local_model(&reg, &route.model) {
         input.episode_model = sticky.as_deref();
         input.pin_turns = pin_turns;
+        #[cfg(test)]
+        count_work(|w| w.choose_calls += 1);
         route = Router::choose(&input, &reg, &profiles, &table, now_ms);
     }
     let mut applied_held_local = false;
@@ -2239,6 +2363,14 @@ fn decide_inspect_inner(
     let held = route.rule_ids.iter().any(|r| {
         HELD_RULES.contains(&r.as_str()) || r.starts_with("offline:") || r == "voice:local_only"
     });
+    let openrouter_pick = call
+        .providers
+        .then(|| {
+            #[cfg(test)]
+            count_work(|w| w.config_reads += 1);
+            super::providers::openrouter::pick(config_dir)
+        })
+        .flatten();
     let chosen = (call.providers
         && !applied_held_local
         && !held
@@ -2246,13 +2378,16 @@ fn decide_inspect_inner(
         && !call.adult
         && !super::adult::refusal_prone(call.text)
         && !input.code_local_only
-        && !route_steer.force_local)
+        && !route_steer.force_local
+        && (free_roster_on || (openrouter_pick.is_some() && facing)))
         .then(|| {
             // Local only because nothing in the cloud was open to the router.
             let fallback = route
                 .rule_ids
                 .iter()
                 .any(|r| r == "local:cloud_down" || r == "local:no_keys");
+            #[cfg(test)]
+            count_work(|w| w.config_reads += 1);
             super::free_roster::choose(
                 config_dir,
                 &super::free_roster::Step {
@@ -2330,6 +2465,8 @@ fn decide_inspect_inner(
         view.models.retain(|id, _| {
             !(off && super::providers::is_free_model(id)) && !(trains && trains_on_it(id))
         });
+        #[cfg(test)]
+        count_work(|w| w.choose_calls += 1);
         route = Router::choose(&input, &view, &profiles, &table, now_ms);
         // An empty list falls back to the name the chat holds, which may be a
         // free model or one nobody is signed in for.
@@ -2358,7 +2495,7 @@ fn decide_inspect_inner(
         && input.voice_reply.is_none()
         && input.named_model.is_none()
         && agent_tier.is_none()
-        && super::providers::openrouter::pick(config_dir).is_none();
+        && openrouter_pick.is_none();
     let mut chosen = chosen;
     let mut placed = None;
     let mut paid_reg = None;
@@ -2367,6 +2504,8 @@ fn decide_inspect_inner(
             self as cost, Free, Input, Lane, Local, LocalModel, Pin, Placed, Quota, Reason,
         };
         use super::stages::{Reason as Stage, Side, Verdict};
+        #[cfg(test)]
+        count_work(|w| w.config_reads += 1);
         let free_on = cost::enabled(config_dir);
         let mut task = cost::classify(&cost::Signals {
             text: call.text,
@@ -2407,20 +2546,20 @@ fn decide_inspect_inner(
                 ask_paid.fleet_gpu_available = false;
                 ask_paid.episode_model = sticky.as_deref().filter(|m| view.get(m).is_some());
                 ask_paid.pin_turns = pin_turns.filter(|_| ask_paid.episode_model.is_some());
+                #[cfg(test)]
+                count_work(|w| w.choose_calls += 1);
                 Router::choose(&ask_paid, &view, &profiles, &table, now_ms)
             })
             .filter(|r| !r.no_route && view.get(&r.model).is_some());
         // Free-automatic normally never pays; leaving the free lane on strikes
         // still permits a signed-in paid provider to finish the turn.
-        let paid = paid_route.is_some()
-            && (!super::free_roster::on(config_dir) || matches!(pin, Pin::LeftFree(_)));
+        let paid = paid_route.is_some() && (!free_roster_on || matches!(pin, Pin::LeftFree(_)));
         let need = nyx_core::model_registry::free_roster::Need {
             tools: call.needs_tools,
             vision: call.needs_image || call.images > 0,
             structured: false,
             ctx_tokens: call.ctx_tokens,
         };
-        let quota = Quota::load(config_dir, now_ms);
         let models = super::free_roster::lane_models(
             config_dir,
             &need,
@@ -2429,6 +2568,11 @@ fn decide_inspect_inner(
             &spend.providers,
             now_ms,
         );
+        let quota: Option<Quota> = (!models.is_empty() || before.is_some()).then(|| {
+            #[cfg(test)]
+            count_work(|w| w.config_reads += 1);
+            Quota::load(config_dir, now_ms)
+        });
         let shifts = super::telemetry::free_shifts(config_dir);
         let shift = |c: cost::TaskClass| shifts.get(c.as_str()).copied().unwrap_or(0);
         let best = cost::best_of(&task, &models, shift);
@@ -2473,7 +2617,7 @@ fn decide_inspect_inner(
                 .iter()
                 .find(|m| Some(m.as_str()) == on)
                 .or(models.first())
-                .filter(|_| free_on && quota.open());
+                .filter(|_| free_on && quota.is_some_and(|q| q.open()));
             let long = paid && steps > cost::MOST_FREE_CALLS;
             match wire {
                 Some(wire) if !long => (
@@ -2486,7 +2630,7 @@ fn decide_inspect_inner(
                 _ if paid => (
                     Some(cost::Choice {
                         lane: Lane::Frontier,
-                        reason: Some(if quota.open() {
+                        reason: Some(if quota.is_some_and(|q| q.open()) {
                             Reason::FrontierHard
                         } else {
                             Reason::FrontierFreeQuota
@@ -2502,7 +2646,10 @@ fn decide_inspect_inner(
                 pin,
                 task: &task,
                 local,
-                free: best.as_ref().map(|(_, bar)| Free { bar: *bar, quota }),
+                free: best
+                    .as_ref()
+                    .zip(quota)
+                    .map(|((_, bar), quota)| Free { bar: *bar, quota }),
                 free_on,
                 paid,
                 casual: casual_chat,
@@ -2542,6 +2689,8 @@ fn decide_inspect_inner(
                 ask_here.stage = Some(fits);
                 ask_here.episode_model = None;
                 ask_here.pin_turns = None;
+                #[cfg(test)]
+                count_work(|w| w.choose_calls += 1);
                 let mut picked = Router::choose(&ask_here, &here, &profiles, &table, now_ms);
                 if is_local(&picked) {
                     picked.rule_ids.retain(|r| {
@@ -2612,7 +2761,7 @@ fn decide_inspect_inner(
             routed: routed || (lane == Lane::Local && reason.is_some()),
             reason,
             kind: task.kind(),
-            band: (!models.is_empty() || before.is_some()).then_some(quota.band),
+            band: quota.map(|q| q.band),
             private: call.private(),
             able,
             escape: paid

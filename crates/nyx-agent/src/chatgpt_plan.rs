@@ -190,7 +190,7 @@ pub fn allowed(config_dir: &Path, data: &[DataClass]) -> bool {
 }
 
 pub fn usable(config_dir: &Path, data: &[DataClass]) -> bool {
-    signed_in() && allowed(config_dir, data)
+    allowed(config_dir, data) && signed_in()
 }
 
 pub fn status(config_dir: &Path) -> PlanStatus {

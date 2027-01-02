@@ -1,0 +1,2 @@
+- Remote access: release API and companion long-poll slots before sending each proxy response, so immediate follow-up polls no longer hit spurious busy errors.
+- Router: avoid redundant config, file-lock, and engine marker reads during routing decisions and skip OS keyring lookups when a plan destination has no grant.

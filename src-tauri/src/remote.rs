@@ -1483,6 +1483,34 @@ fn has_bearer_token(auth: Option<&str>) -> bool {
     })
 }
 
+fn finish_node_send(
+    req: Request,
+    status: u16,
+    body: Vec<u8>,
+    content_type: &str,
+    extra: &[(&str, &str)],
+    slot: &mut Option<Slot>,
+    poll_slot: &mut Option<Slot>,
+) {
+    // Release both slots before writing the response so a client observing the
+    // reply (or immediately retrying at MAX_NODE_POLLS) never races the drop.
+    slot.take();
+    poll_slot.take();
+    send(req, status, body, content_type, extra);
+}
+
+fn finish_node_json(
+    req: Request,
+    status: u16,
+    body: &Value,
+    slot: &mut Option<Slot>,
+    poll_slot: &mut Option<Slot>,
+) {
+    slot.take();
+    poll_slot.take();
+    send_json(req, status, body);
+}
+
 fn proxy_node(
     mut req: Request,
     job: &Job,
@@ -1491,6 +1519,7 @@ fn proxy_node(
     subpath: &str,
 ) {
     let mut slot = Some(slot);
+    let mut poll_slot: Option<Slot> = None;
     let origin = req
         .headers()
         .iter()
@@ -1498,19 +1527,23 @@ fn proxy_node(
         .map(|h| h.value.as_str().trim().to_string());
     if let Some(ref origin) = origin {
         if !job.allowed_origins.iter().any(|allowed| allowed == origin) {
-            return send_json(
+            return finish_node_json(
                 req,
                 403,
                 &json!({ "ok": false, "error": "Origin not allowed." }),
+                &mut slot,
+                &mut poll_slot,
             );
         }
     }
     let port = *job.companion_port.lock().unwrap_or_else(|e| e.into_inner());
     let Some(port) = port else {
-        return send_json(
+        return finish_node_json(
             req,
             503,
             &json!({ "ok": false, "error": "Companions are off on this computer." }),
+            &mut slot,
+            &mut poll_slot,
         );
     };
     let method = match req.method() {
@@ -1518,10 +1551,12 @@ fn proxy_node(
         Method::Post => "POST",
         Method::Options => "OPTIONS",
         _ => {
-            return send_json(
+            return finish_node_json(
                 req,
                 405,
                 &json!({ "ok": false, "error": "Method not allowed." }),
+                &mut slot,
+                &mut poll_slot,
             );
         }
     };
@@ -1541,27 +1576,29 @@ fn proxy_node(
         .take(MAX_BODY as u64 + 1)
         .read_to_end(&mut body);
     if read.is_err() || body.len() > MAX_BODY {
-        return send_json(
+        return finish_node_json(
             req,
             413,
             &json!({ "ok": false, "error": "That request is too big." }),
+            &mut slot,
+            &mut poll_slot,
         );
     }
-    let _poll_slot = if subpath == "/next" && method == "GET" && has_bearer_token(auth.as_deref()) {
+    if subpath == "/next" && method == "GET" && has_bearer_token(auth.as_deref()) {
         if node_polls.fetch_add(1, Ordering::SeqCst) >= MAX_NODE_POLLS {
             node_polls.fetch_sub(1, Ordering::SeqCst);
-            return send_json(
+            return finish_node_json(
                 req,
                 503,
                 &json!({ "ok": false, "error": "Too many companion polls." }),
+                &mut slot,
+                &mut poll_slot,
             );
         }
         // Release the API slot while the authenticated long-poll waits.
         slot.take();
-        Some(Slot(node_polls))
-    } else {
-        None
-    };
+        poll_slot = Some(Slot(node_polls));
+    }
     match forward_node_request(
         port,
         method,
@@ -1584,9 +1621,23 @@ fn proxy_node(
                     ));
                 }
             }
-            send(req, status, resp_body, &resp_ctype, &extra);
+            finish_node_send(
+                req,
+                status,
+                resp_body,
+                &resp_ctype,
+                &extra,
+                &mut slot,
+                &mut poll_slot,
+            );
         }
-        Err(err) => send_json(req, 502, &json!({ "ok": false, "error": err })),
+        Err(err) => finish_node_json(
+            req,
+            502,
+            &json!({ "ok": false, "error": err }),
+            &mut slot,
+            &mut poll_slot,
+        ),
     }
 }
 
@@ -4262,60 +4313,163 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn node_next_slot_handoff_and_cap() {
-        use std::net::TcpListener;
+    fn test_node_job(port: Option<u16>) -> Job {
+        Job {
+            pairing: Arc::new(Mutex::new(Pairing::new(Instant::now()))),
+            streams: Streams::default(),
+            chats: Chats::default(),
+            dispatch: Arc::new(|_, _| Ok(json!({}))),
+            assets: Arc::new(|_| None),
+            companion_port: Arc::new(Mutex::new(port)),
+            allowed_origins: Arc::new(Vec::new()),
+            remembered: Arc::new(Mutex::new(crate::remote_devices::RememberedStore::default())),
+            store_dir: None,
+        }
+    }
 
-        fn test_job(port: u16) -> Job {
-            Job {
-                pairing: Arc::new(Mutex::new(Pairing::new(Instant::now()))),
-                streams: Streams::default(),
-                chats: Chats::default(),
-                dispatch: Arc::new(|_, _| Ok(json!({}))),
-                assets: Arc::new(|_| None),
-                companion_port: Arc::new(Mutex::new(Some(port))),
-                allowed_origins: Arc::new(Vec::new()),
-                remembered: Arc::new(Mutex::new(crate::remote_devices::RememberedStore::default())),
-                store_dir: None,
+    fn read_http_headers(sock: &mut std::net::TcpStream) -> bool {
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 512];
+        while buf.len() < 16 * 1024 {
+            match sock.read(&mut chunk) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    struct NodeProxyHarness {
+        server: Arc<Server>,
+        server_port: u16,
+        upstream_port: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        release_tx: Option<mpsc::Sender<()>>,
+        arrived_rx: mpsc::Receiver<()>,
+        in_flight: Arc<AtomicUsize>,
+        node_polls: Arc<AtomicUsize>,
+        worker_handle: Option<std::thread::JoinHandle<()>>,
+        upstream_handle: Option<std::thread::JoinHandle<()>>,
+        handlers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    }
+
+    impl NodeProxyHarness {
+        fn start(companion_enabled: bool, upstream_behaviors: Vec<bool>) -> Self {
+            use std::net::TcpListener;
+            let upstream = TcpListener::bind("127.0.0.1:0").expect("bind mock companion");
+            let upstream_port = upstream.local_addr().unwrap().port();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let stop_up = Arc::clone(&stop);
+            let upstream_handle = std::thread::spawn(move || {
+                for send_ok in upstream_behaviors {
+                    let Ok((mut sock, _)) = upstream.accept() else {
+                        break;
+                    };
+                    if stop_up.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if !read_http_headers(&mut sock) {
+                        continue;
+                    }
+                    let _ = arrived_tx.send(());
+                    if send_ok {
+                        if release_rx.recv().is_err() || stop_up.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    // When send_ok is false, close immediately without replying to trigger 502.
+                }
+            });
+
+            let server = Arc::new(Server::http("127.0.0.1:0").expect("bind test server"));
+            let server_port = server.server_addr().to_ip().unwrap().port();
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let node_polls = Arc::new(AtomicUsize::new(0));
+            let handlers = Arc::new(Mutex::new(Vec::new()));
+            let server_loop = Arc::clone(&server);
+            let in_flight_loop = Arc::clone(&in_flight);
+            let node_polls_loop = Arc::clone(&node_polls);
+            let handlers_loop = Arc::clone(&handlers);
+            let stop_srv = Arc::clone(&stop);
+            let worker_handle = std::thread::spawn(move || {
+                for req in server_loop.incoming_requests() {
+                    if stop_srv.load(Ordering::SeqCst) {
+                        drop(req);
+                        break;
+                    }
+                    in_flight_loop.fetch_add(1, Ordering::SeqCst);
+                    let slot = Slot(Arc::clone(&in_flight_loop));
+                    let polls = Arc::clone(&node_polls_loop);
+                    let job = test_node_job(companion_enabled.then_some(upstream_port));
+                    let h = std::thread::spawn(move || proxy_node(req, &job, slot, polls, "/next"));
+                    handlers_loop
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(h);
+                }
+            });
+
+            Self {
+                server,
+                server_port,
+                upstream_port,
+                stop,
+                release_tx: Some(release_tx),
+                arrived_rx,
+                in_flight,
+                node_polls,
+                worker_handle: Some(worker_handle),
+                upstream_handle: Some(upstream_handle),
+                handlers,
             }
         }
 
-        // Mock upstream companion that notifies when a request arrives and waits for release.
-        let upstream = TcpListener::bind("127.0.0.1:0").expect("bind mock companion");
-        let upstream_port = upstream.local_addr().unwrap().port();
-        let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        let upstream_handle = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut sock, _) = upstream.accept().expect("accept upstream");
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf);
-                arrived_tx.send(()).unwrap();
-                let _ = release_rx.lock().unwrap().recv();
-                let _ = sock.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                );
+        fn release(&self) {
+            if let Some(tx) = &self.release_tx {
+                let _ = tx.send(());
             }
-        });
+        }
+    }
 
-        let server = Arc::new(Server::http("127.0.0.1:0").expect("bind test server"));
-        let server_port = server.server_addr().to_ip().unwrap().port();
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let node_polls = Arc::new(AtomicUsize::new(0));
-        let server_loop = Arc::clone(&server);
-        let in_flight_loop = Arc::clone(&in_flight);
-        let node_polls_loop = Arc::clone(&node_polls);
-        let worker_handle = std::thread::spawn(move || {
-            for _ in 0..3 {
-                let req = server_loop.recv().expect("recv req");
-                in_flight_loop.fetch_add(1, Ordering::SeqCst);
-                let slot = Slot(Arc::clone(&in_flight_loop));
-                let polls = Arc::clone(&node_polls_loop);
-                let job = test_job(upstream_port);
-                std::thread::spawn(move || proxy_node(req, &job, slot, polls, "/next"));
+    impl Drop for NodeProxyHarness {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.release_tx.take();
+            self.server.unblock();
+            let _ = std::net::TcpStream::connect_timeout(
+                &SocketAddr::from(([127, 0, 0, 1], self.upstream_port)),
+                Duration::from_millis(200),
+            );
+            if let Some(w) = self.worker_handle.take() {
+                let _ = w.join();
             }
-        });
+            let handles =
+                std::mem::take(&mut *self.handlers.lock().unwrap_or_else(|e| e.into_inner()));
+            for h in handles {
+                let _ = h.join();
+            }
+            if let Some(u) = self.upstream_handle.take() {
+                let _ = u.join();
+            }
+        }
+    }
+
+    #[test]
+    fn node_next_slot_handoff_and_cap() {
+        let harness = NodeProxyHarness::start(true, vec![true, true]);
+        let server_port = harness.server_port;
 
         // 1. Authenticated GET /next releases in_flight and holds node_polls.
         let auth_client = std::thread::spawn(move || {
@@ -4329,28 +4483,34 @@ mod tests {
                 &[],
             )
         });
-        arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
-        assert_eq!(node_polls.load(Ordering::SeqCst), 1);
-        release_tx.send(()).unwrap();
+        harness
+            .arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(harness.in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.node_polls.load(Ordering::SeqCst), 1);
+        harness.release();
         let (status, _, _, _) = auth_client.join().unwrap().unwrap();
         assert_eq!(status, 200);
-        assert_eq!(node_polls.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.node_polls.load(Ordering::SeqCst), 0);
 
         // 2. Unauthenticated GET /next keeps in_flight and does not consume node_polls.
         let unauth_client = std::thread::spawn(move || {
             forward_node_request(server_port, "GET", "/next", None, None, None, &[])
         });
-        arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(in_flight.load(Ordering::SeqCst), 1);
-        assert_eq!(node_polls.load(Ordering::SeqCst), 0);
-        release_tx.send(()).unwrap();
+        harness
+            .arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(harness.in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.node_polls.load(Ordering::SeqCst), 0);
+        harness.release();
         let (status, _, _, _) = unauth_client.join().unwrap().unwrap();
         assert_eq!(status, 200);
-        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.in_flight.load(Ordering::SeqCst), 0);
 
         // 3. Authenticated GET /next returns 503 when node_polls is at MAX_NODE_POLLS.
-        node_polls.store(MAX_NODE_POLLS, Ordering::SeqCst);
+        harness.node_polls.store(MAX_NODE_POLLS, Ordering::SeqCst);
         let (status, _, _, _) = forward_node_request(
             server_port,
             "GET",
@@ -4362,9 +4522,146 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status, 503);
-        assert_eq!(node_polls.load(Ordering::SeqCst), MAX_NODE_POLLS);
+        assert_eq!(harness.node_polls.load(Ordering::SeqCst), MAX_NODE_POLLS);
+        assert_eq!(harness.in_flight.load(Ordering::SeqCst), 0);
+    }
 
-        worker_handle.join().unwrap();
-        upstream_handle.join().unwrap();
+    #[test]
+    fn node_next_immediate_followup_reuses_freed_slot_on_success_and_error() {
+        // 1. Upstream success (200) frees the final poll slot before replying so
+        // an immediate follow-up poll is never rejected with 503.
+        let harness = NodeProxyHarness::start(true, vec![true, true, false, true]);
+        let server_port = harness.server_port;
+        harness
+            .node_polls
+            .store(MAX_NODE_POLLS - 1, Ordering::SeqCst);
+
+        let first = std::thread::spawn(move || {
+            forward_node_request(
+                server_port,
+                "GET",
+                "/next",
+                None,
+                Some("Bearer dev-token"),
+                None,
+                &[],
+            )
+        });
+        harness
+            .arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(harness.node_polls.load(Ordering::SeqCst), MAX_NODE_POLLS);
+        assert_eq!(harness.in_flight.load(Ordering::SeqCst), 0);
+        harness.release();
+        let (status, _, _, _) = first.join().unwrap().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            harness.node_polls.load(Ordering::SeqCst),
+            MAX_NODE_POLLS - 1
+        );
+        assert_eq!(harness.in_flight.load(Ordering::SeqCst), 0);
+
+        let followup = std::thread::spawn(move || {
+            forward_node_request(
+                server_port,
+                "GET",
+                "/next",
+                None,
+                Some("Bearer dev-token"),
+                None,
+                &[],
+            )
+        });
+        harness
+            .arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(harness.node_polls.load(Ordering::SeqCst), MAX_NODE_POLLS);
+        harness.release();
+        let (status, _, _, _) = followup.join().unwrap().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            harness.node_polls.load(Ordering::SeqCst),
+            MAX_NODE_POLLS - 1
+        );
+        assert_eq!(harness.in_flight.load(Ordering::SeqCst), 0);
+
+        // 2. Upstream error (502) also frees both slots before replying.
+        let (status, _, _, _) = forward_node_request(
+            server_port,
+            "GET",
+            "/next",
+            None,
+            Some("Bearer dev-token"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(status, 502);
+        harness
+            .arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            harness.node_polls.load(Ordering::SeqCst),
+            MAX_NODE_POLLS - 1
+        );
+        assert_eq!(harness.in_flight.load(Ordering::SeqCst), 0);
+
+        let after_err = std::thread::spawn(move || {
+            forward_node_request(
+                server_port,
+                "GET",
+                "/next",
+                None,
+                Some("Bearer dev-token"),
+                None,
+                &[],
+            )
+        });
+        harness
+            .arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(harness.node_polls.load(Ordering::SeqCst), MAX_NODE_POLLS);
+        harness.release();
+        let (status, _, _, _) = after_err.join().unwrap().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            harness.node_polls.load(Ordering::SeqCst),
+            MAX_NODE_POLLS - 1
+        );
+        assert_eq!(harness.in_flight.load(Ordering::SeqCst), 0);
+
+        // 3. Early error responses (403 disallowed origin, 503 companions off)
+        // also release in_flight before replying.
+        let (status, _, _, _) = forward_node_request(
+            server_port,
+            "GET",
+            "/next",
+            Some("https://evil.example"),
+            Some("Bearer dev-token"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(status, 403);
+        assert_eq!(harness.in_flight.load(Ordering::SeqCst), 0);
+        drop(harness);
+
+        let off = NodeProxyHarness::start(false, vec![]);
+        let (status, _, _, _) = forward_node_request(
+            off.server_port,
+            "GET",
+            "/next",
+            None,
+            Some("Bearer dev-token"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(status, 503);
+        assert_eq!(off.in_flight.load(Ordering::SeqCst), 0);
     }
 }
