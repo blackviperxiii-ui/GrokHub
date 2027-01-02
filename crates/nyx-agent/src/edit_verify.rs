@@ -11,6 +11,7 @@
 //! the tests. Missing lint is a logged skip, not a failure.
 
 pub(crate) mod e2e;
+pub(crate) mod outcome;
 pub(crate) mod scope;
 pub mod timeouts;
 
@@ -121,6 +122,7 @@ pub struct EditVerifyState {
     /// detected verification kind when the turn finishes.
     manual_candidates: Vec<String>,
     live: LiveLink,
+    manual: outcome::Manual,
 }
 
 impl EditVerifyState {
@@ -145,6 +147,7 @@ impl EditVerifyState {
         }
         self.edit_gen += 1;
         self.manual_candidates.clear();
+        self.manual_reset();
         if let Some(live) = &self.live.0 {
             let mut data = locked(&live.data);
             data.edit_gen = self.edit_gen;
@@ -270,6 +273,7 @@ impl EditVerifyState {
         turns.retain(|t| t.strong_count() > 0);
         turns.push(Arc::downgrade(&live));
         self.live = LiveLink(Some(live));
+        self.judge_strictly(conversation);
     }
 
     /// True when code edits remain unverified, or a lint failure was edited
@@ -2347,3 +2351,6 @@ mod tests {
             .ends_with("Output:\n```\n(no output)\n```"));
     }
 }
+
+#[cfg(test)]
+mod outcome_tests;
