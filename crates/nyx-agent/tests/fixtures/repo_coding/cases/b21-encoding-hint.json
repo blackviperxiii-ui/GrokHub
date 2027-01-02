@@ -3,7 +3,7 @@
   "area": "hints",
   "finding": "B21",
   "fix": "F14",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "text",
   "latin1": {
     "c.txt": "café\nline\n"

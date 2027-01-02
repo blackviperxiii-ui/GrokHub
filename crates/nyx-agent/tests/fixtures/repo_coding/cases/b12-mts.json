@@ -3,7 +3,7 @@
   "area": "scope",
   "finding": "B12",
   "fix": "F6",
-  "recorded": "fail",
+  "recorded": "pass",
   "files": {
     "package.json": "{\"name\": \"app\", \"version\": \"1.0.0\", \"scripts\": {\"test\": \"node --test\"}}\n",
     "a.mts": "export const add = (a: number, b: number) => a - b;\n"

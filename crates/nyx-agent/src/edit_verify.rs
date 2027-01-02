@@ -12,6 +12,7 @@
 
 pub(crate) mod e2e;
 pub(crate) mod outcome;
+mod owner;
 pub(crate) mod scope;
 pub mod timeouts;
 
@@ -136,6 +137,12 @@ impl EditVerifyState {
     /// [`note_edit`](Self::note_edit) for a known project, where a stylesheet
     /// or page counts too when a browser check can cover it.
     pub fn note_edit_in(&mut self, workspace: &Path, path: &str) {
+        if self.owned() {
+            if self.wants_check(workspace, path) {
+                self.arm(path.trim());
+            }
+            return;
+        }
         if is_code_path(path) || (e2e::is_ui_asset(path) && e2e::runner(workspace).is_some()) {
             self.arm(path.trim());
         }
@@ -223,8 +230,13 @@ impl EditVerifyState {
         if self.edit_gen == 0 {
             return;
         }
-        let detected = plan_verification(workspace, modified_paths)
-            .or_else(|| plan_verification(workspace, &self.edited_paths));
+        let detected = if self.owned() {
+            self.detect(workspace, modified_paths)
+                .or_else(|| self.detect(workspace, &self.edited_paths))
+        } else {
+            plan_verification(workspace, modified_paths)
+                .or_else(|| plan_verification(workspace, &self.edited_paths))
+        };
         let candidates = std::mem::take(&mut self.manual_candidates);
         for command in candidates {
             if detected
@@ -585,6 +597,9 @@ pub fn chat_test_plan(conversation: Option<&str>, workspace: &Path) -> Option<Ve
         .and_then(|id| find_live(id, workspace))
         .map(|t| locked(&t.data).edited_paths.clone())
         .unwrap_or_default();
+    if conversation.is_some_and(crate::code_guard::is_project_chat) {
+        return owner::chat_plan(workspace, &paths);
+    }
     plan_verification(workspace, &paths).or_else(|| plan_project_check(workspace))
 }
 
@@ -675,6 +690,10 @@ pub fn no_detector_banner(modified_paths: &[String]) -> String {
         .map(String::as_str)
         .filter(|p| is_code_path(p))
         .collect();
+    banner_for(&files)
+}
+
+fn banner_for(files: &[&str]) -> String {
     if files.is_empty() {
         return "NOT VERIFIED: no test or build command was found for these code changes."
             .to_string();
@@ -1312,22 +1331,27 @@ pub fn plan_verification(workspace: &Path, modified_paths: &[String]) -> Option<
 /// cover them (or the whole suite when that can't be told), the type check or
 /// dependents those tests leave out, and a browser smoke check for UI files.
 pub fn plan_edit_checks(workspace: &Path, modified_paths: &[String]) -> Vec<EditCheck> {
-    let mut checks = Vec::new();
-    if let Some(found) = detect_command(workspace, modified_paths) {
-        // One crate's tests are already a guess, not what to fall back on.
-        let full = if found.kind == "cargo-crate" && !scope::is_only_package(workspace) {
-            scope::check("cargo", "cargo test".to_string())
-        } else {
-            found
-        };
-        let type_check = (full.kind == "npm-test")
-            .then(|| scope::type_check(workspace))
-            .flatten();
-        checks = scope::narrow(workspace, modified_paths, &full)
-            .unwrap_or_else(|| vec![EditCheck::whole(full)]);
-        checks.extend(type_check.map(EditCheck::whole));
-    }
+    let mut checks = detect_command(workspace, modified_paths)
+        .map(|found| checks_for(workspace, modified_paths, found))
+        .unwrap_or_default();
     checks.extend(e2e::smoke(workspace, modified_paths).map(EditCheck::whole));
+    checks
+}
+
+/// The checks that stand in for `found` when `modified_paths` changed.
+fn checks_for(workspace: &Path, modified_paths: &[String], found: VerifyCommand) -> Vec<EditCheck> {
+    // One crate's tests are already a guess, not what to fall back on.
+    let full = if found.kind == "cargo-crate" && !scope::is_only_package(workspace) {
+        scope::check("cargo", "cargo test".to_string())
+    } else {
+        found
+    };
+    let type_check = (full.kind == "npm-test")
+        .then(|| scope::type_check(workspace))
+        .flatten();
+    let mut checks = scope::narrow(workspace, modified_paths, &full)
+        .unwrap_or_else(|| vec![EditCheck::whole(full)]);
+    checks.extend(type_check.map(EditCheck::whole));
     checks
 }
 
@@ -1589,10 +1613,17 @@ pub fn run_verify(
     if let Some(mock) = next_test_override(workspace, cmd) {
         return mock;
     }
-    let args = serde_json::json!({ "command": cmd.command });
     let limit = timeouts::timeout_ms(workspace, cmd.kind);
-    let mut out =
-        crate::tools::shell::run_limited(workspace, session, &args, limit, stop, None, None);
+    // A nested project's check starts in its folder, on every shell.
+    let nested = session
+        .filter(|s| crate::code_guard::is_project_chat(s))
+        .and_then(|_| owner::split(&cmd.command));
+    let (cwd, command) = match nested {
+        Some((dir, command)) => (workspace.join(dir), command),
+        None => (workspace.to_path_buf(), cmd.command.as_str()),
+    };
+    let args = serde_json::json!({ "command": command });
+    let mut out = crate::tools::shell::run_limited(&cwd, session, &args, limit, stop, None, None);
     if out.error_kind == Some(crate::tools::ToolErrorKind::Timeout) {
         out.text.push_str(&timeouts::hint(cmd.kind, limit));
     }
@@ -2354,3 +2385,6 @@ mod tests {
 
 #[cfg(test)]
 mod outcome_tests;
+
+#[cfg(test)]
+mod owner_tests;

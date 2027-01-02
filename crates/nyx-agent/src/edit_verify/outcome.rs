@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 
-use super::{
-    classify_check, detect_command, is_lint_command, CheckKind, EditVerifyState, MAX_ATTEMPTS,
-};
+use super::{classify_check, is_lint_command, CheckKind, EditVerifyState, MAX_ATTEMPTS};
 use crate::tasks::TaskState;
 
 /// What one manual check came to.
@@ -338,6 +336,12 @@ pub(crate) fn judge(cmd: &str, ok: bool, output: &str, tests: bool) -> Option<Ou
     })
 }
 
+impl Manual {
+    pub(super) fn strict(&self) -> bool {
+        self.on
+    }
+}
+
 impl EditVerifyState {
     pub(super) fn judge_strictly(&mut self, session: &str) {
         self.manual.on = crate::code_guard::is_project_chat(session);
@@ -349,7 +353,7 @@ impl EditVerifyState {
     }
 
     fn plans_tests(&self, workspace: &Path) -> bool {
-        detect_command(workspace, &self.edited_paths)
+        self.detect(workspace, &self.edited_paths)
             .is_some_and(|d| segments(&d.command).iter().any(|s| runs_tests(s.text)))
     }
 
@@ -396,7 +400,8 @@ impl EditVerifyState {
         let mut outcome = judge(command, ok, output, self.plans_tests(workspace));
         if ok
             && outcome == Some(Outcome::Unknown)
-            && detect_command(workspace, &self.edited_paths)
+            && self
+                .detect(workspace, &self.edited_paths)
                 .is_some_and(|d| d.command.trim() == command.trim())
             && !ran_nothing(&clean(output))
         {
@@ -447,7 +452,9 @@ impl EditVerifyState {
         let Some(hub) = hub.filter(|_| !pending.is_empty()) else {
             return;
         };
-        let kind = detect_command(workspace, &self.edited_paths).map_or("", |d| d.kind);
+        let kind = self
+            .detect(workspace, &self.edited_paths)
+            .map_or("", |d| d.kind);
         let limit = Duration::from_millis(super::timeouts::timeout_ms(workspace, kind));
         let deadline = Instant::now() + limit;
         for (id, command) in pending {

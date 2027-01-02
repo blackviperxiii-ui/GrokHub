@@ -124,6 +124,28 @@ pub(super) fn smoke(workspace: &Path, paths: &[String]) -> Option<VerifyCommand>
     })
 }
 
+/// The smoke checks for `paths` from the workspace root, each from the
+/// nearest folder with a browser runner.
+pub(super) fn smokes(workspace: &Path, paths: &[String]) -> Vec<(String, VerifyCommand)> {
+    let mut by: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for path in paths {
+        if let Some(dir) = super::owner::browser_dir(workspace, path) {
+            let inner = if dir.is_empty() {
+                path.as_str()
+            } else {
+                &path[dir.len() + 1..]
+            };
+            by.entry(dir).or_default().push(inner.to_string());
+        }
+    }
+    by.into_iter()
+        .filter_map(|(dir, inner)| {
+            let cmd = smoke(&workspace.join(&dir), &inner)?;
+            Some((dir, cmd))
+        })
+        .collect()
+}
+
 fn specs(workspace: &Path, runner: Runner) -> Option<Vec<(String, String)>> {
     let files = scope::files(workspace)?;
     Some(

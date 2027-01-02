@@ -3,7 +3,7 @@
   "area": "hints",
   "finding": "B21",
   "fix": "F14",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go",
   "turns": [
     {

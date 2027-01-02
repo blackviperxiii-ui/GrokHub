@@ -3,7 +3,7 @@
   "area": "scope",
   "finding": "B11",
   "fix": "F6",
-  "recorded": "fail",
+  "recorded": "pass",
   "files": {
     "Cargo.toml": "[workspace]\nmembers = [\"core\"]\nexclude = [\"app\"]\nresolver = \"2\"\n",
     "core/Cargo.toml": "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",

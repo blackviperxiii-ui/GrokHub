@@ -3,7 +3,7 @@
   "area": "scope",
   "finding": "B11",
   "fix": "F6",
-  "recorded": "fail",
+  "recorded": "pass",
   "files": {
     "svc/go.mod": "module ex\n\ngo 1.21\n",
     "svc/a.go": "package ex\n\nfunc Add(a, b int) int { return a - b }\n",

@@ -13,6 +13,44 @@ use serde_json::Value;
 pub const FAILED_READ_NUDGE: &str =
     "\nThat path failed to read. Use list_dir, glob, or grep to find the real path rather than guessing.";
 
+/// Whether a failed `name` call in `session` gets [`FAILED_READ_NUDGE`]. A
+/// project chat gets it only when the path itself is wrong: missing, or a
+/// file where a folder belongs and the reverse.
+pub(crate) fn wants_path_hint(
+    session: &str,
+    workspace: &Path,
+    name: &str,
+    arguments: &str,
+) -> bool {
+    if !crate::code_guard::is_project_chat(session) {
+        return true;
+    }
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let field = if name == "read_file" {
+        "target_file"
+    } else {
+        "path"
+    };
+    let raw = args.get(field).and_then(Value::as_str).unwrap_or("").trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let Ok(path) = crate::tools::reach(workspace, raw) else {
+        return false;
+    };
+    match fs::metadata(path) {
+        Ok(meta) => match name {
+            "read_file" => meta.is_dir(),
+            "list_dir" => !meta.is_dir(),
+            _ => false,
+        },
+        Err(err) => matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
 /// Tools whose successful outputs establish grounded read evidence for files/dirs.
 pub fn is_read_lookup_tool(name: &str) -> bool {
     matches!(name, "read_file" | "grep" | "list_dir")
@@ -930,3 +968,7 @@ mod tests {
         let _ = fs::remove_dir_all(&external);
     }
 }
+
+#[cfg(test)]
+#[path = "grounding_hint_tests.rs"]
+mod hint_tests;
