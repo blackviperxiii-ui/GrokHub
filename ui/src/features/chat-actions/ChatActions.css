@@ -93,3 +93,15 @@
   border-radius: 6px;
   background: color-mix(in srgb, var(--accent) 16%, transparent);
 }
+
+.chat-action-message {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 4px 0;
+  resize: vertical;
+  font: inherit;
+}
+
+.chat-action-card > .chat-action-files {
+  flex-basis: 100%;
+}

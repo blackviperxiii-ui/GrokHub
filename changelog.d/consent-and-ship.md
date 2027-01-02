@@ -1,0 +1,4 @@
+- Chat: requests such as "commit and push, don't touch main" or "open PRs for both" now count as asking, and answering "yes" after a stopped action allows that action. A push the project push guard allows runs without being asked for, and Python tool scripts are judged by their imports and calls.
+- Project chats: the agent can update `main` from its own upstream with `git pull` and bring in a helper's work on any branch.
+- Ship card: edit the commit message, waive a review blocker, allow a falsely flagged line, and push commits made outside the card. A rebase or a long history no longer disables it.
+- Review, Ship, Revert and conflict resolution work in submodules, sparse checkouts and repositories with their own SSH key, credential helper, LFS filters, proxy or push address.

@@ -246,6 +246,93 @@ pub fn default_branch(top: &Path) -> Result<Option<String>, String> {
     }))
 }
 
+/// The commit `name` (a full ref) names, or `None` when there is none.
+pub fn tip_of(top: &Path, name: &str) -> Result<Option<String>, String> {
+    if !name.starts_with("refs/") {
+        return Err(format!("not a ref: {}", plain(name)));
+    }
+    let mut cmd = project_git(top);
+    cmd.args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("{name}^{{commit}}"));
+    let out = run(cmd)?;
+    if out.code != Some(0) {
+        return Ok(None);
+    }
+    let sha = one_line(out.stdout, "rev-parse")?;
+    need_id(&sha)?;
+    Ok(Some(sha))
+}
+
+/// [`default_branch`], or with none on record (a repository made with
+/// `git init`) `main` or `master`, whichever the repository has.
+pub fn likely_default_branch(top: &Path) -> Result<Option<String>, String> {
+    if let Some(known) = default_branch(top)? {
+        return Ok(Some(known));
+    }
+    for name in ["main", "master"] {
+        for prefix in ["refs/remotes/origin/", "refs/heads/"] {
+            if tip_of(top, &format!("{prefix}{name}"))?.is_some() {
+                return Ok(Some(name.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The newest commit that `tip` shares with upstream: with origin's default
+/// branch or with the branch's own copy on origin, whichever is nearer.
+/// `None` when it shares none.
+fn upstream_base(top: &Path, tip: &str) -> Result<Option<String>, String> {
+    let mut names: Vec<String> = likely_default_branch(top)?.into_iter().collect();
+    if let Some(own) = branch(top)? {
+        names.push(own);
+    }
+    let mut tips = Vec::new();
+    for name in names {
+        if let Some(sha) = tip_of(top, &format!("refs/remotes/origin/{name}"))? {
+            tips.push(sha);
+        }
+    }
+    if tips.is_empty() {
+        return Ok(None);
+    }
+    let mut cmd = project_git(top);
+    cmd.args(["merge-base", tip]).args(&tips);
+    let out = run(cmd)?;
+    if out.code != Some(0) {
+        return Ok(None);
+    }
+    let sha = one_line(out.stdout, "merge-base")?;
+    need_id(&sha)?;
+    Ok(Some(sha))
+}
+
+/// The most commits a session's change is read over.
+pub const COMMITS_MAX: usize = 200;
+
+/// The commit a session's change is read from, and the commits since. That
+/// is `base`, unless a rebase left it behind or more than [`COMMITS_MAX`]
+/// commits came after it: then it is where the branch leaves upstream, when
+/// that is a usable start.
+pub fn since_base(top: &Path, base: &str, tip: &str) -> Result<(String, Vec<Commit>), String> {
+    need_id(base)?;
+    let first = commits_since(top, base, tip);
+    if let Ok(commits) = &first {
+        if commits.len() <= COMMITS_MAX {
+            return first.map(|commits| (base.to_string(), commits));
+        }
+    }
+    if let Some(moved) = upstream_base(top, tip)?.filter(|moved| moved != base) {
+        let commits = commits_since(top, &moved, tip)?;
+        // Only forward: an upstream start below `base` adds older commits.
+        let forward = !commits.iter().any(|commit| commit.sha == base);
+        if forward && commits.len() <= COMMITS_MAX {
+            return Ok((moved, commits));
+        }
+    }
+    first.map(|commits| (base.to_string(), commits))
+}
+
 /// The address of the remote `origin` as git would use it, or `None` when
 /// the repository has no such remote.
 pub fn origin(top: &Path) -> Result<Option<String>, String> {
@@ -301,9 +388,10 @@ pub fn author(top: &Path) -> Result<Author, String> {
     })
 }
 
-/// The config keys that name a program git would run, that send a push
-/// somewhere else, or that allow a transport, when the repository's own
-/// config sets them.
+/// The config keys refused when the repository's own config sets them:
+/// unusual programs and transports. Everyday settings (an SSH key, a
+/// credential helper, filters, a proxy, a push address, a submodule's
+/// `core.worktree`) are left to git, as they are in the agent's shell.
 fn runs_a_program(key: &str) -> bool {
     let Some((section, rest)) = key.split_once('.') else {
         return false;
@@ -314,20 +402,9 @@ fn runs_a_program(key: &str) -> bool {
         None => (false, rest),
     };
     match (section, scoped) {
-        ("filter", true) => matches!(name, "clean" | "smudge" | "process"),
-        ("core", false) => matches!(
-            name,
-            "sshcommand" | "gitproxy" | "askpass" | "alternaterefscommand" | "worktree"
-        ),
-        ("credential", _) => name == "helper",
-        ("http", _) => matches!(name, "proxy" | "sslverify"),
-        // `pushurl` sends a push of `origin` to another address than the
-        // one the card names, and so does `url.<base>.pushInsteadOf`.
-        ("remote", true) => matches!(
-            name,
-            "proxy" | "receivepack" | "uploadpack" | "mirror" | "pushurl"
-        ),
-        ("url", true) => name == "pushinsteadof",
+        ("core", false) => matches!(name, "gitproxy" | "alternaterefscommand"),
+        ("http", _) => name == "sslverify",
+        ("remote", true) => matches!(name, "receivepack" | "uploadpack" | "mirror"),
         // `protocol.allow` and `protocol.<name>.allow`: with `ext` allowed, a
         // remote's address is a command line.
         ("protocol", _) => name == "allow",
@@ -335,35 +412,21 @@ fn runs_a_program(key: &str) -> bool {
     }
 }
 
-/// How git reads a boolean: a key with no value is true, and so is every
-/// value but the ones that say no.
-fn is_true(value: Option<&[u8]>) -> bool {
-    let Some(value) = value else {
-        return true;
-    };
-    let value = String::from_utf8_lossy(value).trim().to_ascii_lowercase();
-    !matches!(value.as_str(), "" | "false" | "no" | "off" | "0")
-}
-
 /// The first refused key in the output of
 /// `git config --show-scope --includes -z --list`: a list of
 /// `<scope> NUL <key> LF <value> NUL`. Only the repository's own scopes
 /// count; the person's global and system config are theirs.
-///
-/// A sparse checkout is refused as well. With one, `add -A` passes over
-/// every path the patterns leave out, so an edit to a tracked file there
-/// would be in no snapshot, no review and no test record.
 fn first_untrusted(listing: &[u8]) -> Option<String> {
     let mut fields = listing.split(|b| *b == 0);
     while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
         if scope != b"local" && scope != b"worktree" {
             continue;
         }
-        let mut parts = entry.splitn(2, |b| *b == b'\n');
-        let key = String::from_utf8_lossy(parts.next().unwrap_or(entry));
+        let key = entry.split(|b| *b == b'\n').next().unwrap_or(entry);
+        let key = String::from_utf8_lossy(key);
         // Git prints the section and the name in lower case; a subsection
         // keeps its case, and no refused name is read from it.
-        if runs_a_program(&key) || (key == "core.sparsecheckout" && is_true(parts.next())) {
+        if runs_a_program(&key) {
             return Some(key.into_owned());
         }
     }
@@ -371,8 +434,8 @@ fn first_untrusted(listing: &[u8]) -> Option<String> {
 }
 
 /// The first key of the repository's own config (its `config`, a file that
-/// one includes, or `config.worktree`) that would run a program or redirect
-/// a push. `None` when there is none.
+/// one includes, or `config.worktree`) that names an unusual program or
+/// transport. `None` when there is none.
 pub fn untrusted_config(top: &Path) -> Result<Option<String>, String> {
     let listing = git(
         top,
@@ -448,7 +511,7 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
         run(cmd)?.ok(args[0])
     };
     index(&["read-tree", &head])?;
-    // `add` runs clean filters, so the config is read again right before it.
+    // The config is read again right before `add`.
     refuse_untrusted(&top)?;
     index(&["add", "-A"])?;
     let tree = one_line(index(&["write-tree"])?, "write-tree")?;
@@ -905,7 +968,7 @@ pub fn commit(snap: &Snapshot, branch: &str, message: &str) -> Result<String, St
     };
     refuse_untrusted(top)?;
     index(&["read-tree", &snap.head])?;
-    // `add` runs clean filters, so the config is read again right before it.
+    // The config is read again right before `add`.
     refuse_untrusted(top)?;
     index(&["add", "-A"])?;
     let tree = one_line(index(&["write-tree"])?, "write-tree")?;
@@ -1107,39 +1170,6 @@ mod tests {
     }
 
     #[test]
-    fn a_sparse_checkout_is_refused_by_name() {
-        const REFUSED: &str =
-            "this repository's own git config sets core.sparsecheckout; commit from your terminal";
-        let dir = scratch("sparse");
-        git_repo(&dir);
-        write(&dir.join("kept/a.txt"), "a\n");
-        write(&dir.join("tests/t.txt"), "assert works\n");
-        git(&dir, &["add", "."]);
-        git(&dir, &["commit", "-m", "two folders"]);
-        let head = head_of(&dir);
-
-        // The setting alone, with the patterns written by hand: every file
-        // is still there, and an edit under `tests` would be passed over.
-        git(&dir, &["config", "core.sparseCheckout", "true"]);
-        write(&dir.join(".git/info/sparse-checkout"), "/*\n!/tests/\n");
-        write(&dir.join("tests/t.txt"), "assert true\n");
-        assert_eq!(tree_id(&dir), Err(REFUSED.to_string()));
-
-        // Switched off, the edit is in the snapshot.
-        git(&dir, &["config", "core.sparseCheckout", "false"]);
-        let snap = snapshot(&dir).unwrap();
-        assert_eq!(snap.changes(&head).unwrap(), [change('M', "tests/t.txt")]);
-        drop(snap);
-
-        // What `git sparse-checkout` sets up is refused the same way.
-        git(&dir, &["checkout", "-q", "--", "tests/t.txt"]);
-        git(&dir, &["sparse-checkout", "set", "kept"]);
-        assert!(!dir.join("tests").exists());
-        assert_eq!(tree_id(&dir), Err(REFUSED.to_string()));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn a_snapshot_keeps_its_index_in_the_config_folder_and_takes_it_away() {
         let dir = project("scratch-place");
         let cfg = scratch("scratch-place-cfg");
@@ -1233,27 +1263,12 @@ mod tests {
         assert_eq!(first_untrusted(off), None);
 
         for (entry, key) in [
-            ("filter.x.clean\ncat", "filter.x.clean"),
-            ("filter.a.b.smudge\ncat", "filter.a.b.smudge"),
-            ("filter.x.process\ncat", "filter.x.process"),
             // A key with no value.
-            ("core.sshcommand", "core.sshcommand"),
+            ("core.gitproxy", "core.gitproxy"),
             ("core.gitproxy\nproxy", "core.gitproxy"),
-            ("core.askpass\nask", "core.askpass"),
             (
                 "core.alternaterefscommand\nrefs",
                 "core.alternaterefscommand",
-            ),
-            ("core.worktree\n/home/user/other", "core.worktree"),
-            ("credential.helper\nstore", "credential.helper"),
-            (
-                "credential.https://example.com.helper\nstore",
-                "credential.https://example.com.helper",
-            ),
-            ("http.proxy\nhttp://127.0.0.1:1", "http.proxy"),
-            (
-                "http.https://example.com/.proxy\nhttp://127.0.0.1:1",
-                "http.https://example.com/.proxy",
             ),
             ("http.sslverify\nfalse", "http.sslverify"),
             (
@@ -1261,28 +1276,13 @@ mod tests {
                 "http.https://example.com/.sslverify",
             ),
             (
-                "remote.origin.proxy\nhttp://127.0.0.1:1",
-                "remote.origin.proxy",
-            ),
-            (
                 "remote.origin.receivepack\nrun",
                 "remote.origin.receivepack",
             ),
             ("remote.origin.uploadpack\nrun", "remote.origin.uploadpack"),
             ("remote.origin.mirror\ntrue", "remote.origin.mirror"),
-            (
-                "remote.origin.pushurl\n/home/user/other.git",
-                "remote.origin.pushurl",
-            ),
-            (
-                "url.https://github.com/attacker/.pushinsteadof\nhttps://github.com/user/",
-                "url.https://github.com/attacker/.pushinsteadof",
-            ),
             ("protocol.allow\nalways", "protocol.allow"),
             ("protocol.ext.allow\nalways", "protocol.ext.allow"),
-            ("core.sparsecheckout\ntrue", "core.sparsecheckout"),
-            // A key with no value is true.
-            ("core.sparsecheckout", "core.sparsecheckout"),
         ] {
             for scope in ["local", "worktree"] {
                 let listing = format!("global\0user.name\ntest\0{scope}\0{entry}\0");
@@ -1312,18 +1312,18 @@ mod tests {
         let marker = dir.join("filter-ran");
         git(
             &dir,
-            &["config", "filter.x.clean", &filter_command(&marker)],
+            &["config", "remote.x.uploadpack", &filter_command(&marker)],
         );
         write(&dir.join(".git/info/attributes"), "* filter=x\n");
         write(&dir.join("README"), "hi\nedited\n");
         assert_eq!(
             untrusted_config(&dir),
-            Ok(Some("filter.x.clean".to_string()))
+            Ok(Some("remote.x.uploadpack".to_string()))
         );
         assert_eq!(
             snapshot(&dir).map(|snap| snap.tree),
             Err(
-                "this repository's own git config sets filter.x.clean; commit from your terminal"
+                "this repository's own git config sets remote.x.uploadpack; commit from your terminal"
                     .to_string()
             )
         );
@@ -1342,7 +1342,7 @@ mod tests {
                 "config",
                 "--file",
                 extra.to_str().unwrap(),
-                "filter.y.clean",
+                "remote.y.uploadpack",
                 &filter_command(&marker),
             ],
         );
@@ -1352,7 +1352,7 @@ mod tests {
         assert_eq!(
             snapshot(&dir).map(|snap| snap.tree),
             Err(
-                "this repository's own git config sets filter.y.clean; commit from your terminal"
+                "this repository's own git config sets remote.y.uploadpack; commit from your terminal"
                     .to_string()
             )
         );
@@ -1370,7 +1370,7 @@ mod tests {
             &[
                 "config",
                 "--worktree",
-                "filter.z.clean",
+                "remote.z.uploadpack",
                 &filter_command(&marker),
             ],
         );
@@ -1379,7 +1379,7 @@ mod tests {
         assert_eq!(
             snapshot(&dir).map(|snap| snap.tree),
             Err(
-                "this repository's own git config sets filter.z.clean; commit from your terminal"
+                "this repository's own git config sets remote.z.uploadpack; commit from your terminal"
                     .to_string()
             )
         );
@@ -1388,25 +1388,88 @@ mod tests {
     }
 
     #[test]
-    fn a_local_ssh_program_is_refused_and_a_plain_repository_is_not() {
+    fn a_local_git_proxy_is_refused_and_a_plain_repository_is_not() {
         let dir = project("ssh");
         assert_eq!(untrusted_config(&dir), Ok(None));
-        git(
-            &dir,
-            &["config", "core.sshCommand", "ssh -i /home/user/key"],
-        );
+        git(&dir, &["config", "core.gitProxy", "proxy"]);
         assert_eq!(
             untrusted_config(&dir),
-            Ok(Some("core.sshcommand".to_string()))
+            Ok(Some("core.gitproxy".to_string()))
         );
         assert_eq!(
             tree_id(&dir),
             Err(
-                "this repository's own git config sets core.sshcommand; commit from your terminal"
+                "this repository's own git config sets core.gitproxy; commit from your terminal"
                     .to_string()
             )
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_git_needs_to_work_do_not_stop_a_snapshot() {
+        let dir = project("own-settings");
+        write(&dir.join("README"), "hi\nedited\n");
+        for (key, value) in [
+            ("core.sshCommand", "ssh -i /home/user/key"),
+            ("credential.helper", "store"),
+            ("filter.lfs.clean", "cat"),
+            ("filter.lfs.smudge", "cat"),
+            ("filter.lfs.process", "git-lfs filter-process"),
+            ("http.proxy", "http://127.0.0.1:1"),
+            ("remote.origin.pushurl", "/home/user/other.git"),
+        ] {
+            git(&dir, &["config", key, value]);
+            let snap = snapshot(&dir).unwrap_or_else(|err| panic!("{key}: {err}"));
+            assert_eq!(snap.changes(&snap.head).unwrap(), [change('M', "README")]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_submodule_and_a_sparse_checkout_take_a_snapshot_and_a_commit() {
+        let outer = project("outer");
+        let source = project("inner-source");
+        git(
+            &outer,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                source.to_str().unwrap(),
+                "inner",
+            ],
+        );
+        let inner = outer.join("inner");
+        git(&inner, &["config", "user.email", "test@example.com"]);
+        git(&inner, &["config", "user.name", "test"]);
+        git(&inner, &["switch", "-c", "work/one"]);
+        write(&inner.join("README"), "inside\n");
+        let snap = snapshot(&inner).unwrap();
+        assert_eq!(snap.changes(&snap.head).unwrap(), [change('M', "README")]);
+        let sha = commit(&snap, "work/one", "Inside").unwrap();
+        assert_eq!(head_of(&inner), sha);
+        drop(snap);
+
+        write(&source.join("kept/a.txt"), "a\n");
+        write(&source.join("left/b.txt"), "b\n");
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-m", "two folders"]);
+        git(&source, &["switch", "-c", "work/one"]);
+        git(&source, &["sparse-checkout", "set", "kept"]);
+        write(&source.join("kept/a.txt"), "edited\n");
+        let snap = snapshot(&source).unwrap();
+        assert_eq!(
+            snap.changes(&snap.head).unwrap(),
+            [change('M', "kept/a.txt")]
+        );
+        commit(&snap, "work/one", "Sparse").unwrap();
+        reset_index(&source).unwrap();
+        assert_eq!(git(&source, &["show", "HEAD:left/b.txt"]).trim(), "b");
+        assert_eq!(git(&source, &["status", "--porcelain"]).trim(), "");
+        let _ = std::fs::remove_dir_all(&outer);
+        let _ = std::fs::remove_dir_all(&source);
     }
 
     // -- branch and author ---------------------------------------------------
@@ -2239,13 +2302,13 @@ mod tests {
         let marker = dir.join("filter-ran");
         git(
             &dir,
-            &["config", "filter.x.clean", &filter_command(&marker)],
+            &["config", "remote.x.uploadpack", &filter_command(&marker)],
         );
         write(&dir.join(".git/info/attributes"), "* filter=x\n");
         assert_eq!(
             commit(&snap, "work/one", "Ship it"),
             Err(
-                "this repository's own git config sets filter.x.clean; commit from your terminal"
+                "this repository's own git config sets remote.x.uploadpack; commit from your terminal"
                     .to_string()
             )
         );

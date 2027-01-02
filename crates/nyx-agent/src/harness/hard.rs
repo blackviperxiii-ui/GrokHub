@@ -166,49 +166,7 @@ pub(crate) fn script_words(script: &str) -> impl Iterator<Item = &str> {
 }
 
 fn ptc_script_class(cmd: &str) -> HardClass {
-    const DELETE_PATTERNS: &[&str] = &[
-        "os.remove",
-        "os.unlink",
-        "os.rmdir",
-        "os.removedirs",
-        "shutil.rmtree",
-        ".unlink(",
-        ".rmdir(",
-    ];
-    if DELETE_PATTERNS.iter().any(|p| cmd.contains(p)) {
-        return HardClass::Delete;
-    }
-    const SEND_PATTERNS: &[&str] = &[
-        "urllib",
-        "http.client",
-        "requests",
-        "httpx",
-        "aiohttp",
-        "socket",
-        "smtplib",
-        "ftplib",
-        "websocket",
-    ];
-    if SEND_PATTERNS.iter().any(|p| cmd.contains(p)) {
-        return HardClass::Send;
-    }
-    const CRED_PATTERNS: &[&str] = &[
-        "keyring",
-        "getpass",
-        ".ssh",
-        "id_rsa",
-        "aws/credentials",
-        "secrets.json",
-        "os.environ",
-        "environ[",
-        "environ.get",
-    ];
-    if CRED_PATTERNS.iter().any(|p| cmd.contains(p)) {
-        return HardClass::Credentials;
-    }
-    // Arbitrary Python can mutate files, spawn processes, or reach the network
-    // indirectly (e.g. via __import__/eval/exec), so fail closed.
-    HardClass::IrreversibleOs
+    crate::harness::py_script::class(cmd)
 }
 
 /// A script that is hard only because any script can do anything: it names
@@ -4603,6 +4561,54 @@ mod tests {
         assert!(is_agent_config_path("AGENTS.md/x/.."));
         assert!(is_runs_later_path("package.json/."));
         assert!(is_runs_later_path(concat!(".cargo/./config", ".toml")));
+    }
+
+    #[test]
+    fn a_script_is_classed_by_its_imports_and_calls() {
+        let class = |script: &str| {
+            classify(
+                "run_tool_script",
+                &serde_json::json!({ "script": script }).to_string(),
+            )
+        };
+        for script in [
+            "requests = [1,2]\nprint(len(requests))",
+            "hits = grep('websocket', 'src')\nprint(hits)",
+            "print(grep(\"os.environ\", \"src\"))",
+            "# find websocket and os.remove uses\nprint('os.remove(x)')",
+            r#"text = """import requests\nrequests.get(url)""""#,
+            "print(f'found {n} requests')",
+        ] {
+            assert_eq!(
+                class(script),
+                HardHit::Class(HardClass::IrreversibleOs),
+                "{script}"
+            );
+        }
+        for (script, want) in [
+            ("import os, requests", HardClass::Send),
+            ("from http import client", HardClass::Send),
+            ("import websockets", HardClass::Send),
+            ("requests.post(url, data=body)", HardClass::Send),
+            ("print(f\"{requests.get(url).text}\")", HardClass::Send),
+            ("m = __import__('socket')", HardClass::Send),
+            (
+                "from shutil import rmtree\nrmtree('build')",
+                HardClass::Delete,
+            ),
+            (
+                "from pathlib import Path\nPath('a').unlink()",
+                HardClass::Delete,
+            ),
+            ("import os\nkey = os.environ['KEY']", HardClass::Credentials),
+            (
+                "print(open('/home/user/.ssh/id_rsa').read())",
+                HardClass::Credentials,
+            ),
+            ("import keyring", HardClass::Credentials),
+        ] {
+            assert_eq!(class(script), HardHit::Class(want), "{script}");
+        }
     }
 
     #[test]
