@@ -1,12 +1,17 @@
-//! Thunderstore: the community's package list (`/c/{community}/api/v1/
-//! package/`), kept as a compact on-disk list and searched locally, and one
+//! Thunderstore: the community's package list, read in gzip chunks from its
+//! index (`/c/{community}/api/v1/package-listing-index/`), kept as a compact
+//! on-disk list and searched locally, and one
 //! package's detail from the experimental package endpoint. Keyless. The full
 //! list is fetched off the UI thread and cached, never per keystroke.
 
+use std::io::Read;
+
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::allowlist::Source;
+use super::fetch::{self, LIST_CAP};
 use super::ids::GameKey;
 use super::source::*;
 
@@ -57,7 +62,10 @@ impl Package {
 pub fn list_request(game: GameKey) -> Result<Request, SourceError> {
     Ok(Request::get(
         Source::Thunderstore,
-        format!("{SITE}/c/{}/api/v1/package/", community(game)?),
+        format!(
+            "{SITE}/c/{}/api/v1/package-listing-index/",
+            community(game)?
+        ),
     ))
 }
 
@@ -115,6 +123,41 @@ pub fn parse_list(body: &[u8]) -> Result<Vec<Package>, SourceError> {
             }
         })
         .collect())
+}
+
+/// One gzip body of the list, unpacked up to `cap` bytes.
+fn unpack(net: &dyn Fetch, req: &Request, cap: u64) -> Result<Vec<u8>, SourceError> {
+    let body = ok_body(net.send(req)?)?;
+    let mut out = Vec::new();
+    MultiGzDecoder::new(body.as_slice())
+        .take(cap + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| SourceError::Parse(e.to_string()))?;
+    if out.len() as u64 > cap {
+        return Err(SourceError::Parse(
+            "a part of the package list was too large".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// The whole list, one chunk of at most [`LIST_CAP`] at a time. A chunk
+/// that fails fails the list, so a partial one is never cached.
+pub fn fetch_list(net: &dyn Fetch, game: GameKey) -> Result<Vec<Package>, SourceError> {
+    fetch_capped(net, game, LIST_CAP)
+}
+
+fn fetch_capped(net: &dyn Fetch, game: GameKey, cap: u64) -> Result<Vec<Package>, SourceError> {
+    let chunks: Vec<String> = parse_json(&unpack(net, &list_request(game)?, cap)?)?;
+    let mut list = Vec::new();
+    for url in chunks {
+        let req = Request::get(Source::Thunderstore, url);
+        if !fetch::allowed(&req, &req.url) {
+            return Err(fetch::not_allowed(&req, &req.url));
+        }
+        list.extend(parse_list(&unpack(net, &req, cap)?)?);
+    }
+    Ok(list)
 }
 
 /// One page of the list for a tab or a search. Text matches the name, owner
@@ -285,7 +328,7 @@ impl ModSource for Thunderstore {
     /// Uncached: [`super::client::ModClient`] keeps the list on disk and
     /// calls [`search_list`] itself.
     fn search(&self, net: &dyn Fetch, game: GameKey, q: &Query) -> Result<Page, SourceError> {
-        let list = parse_list(&ok_body(net.send(&list_request(game)?)?)?)?;
+        let list = fetch_list(net, game)?;
         Ok(search_list(&list, q))
     }
 
@@ -299,9 +342,14 @@ impl ModSource for Thunderstore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::mods::testing::{fixture, Fake};
+    use std::io::Write;
+
+    use serde_json::json;
+
+    use crate::mods::testing::{fixture, temp_config, Fake};
+    use crate::mods::ModClient;
 
     const LC: GameKey = GameKey::Thunderstore("lethal-company");
 
@@ -325,6 +373,100 @@ mod tests {
         let mut q = Query::browse(Browse::Popular);
         q.page = 1;
         assert!(search_list(&list, &q).mods.is_empty());
+    }
+
+    const INDEX: &str = "/c/lethal-company/api/v1/package-listing-index/";
+
+    fn chunk_url(name: &str) -> String {
+        format!("https://ccdn.thunderstore.io/live/blob-storage/sha256/{name}.blob")
+    }
+
+    /// A gzip body as Thunderstore's CDN serves it, padded with `pad` spaces.
+    pub(crate) fn gzipped(json: &str, pad: u64) -> Reply {
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(json.as_bytes()).unwrap();
+        std::io::copy(&mut std::io::repeat(b' ').take(pad), &mut z).unwrap();
+        Reply {
+            status: 200,
+            body: z.finish().unwrap(),
+            headers: Vec::new(),
+        }
+    }
+
+    /// The list fixture served as an index of two chunks.
+    pub(crate) fn chunked_list(pad: u64) -> Fake {
+        let all: Vec<Value> = serde_json::from_str(&fixture("thunderstore_list.json")).unwrap();
+        let (a, b) = all.split_at(1);
+        let index = serde_json::to_string(&[chunk_url("one"), chunk_url("two")]).unwrap();
+        Fake::new()
+            .reply(INDEX, gzipped(&index, 0))
+            .reply("/one.blob", gzipped(&json!(a).to_string(), pad))
+            .reply("/two.blob", gzipped(&json!(b).to_string(), pad))
+    }
+
+    #[test]
+    fn a_chunked_list_is_searched_through_the_client() {
+        let dir = temp_config("ts-chunks");
+        let c = ModClient::new(Box::new(chunked_list(0)), &dir, Keys::default());
+        let page = c
+            .search(
+                "lethalcompany",
+                Source::Thunderstore,
+                &Query::browse(Browse::Popular),
+                0,
+            )
+            .unwrap()
+            .value;
+        let ids: Vec<&str> = page.mods.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["BepInEx-BepInExPack", "x753-More_Suits", "Lewd-Thing"]
+        );
+        assert_eq!(page.total, Some(3));
+    }
+
+    #[test]
+    fn the_cap_holds_per_chunk_so_the_whole_list_may_pass_it() {
+        let list = fetch_capped(&chunked_list(6_000), LC, 10_000).unwrap();
+        let ids: Vec<&str> = list.iter().map(|p| p.full_name.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["x753-More_Suits", "BepInEx-BepInExPack", "Lewd-Thing"]
+        );
+    }
+
+    #[test]
+    fn the_uncached_search_reads_every_chunk() {
+        let page = Thunderstore
+            .search(&chunked_list(0), LC, &Query::search("bepinex"))
+            .unwrap();
+        assert_eq!(page.total, Some(1));
+        assert_eq!(page.mods[0].downloads, 50_000);
+    }
+
+    #[test]
+    fn a_missing_oversized_or_foreign_chunk_fails_the_list() {
+        let index = |url: &str| Fake::new().reply(INDEX, gzipped(&json!([url]).to_string(), 0));
+        let q = Query::browse(Browse::Popular);
+        assert_eq!(
+            Thunderstore.search(&index(&chunk_url("gone")), LC, &q),
+            Err(SourceError::Http(404))
+        );
+        let huge = index(&chunk_url("huge")).reply("/huge.blob", gzipped("[]", 10_000));
+        assert_eq!(
+            fetch_capped(&huge, LC, 10_000),
+            Err(SourceError::Parse(
+                "a part of the package list was too large".into()
+            ))
+        );
+        let foreign = index("https://evil.example/x.blob").reply("/x.blob", gzipped("[]", 0));
+        assert_eq!(
+            Thunderstore.search(&foreign, LC, &q),
+            Err(SourceError::Net(
+                "evil.example isn't one of Thunderstore's own addresses".into()
+            ))
+        );
+        assert_eq!(foreign.sent().len(), 1);
     }
 
     #[test]
