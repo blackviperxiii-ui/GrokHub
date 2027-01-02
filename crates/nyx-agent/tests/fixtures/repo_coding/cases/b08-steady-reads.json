@@ -3,7 +3,7 @@
   "area": "loop",
   "finding": "B8",
   "fix": "F10",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "text",
   "generate": [
     {

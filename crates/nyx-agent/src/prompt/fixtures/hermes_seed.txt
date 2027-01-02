@@ -1,0 +1,15 @@
+<|start_header_id|>system<|end_header_id|>
+
+Be brief.<|eot_id|><|start_header_id|>user<|end_header_id|>
+
+Read main.rs<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+
+
+<tool_call>
+{"name": "read_file", "arguments": {"path":"main.rs"}}
+</tool_call><|eot_id|><|start_header_id|>user<|end_header_id|>
+
+<tool_response>
+fn main() {}
+</tool_response><|eot_id|><|start_header_id|>assistant<|end_header_id|>
+

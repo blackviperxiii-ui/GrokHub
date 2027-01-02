@@ -480,6 +480,9 @@ impl Repeats {
             } else {
                 self.failed_reads.remove(&spec.key);
                 self.allow_fresh_read = false;
+                if is_early_answer(call, output) {
+                    return;
+                }
                 let mut entry = build_cached_read(spec, &output.text);
                 entry.call_id.clone_from(&call.call_id);
                 entry.repeat = repeat_key(call);
@@ -1078,6 +1081,18 @@ pub(super) fn repeat_key(call: &FunctionCall) -> String {
     format!("{}\n{}", call.name, call.arguments)
 }
 
+/// A `code_explore` answer given while the code index was still building.
+/// The same call later may know more, so it is neither reused nor counted.
+fn is_early_answer(call: &FunctionCall, output: &ToolOutput) -> bool {
+    call.name == "code_explore"
+        && !output.failed
+        && output
+            .text
+            .lines()
+            .next()
+            .is_some_and(|head| head.starts_with("Index: ") && head.contains(" files covered"))
+}
+
 /// Count a call that ran and did `did`. A read of a task still running never
 /// counts: it reads what is new, and the next one may bring the result. A
 /// change not made before clears every count, so the next test run of new
@@ -1096,6 +1111,9 @@ pub(super) fn note_repeat(
     if call.name == crate::stall::TASK_READ
         && crate::stall::still_running(&call.arguments, &output.text)
     {
+        return;
+    }
+    if is_early_answer(call, output) {
         return;
     }
     let key = repeat_key(call);
@@ -1366,10 +1384,18 @@ pub(super) fn after_tool_batch(
         .iter()
         .filter(|t| t.status == "completed")
         .count();
-    if let Some(recovery) = state
-        .stall_tracker
-        .note_round_todos(open_todos, completed_todos)
-    {
+    let recovery = if crate::compact::is_coding_session(input.conversation_id) {
+        state.stall_tracker.note_working_round_todos(
+            state.stall.compactions(),
+            open_todos,
+            completed_todos,
+        )
+    } else {
+        state
+            .stall_tracker
+            .note_round_todos(open_todos, completed_todos)
+    };
+    if let Some(recovery) = recovery {
         match escalate_on_stall(
             &mut state.stall_tracker,
             recovery,
@@ -1393,7 +1419,10 @@ pub(super) fn after_tool_batch(
         crate::stall::Verdict::Go => {}
         crate::stall::Verdict::Redirect(note) => {
             if !step_redirected {
-                history.push(cabin_note(note));
+                history.push(cabin_note(crate::stall::redirect_for(
+                    input.conversation_id,
+                    note,
+                )));
             }
         }
         crate::stall::Verdict::Stop => {

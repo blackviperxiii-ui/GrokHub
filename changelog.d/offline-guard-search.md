@@ -1,0 +1,1 @@
+- Tests: the offline guard no longer mistakes a code search synonym list for a git fetch.

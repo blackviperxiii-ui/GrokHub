@@ -58,6 +58,7 @@ pub(crate) fn is_tool_parse_error(msg: &str) -> bool {
         || lower.contains("malformed tool call")
         || lower.contains("could not parse tool")
         || lower.contains("unable to parse tool")
+        || (lower.contains("invalid diff") && lower.contains("tool call"))
     {
         return true;
     }

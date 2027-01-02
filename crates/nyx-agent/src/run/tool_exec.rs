@@ -364,6 +364,7 @@ pub(super) fn execute_tool_batch(
             Err(stop) => return BatchStepResult::Stop(stop),
         };
         let mut refused = false;
+        let mut tree = None;
         let (output, extra_usage) = match gated.decision {
             Decision::Refuse(text) => {
                 refused = true;
@@ -418,6 +419,12 @@ pub(super) fn execute_tool_batch(
                     continue;
                 }
                 prepare_code_panel_backup(input, call, &mut state.edited_files_in_turn, on_event);
+                tree = crate::checkpoint::credit::Tree::before(
+                    &kept.fresh,
+                    workspace_for(input, &state.workspace_live),
+                    &call.name,
+                    &call.arguments,
+                );
                 let done = note_tool(
                     input,
                     &mut state.gate,
@@ -489,6 +496,13 @@ pub(super) fn execute_tool_batch(
         ) {
             state.zero_tool_guard = super::ZeroToolGuard::ToolStarted;
         }
+        let shell_edits = tree.as_ref().map(|t| t.changed()).unwrap_or_default();
+        for path in &shell_edits {
+            state.edit_verify.note_edit_in(eff_ws.as_path(), path);
+            if !kept.modified_paths.iter().any(|p| p == path) {
+                kept.modified_paths.push(path.clone());
+            }
+        }
         if !refused && call.name == "run_terminal_command" {
             state
                 .read_ledger
@@ -533,6 +547,9 @@ pub(super) fn execute_tool_batch(
                     kept.modified_paths.push(path);
                 }
             }
+        }
+        if let Some(tree) = &tree {
+            kept.fresh.note_shell_edits(&tree.cmd, &shell_edits);
         }
         if !output.failed && call.name == "report_findings" {
             kept.fresh.note_findings();
@@ -614,6 +631,9 @@ pub(super) fn execute_tool_batch(
             push_refusal(history, input.conversation_id, call, output);
         } else {
             push_output(history, input.conversation_id, call, output);
+            if kept.fresh.credits() {
+                super::finalize::credit_helpers(input.conversation_id, &mut kept.fresh);
+            }
         }
         if let Some(question) = verifier_question {
             if !cancelled && !halted {

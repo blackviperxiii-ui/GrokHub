@@ -1906,6 +1906,7 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         keep(&ev);
         emit_child(ev, background, &parent_session, tx)
     };
+    crate::order_check::expect(&job.conversation_id, job.order.as_ref());
     let mut out = crate::run_loop(&input, &mut history, &job.prompt, None, &mut on_event);
     let blocked =
         crate::hooks::on_subagent_stop(&job.parent_session, &job.workspace, &job.kind_name, false);
@@ -2019,6 +2020,10 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         &history[own..],
     );
     let mut text = child_text(&history[own..]);
+    crate::order_check::expect(&job.conversation_id, None);
+    if out.kept.fresh.credits() && checked.as_ref().is_some_and(|c| c.ran_and_passed()) {
+        out.kept.fresh.credit_check();
+    }
     let did = did_lines(&out.kept);
     if !did.is_empty() {
         if !text.is_empty() {
