@@ -17,7 +17,7 @@ use nyx_core::model_registry::store::{
     take_observations, write_json,
 };
 use nyx_core::model_registry::{
-    CatalogSource, Credential, ModelMeta, Registry, RegistryEvent, SourceKind,
+    CatalogSource, Credential, ModelMeta, ModelState, Registry, RegistryEvent, SourceKind,
 };
 
 use crate::harness::{append_span, AccessMode, Origin, OriginScope, Span};
@@ -102,6 +102,59 @@ pub fn fold_health(config_dir: &Path) -> (Vec<RegistryEvent>, bool) {
     (events, signal)
 }
 
+/// Bring back the models whose time out has run, without a catalog refresh.
+/// A degraded model whose bad calls aged out is live again. A quarantined
+/// one whose backoff ran out routes again on trial, or, in the plan's pool,
+/// gets one small call from `ping`: that spends none of the day's probes and
+/// keeps its profile. A check a refresh queued and couldn't run (the day's
+/// probes were spent) is settled the same way. `None` from `ping`, or a
+/// profile that isn't usable, leaves the model to a later look or refresh.
+pub fn recover(
+    config_dir: &Path,
+    now_ms: u64,
+    ping: &mut dyn FnMut(&ModelMeta) -> Option<bool>,
+) -> Vec<RegistryEvent> {
+    let mut reg = load_registry(config_dir);
+    let mut events = reg.expire_degraded(now_ms);
+    let mut to_ping = Vec::new();
+    // Probes run on this same thread, so no queued check is out right now.
+    let due: Vec<String> = reg
+        .models
+        .iter()
+        .filter(|(_, r)| r.state == ModelState::Quarantined && now_ms >= r.breaker.open_until_ms)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in due {
+        if !super::wait::checkable(&reg, &id) {
+            if let Some(rec) = reg.models.get_mut(&id) {
+                rec.breaker.half_open = false;
+            }
+            events.extend(reg.start_trial(&id, now_ms));
+        } else if read_profile(config_dir, &id).is_none_or(|p| p.usable) {
+            to_ping.extend(reg.get(&id).map(|r| r.meta.clone()));
+        }
+    }
+    if !events.is_empty() {
+        let _ = save_registry(config_dir, &reg);
+    }
+    for meta in to_ping {
+        let Some(ok) = ping(&meta) else { break };
+        // A no-route wait may have settled it while the call was out.
+        let mut fresh = load_registry(config_dir);
+        if fresh
+            .get(&meta.id)
+            .is_some_and(|r| r.state == ModelState::Quarantined)
+        {
+            events.extend(fresh.half_open_result(&meta.id, ok, now_ms));
+            let _ = save_registry(config_dir, &fresh);
+        }
+    }
+    for ev in &events {
+        let _ = append_span(config_dir, &event_span(ev));
+    }
+    events
+}
+
 /// A change that needs a new probe: the effort list or the endpoint.
 fn reprobe(what: &[String]) -> bool {
     what.iter().any(|w| w == "efforts" || w == "endpoint")
@@ -161,7 +214,10 @@ fn onboard(
     // here: a probe when it belongs to the plan's included pool, or its next
     // real call otherwise (API key, provider models, Fast, GrokBuild-only).
     for id in reg.half_open_due(now_ms) {
-        if probe_class(reg, cred, &id) != CostClass::Included {
+        let xai = reg
+            .get(&id)
+            .is_some_and(|r| r.sources.contains(&SourceKind::XaiApi));
+        if !xai || probe_class(reg, cred, &id) != CostClass::Included {
             if let Some(ev) = reg.start_trial(&id, now_ms) {
                 let _ = append_span(config_dir, &event_span(&ev));
             }
@@ -271,7 +327,7 @@ pub fn run_refresh(job: &RefreshJob<'_>) -> RefreshDone {
     }
     events.extend(judged);
     let _ = save_registry(dir, &reg);
-    // Quota detection rides the refresh: each route re-reads its account
+    // Quota detection rides the refresh too: each route re-reads its account
     // state when due (ten minutes, or at once after a 402, 403 or 429).
     let _quota = super::quota::run_quota_checks(dir, job.xai_bearer.as_deref(), job.now_ms);
     RefreshDone {
@@ -739,7 +795,7 @@ mod tests {
         let later = 1 + nyx_core::model_registry::probe::DAY_MS;
         onboard(&dir, &mut reg, &[], Credential::Plan, "grok-4.7", later);
         let openrouter_rec = reg.get("openrouter/vendor/free:free").unwrap();
-        assert_eq!(openrouter_rec.state, ModelState::Degraded);
+        assert_eq!(openrouter_rec.state, ModelState::Live);
         assert!(openrouter_rec.breaker.half_open);
         save_registry(&dir, &reg).unwrap();
         let mut transport = OkTransport;

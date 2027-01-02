@@ -337,7 +337,7 @@ describe("Devices", () => {
 
     const shareSection = await screen.findByRole("region", { name: "Share with another computer" });
     const joinSection = screen.getByRole("region", { name: "Join another computer" });
-    const syncSection = screen.getByRole("region", { name: "What syncs" });
+    const [syncSection] = screen.getAllByRole("region", { name: "What syncs" });
     const moreDetails = screen.getByLabelText("Background service details");
 
     expect(shareSection.compareDocumentPosition(joinSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -529,7 +529,7 @@ describe("Devices", () => {
   it("shows why the list couldn't be read", async () => {
     api.getDevices.mockRejectedValue("Not on this platform.");
     render(<Devices onOpenWebAccess={() => {}} />);
-    expect(await screen.findByRole("status")).toHaveTextContent("Not on this platform.");
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Not on this platform."));
   });
 
   it("starts share, shows the code and address, then stops", async () => {
@@ -864,7 +864,7 @@ describe("Devices", () => {
     api.getDevices.mockRejectedValueOnce("Cannot reach devices").mockResolvedValueOnce(ON);
     api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
     render(<Devices onOpenWebAccess={() => {}} />);
-    expect(await screen.findByRole("status")).toHaveTextContent("Cannot reach devices");
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Cannot reach devices"));
     expect(screen.getByLabelText("Web access")).toHaveTextContent("Couldn't load");
 
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));

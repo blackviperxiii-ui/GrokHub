@@ -81,6 +81,8 @@ pub(crate) struct HttpConn {
     legacy_rx: Option<Receiver<IoMsg>>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
+    /// A request of the current call got no usable reply.
+    pub(crate) lost: bool,
 }
 
 impl HttpConn {
@@ -120,6 +122,7 @@ pub(crate) fn connect(
         legacy_rx: None,
         stop: Arc::new(AtomicBool::new(false)),
         reader: None,
+        lost: false,
     };
     if sse {
         conn.open_legacy(startup)?;
@@ -162,6 +165,7 @@ impl HttpConn {
         stop: &dyn Fn() -> bool,
         retry_safe: bool,
     ) -> Result<(String, bool, Value), String> {
+        self.lost = true;
         // Tool args are logged as chat, or personal with a recall-pack line.
         crate::harness::guard_model_text(
             &crate::perm::config_dir(),
@@ -184,6 +188,7 @@ impl HttpConn {
         timeout: Duration,
         stop: &dyn Fn() -> bool,
     ) -> Result<(String, bool, Value), String> {
+        self.lost = false;
         if self.stateless {
             let server = self.server.clone();
             let session = super::elicit::hook_session().unwrap_or_default();
@@ -317,6 +322,19 @@ impl HttpConn {
         timeout: Duration,
         stop: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        let before = std::mem::replace(&mut self.lost, true);
+        let msg = self.reply_to(method, params, timeout, stop);
+        self.lost |= before;
+        rpc::take_result(&msg?, &mut self.lost)
+    }
+
+    fn reply_to(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
         if stop() {
             return Err(format!("MCP server `{}` stopped", self.server));
         }
@@ -348,7 +366,8 @@ impl HttpConn {
                 self.wait_loop(id, Some(&rx), timeout, stop)?
             }
         };
-        take_result(&msg)
+        self.lost = false;
+        Ok(msg)
     }
 
     fn handle_sse_msg(
@@ -426,7 +445,16 @@ impl HttpConn {
             body,
             timeout,
         )
-        .map_err(|err| stopped(&self.server, &err.text()))?;
+        .map_err(|err| {
+            // The stateless era sends some error replies with a 400.
+            if let (true, PostErr::Status(400, text)) = (self.stateless, &err) {
+                let reply: Value = serde_json::from_str(text).unwrap_or_default();
+                if reply.get("error").is_some_and(Value::is_object) {
+                    self.lost = rpc::needs_reconnect(&reply);
+                }
+            }
+            stopped(&self.server, &err.text())
+        })?;
         if let Some(sid) = posted.session {
             if self.session_id.is_none() && !self.stateless {
                 self.session_id = Some(sid);
@@ -703,13 +731,6 @@ fn http_err(resp: http::Response) -> String {
     } else {
         format!("HTTP {code}: {body}")
     }
-}
-
-fn take_result(msg: &Value) -> Result<Value, String> {
-    if let Some(err) = rpc::rpc_error(msg) {
-        return Err(err);
-    }
-    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
 }
 
 fn stopped(server: &str, err: &str) -> String {

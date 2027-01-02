@@ -24,6 +24,8 @@ export type Approvals = "auto" | "always";
 export interface SignedIn {
   name: string | null;
   email: string | null;
+  /** xAI ended this sign-in; the user has to sign in again. */
+  expired?: boolean;
 }
 
 export interface Settings {
@@ -1059,6 +1061,7 @@ export interface WakeWordPage {
   allowInGames: boolean;
   gameMuted: boolean;
   listeningActive: boolean;
+  available: boolean;
   defaultPhrases: string[];
   defaultStop: string[];
   privacy: string;

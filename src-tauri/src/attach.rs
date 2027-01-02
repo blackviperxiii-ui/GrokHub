@@ -341,11 +341,24 @@ fn write_copy(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Every chat's waiting files, by conversation id.
+/// The files each chat's last send with files took, oldest send first.
+type SentFiles = Vec<(String, Vec<Staged>)>;
+
+/// Every chat's waiting files, by conversation id, and its last sent ones.
 #[derive(Default, Clone)]
-pub struct Trays(Arc<Mutex<HashMap<String, Vec<Staged>>>>);
+pub struct Trays(
+    Arc<Mutex<HashMap<String, Vec<Staged>>>>,
+    Arc<Mutex<SentFiles>>,
+);
+
+/// How many chats keep their last send's files for sending again.
+const SENT_KEPT: usize = 64;
 
 impl Trays {
+    fn sent(&self) -> std::sync::MutexGuard<'_, SentFiles> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<Staged>>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -473,7 +486,8 @@ impl Trays {
 
     /// Hands the files a send names to the turn, in the composer's order.
     /// A path this chat didn't stage is refused, so a caller can't point the
-    /// agent at another file on this computer.
+    /// agent at another file on this computer. The files of the chat's last
+    /// send with files can go again, for a retry or a regenerated reply.
     pub fn take(&self, conversation_id: &str, paths: &[String]) -> Result<Vec<Staged>, String> {
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -487,21 +501,43 @@ impl Trays {
         }
         let mut trays = self.lock();
         let tray = trays.entry(conversation_id.to_string()).or_default();
+        let mut sent = self.sent();
+        let last = sent
+            .iter()
+            .find(|(chat, _)| chat == conversation_id)
+            .map_or(&[][..], |(_, files)| files.as_slice());
         let mut out = Vec::with_capacity(paths.len());
         for path in paths {
             let found = tray
                 .iter()
                 .find(|s| &s.path == path)
+                .or_else(|| {
+                    last.iter()
+                        .find(|s| &s.path == path && Path::new(&s.path).is_file())
+                })
                 .cloned()
                 .ok_or_else(|| "That file is no longer attached. Add it again.".to_string())?;
             out.push(found);
         }
         tray.retain(|s| !paths.contains(&s.path));
+        sent.retain(|(chat, _)| chat != conversation_id);
+        let kept = out
+            .iter()
+            .map(|s| Staged {
+                thumb: None,
+                ..s.clone()
+            })
+            .collect();
+        sent.push((conversation_id.to_string(), kept));
+        if sent.len() > SENT_KEPT {
+            sent.remove(0);
+        }
         Ok(out)
     }
 
     /// New chat: its waiting files are forgotten (their copies stay with the
-    /// chat's folder).
+    /// chat's folder). The last send's files stay, so a retry after coming
+    /// back to the chat still finds them.
     pub fn forget(&self, conversation_id: &str) {
         self.lock().remove(conversation_id);
     }
@@ -739,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn take_hands_over_only_this_chats_files_once() {
+    fn take_hands_over_only_this_chats_files() {
         let config = temp_dir("take");
         let trays = Trays::default();
         let a = trays
@@ -754,6 +790,13 @@ mod tests {
         assert_eq!(
             trays.take("shell-a8", std::slice::from_ref(&a.path)),
             Ok(vec![a.clone()])
+        );
+        let b = trays
+            .stage(&config, "shell-a8", "b.txt", b"y", BOTH)
+            .expect("b");
+        assert_eq!(
+            trays.take("shell-a8", std::slice::from_ref(&b.path)),
+            Ok(vec![b])
         );
         assert_eq!(
             trays.take("shell-a8", std::slice::from_ref(&a.path)),
@@ -938,5 +981,39 @@ mod tests {
         let name = format!("report.{}", "a".repeat(300));
         let cleaned = safe_name(&name);
         assert!(cleaned.len() <= 80, "len={} name={cleaned}", cleaned.len());
+    }
+
+    #[test]
+    fn take_hands_over_the_last_sends_files_again() {
+        let config = temp_dir("take-again");
+        let trays = Trays::default();
+        let stage = |name: &str| {
+            trays
+                .stage(&config, "shell-again", name, b"x", BOTH)
+                .expect("staged")
+        };
+        let gone = Err("That file is no longer attached. Add it again.".to_string());
+        let a = stage("a.txt");
+        let first = [a.path.clone()];
+        assert_eq!(trays.take("shell-again", &first), Ok(vec![a.clone()]));
+        assert_eq!(trays.take("shell-again", &first), Ok(vec![a.clone()]));
+        assert_eq!(trays.take("shell-other", &first), gone);
+        let elsewhere = config.join("secret.txt");
+        std::fs::write(&elsewhere, "key").expect("write");
+        assert_eq!(
+            trays.take("shell-again", &[elsewhere.display().to_string()]),
+            gone
+        );
+        // Leaving the chat and coming back keeps them.
+        trays.forget("shell-again");
+        assert_eq!(trays.take("shell-again", &first), Ok(vec![a]));
+
+        let b = stage("b.txt");
+        let second = [b.path.clone()];
+        assert_eq!(trays.take("shell-again", &second), Ok(vec![b.clone()]));
+        assert_eq!(trays.take("shell-again", &first), gone);
+        std::fs::remove_file(&b.path).expect("remove");
+        assert_eq!(trays.take("shell-again", &second), gone);
+        let _ = std::fs::remove_dir_all(&config);
     }
 }

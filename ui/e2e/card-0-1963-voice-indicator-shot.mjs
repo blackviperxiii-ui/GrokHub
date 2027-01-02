@@ -56,6 +56,7 @@ async function main() {
     allowInGames: false,
     gameMuted: false,
     listeningActive: true,
+    available: true,
     defaultPhrases: ["hey loadout", "hey grok"],
     defaultStop: ["stop listening", "that's enough", "cancel"],
     privacy:

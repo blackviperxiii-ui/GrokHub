@@ -1,0 +1,1 @@
+- Print Lab: preview sliced 3MF projects by ignoring unused G-code, thumbnails and metadata during preview checks and extraction, and show an embedded-thumbnail or text fallback with streaming placement and working slicing when model geometry exceeds preview limits. Oversized models keep their space when models are added, duplicated or auto-arranged on the plate.
