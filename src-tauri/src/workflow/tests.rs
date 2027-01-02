@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use nyx_agent::harness::APPROVAL_TTL;
 use nyx_core::test_support::shell::fail_with;
+use nyx_core::workflow::drive::{next_move, Move};
 use nyx_core::workflow::{GateKind, Verdict};
 use nyx_core::{BoardStatus, StepStatus};
 
@@ -105,11 +105,20 @@ fn a_failed_command_check_is_logged_and_retried() {
 }
 
 #[test]
-fn a_persons_check_parks_then_fails_closed() {
+fn a_persons_check_waits_for_an_answer_however_long_it_takes() {
+    const HOUR: u64 = 3_600_000;
     let (dir, id) = started("human", "exit 0");
     for _ in 0..4 {
         check(&dir, &id, None, NOW);
     }
+    let host = nyx_core::work_resume::HOST_SHELL;
+    workboard::change(&dir, |cards| {
+        cards[0].status = BoardStatus::InProgress;
+        Ok(())
+    })
+    .unwrap();
+    let next = |at| next_move(&cards(&dir).unwrap()[0], host, false, at);
+    assert_eq!(next(NOW + 10), Move::Check { step: 4 });
     let parked = check(&dir, &id, None, NOW + 10);
     assert_eq!(parked.end, CheckEnd::Parked);
     assert_eq!(parked.message, "Is this card finished?");
@@ -117,17 +126,26 @@ fn a_persons_check_parks_then_fails_closed() {
     assert_eq!(parked.pipeline.steps[4].attempts, 0);
     assert_eq!(check(&dir, &id, None, NOW + 20).end, CheckEnd::Parked);
 
-    let ttl = APPROVAL_TTL.as_millis() as u64;
-    let late = check(&dir, &id, Some(true), NOW + 10 + ttl);
-    assert_eq!(late.end, CheckEnd::Retry);
-    assert_eq!(
-        late.message,
-        "Done: your OK check failed (you): no answer within 300s, so it failed closed"
-    );
-
-    let yes = check(&dir, &id, Some(true), NOW + 10 + ttl + 30_000);
-    assert_eq!(yes.end, CheckEnd::Finished);
+    let later = NOW + 10 + HOUR;
+    assert_eq!(next(later), Move::Wait);
+    let yes = check(&dir, &id, Some(true), later);
+    assert_eq!(yes.end, CheckEnd::Finished, "{}", yes.message);
+    assert_eq!(yes.pipeline.steps[4].attempts, 1, "passed on the first try");
     assert_eq!(cards(&dir).unwrap()[0].status, BoardStatus::Done);
+}
+
+#[test]
+fn a_late_no_still_fails_a_persons_check() {
+    let (dir, id) = started("human-no", "exit 0");
+    for _ in 0..4 {
+        check(&dir, &id, None, NOW);
+    }
+    assert_eq!(check(&dir, &id, None, NOW).end, CheckEnd::Parked);
+    let later = NOW + 3_600_000;
+    assert_eq!(check(&dir, &id, None, later).end, CheckEnd::Parked);
+    let no = check(&dir, &id, Some(false), later);
+    assert_eq!(no.end, CheckEnd::Retry);
+    assert_eq!(no.message, "Done: your OK check failed (you): you said no");
 }
 
 #[test]
@@ -281,4 +299,128 @@ fn run_again_refuses_a_step_not_finished_and_logs_one_that_is() {
         (StepStatus::Doing, 0)
     );
     assert_eq!(p.log.last().unwrap().text, "Running Build again");
+}
+
+/// One doer turn as the driver runs it: the work order goes to the card's
+/// chat, the doer answers there, and the turn settles on the card.
+fn doer_turn(
+    dir: &Path,
+    id: &str,
+    chat: &str,
+    work: &[nyx_agent::InputItem],
+    reply: &str,
+) -> String {
+    let (say, _) = workboard::change(dir, |cards| {
+        let c = cards.iter_mut().find(|c| c.id == id).unwrap();
+        c.status = BoardStatus::InProgress;
+        nyx_core::work_chat::start_card_chat(
+            c,
+            chat,
+            crate::card_chat::ours,
+            nyx_core::work_resume::HOST_SHELL,
+            nyx_core::wire::PermissionMode::Auto,
+            NOW,
+        )
+    })
+    .unwrap();
+    let message = |role: &str, text: &str| nyx_agent::InputItem::Message {
+        role: role.into(),
+        content: vec![nyx_agent::ContentPart::InputText(text.into())],
+    };
+    let mut items = vec![message("user", &say.message)];
+    items.extend_from_slice(work);
+    items.push(message("assistant", reply));
+    let _config = nyx_agent::perm::ConfigGuard::set(dir);
+    nyx_agent::record_turn(
+        &say.chat,
+        "/work",
+        "m",
+        &items,
+        &nyx_agent::Usage::default(),
+        "none",
+        &say.message,
+    )
+    .unwrap();
+    crate::card_chat::start_turn(&say.chat);
+    assert!(crate::card_chat::turn_ended(
+        dir,
+        &say.chat,
+        &Ok("end_turn".into())
+    ));
+    say.message
+}
+
+/// What the reviewer was given to read, and the check's end.
+fn reviewed(dir: &Path, id: &str, pass: bool, now: u64) -> (String, CheckEnd) {
+    let seen = std::cell::RefCell::new(String::new());
+    let review = |j: &Job, ask: &str, model: &str| {
+        *seen.borrow_mut() = j.work.clone();
+        if pass {
+            return passes(j, ask, model);
+        }
+        Ok(Ran::Proof(Proof::new(
+            GateKind::Reviewer,
+            Verdict::Fail,
+            "no test named",
+            "grok-4.7",
+        )))
+    };
+    let end = run_check(dir, dir, id, None, now, &review).unwrap().end;
+    (seen.into_inner(), end)
+}
+
+#[test]
+fn the_reviewer_reads_what_the_doer_wrote_for_the_step() {
+    let (dir, id) = started("doer-work", "exit 0");
+    let chat = "shell-doer-work";
+    let order = doer_turn(&dir, &id, chat, &[], "Plan: rebuild the tray icon cache.");
+    assert_eq!(
+        reviewed(&dir, &id, false, NOW),
+        (
+            "What the doer wrote for this step:\nPlan: rebuild the tray icon cache.".to_string(),
+            CheckEnd::Retry
+        )
+    );
+    assert!(
+        order.ends_with("Write the plan or the result in your reply, with the files you changed."),
+        "{order}"
+    );
+
+    let plan = "Plan: rebuild the tray icon cache and test it with tray::tests.";
+    doer_turn(&dir, &id, chat, &[], plan);
+    let later = NOW + 60_000;
+    let (work, end) = reviewed(&dir, &id, true, later);
+    assert_eq!(end, CheckEnd::Advanced);
+    assert_eq!(
+        work,
+        format!(
+            "What the doer wrote for this step:\n{plan}\n\nIts earlier try:\nPlan: rebuild the tray icon cache."
+        )
+    );
+
+    let edit = [
+        nyx_agent::InputItem::FunctionCall {
+            call_id: "c1".into(),
+            name: "write".into(),
+            arguments: r#"{"path":"src/tray.rs","content":"fn tray() {}"}"#.into(),
+        },
+        nyx_agent::InputItem::FunctionCallOutput {
+            call_id: "c1".into(),
+            output: "wrote src/tray.rs".into(),
+        },
+    ];
+    doer_turn(&dir, &id, chat, &edit, "Rebuilt the cache.");
+    workboard::change(&dir, |cards| {
+        nyx_core::work_run::note_refs(&mut cards[0], &["assets/tray.png".into()], later);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        reviewed(&dir, &id, true, later).0,
+        format!(
+            "What the doer wrote for this step:\nRebuilt the cache.\n\n\
+             Files changed:\n- assets/tray.png\n- src/tray.rs\n\n\
+             Earlier step, Plan:\n{plan}"
+        )
+    );
 }

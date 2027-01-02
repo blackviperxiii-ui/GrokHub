@@ -92,7 +92,10 @@ fn serve(metrics: &str) -> Result<(), Box<dyn std::error::Error>> {
             // Two copies, each said to be half as long as the build volume.
             "split_to_fit" => {
                 let dir = path("output_dir");
-                std::fs::create_dir_all(&dir)?;
+                // The real worker leaves its intermediate cuts here.
+                let work = dir.join("_work").join("cut_00");
+                std::fs::create_dir_all(&work)?;
+                std::fs::copy(path("input_path"), work.join("part_a.stl"))?;
                 let mut parts = Vec::new();
                 for name in ["part_1.stl", "part_2.stl"] {
                     let part = dir.join(name);

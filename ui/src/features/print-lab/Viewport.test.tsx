@@ -4,7 +4,9 @@ import * as THREE from "three";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
 import { BedLayout, loadMesh } from "./loadMesh";
+import * as plate from "./plateApi";
 import { Viewport } from "./Viewport";
+import { DEFAULT_BUILD_VOLUME, type BuildVolume } from "./volume";
 
 const canvas = vi.hoisted(() => ({ hasWebGl: true }));
 
@@ -23,6 +25,10 @@ vi.mock("./api", () => ({
   onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),
   printLabImport: vi.fn(),
   printLabOpenFolder: vi.fn(),
+}));
+vi.mock("./plateApi", async (original) => ({
+  ...(await original<typeof import("./plateApi")>()),
+  plateSetup: vi.fn(),
 }));
 vi.mock("./loadMesh", async (original) => ({
   ...(await original<typeof import("./loadMesh")>()),
@@ -47,10 +53,21 @@ function boxModel(x: number, y: number, z: number) {
   return { mesh, freed };
 }
 
+const ENDER: BuildVolume = { machine: "Creality Ender-3 V2 0.4 nozzle", model: "Ender-3 V2", min: [0, 0], size: [220, 220, 250] };
+
+function splitOutcome(route: string, parts: number): api.SplitOutcome {
+  return {
+    route, skipped: [], connectors: 0, copilot: null, purchased: false,
+    parts: Array.from({ length: parts }, (_, i) => ({ path: `part_${i}.stl`, extents_mm: [150, 40, 40], fits: true })),
+  };
+}
+
 describe("Viewport", () => {
   beforeEach(() => {
     canvas.hasWebGl = true;
     vi.mocked(loadMesh).mockReset();
+    vi.mocked(api.printLabSplit).mockReset();
+    vi.mocked(plate.plateSetup).mockRejectedValue(new Error("No printer profiles."));
     vi.mocked(api.printLabModels).mockResolvedValue([
       { name: "bracket.stl", format: "stl" },
       { name: "broken.stl", format: "stl" },
@@ -250,6 +267,38 @@ describe("Viewport", () => {
     expect(await screen.findByText(/Bounding box 20 × 20 × 20 mm/)).toBeVisible();
     await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
     expect(await screen.findByText("Bounding box 330 × 20 × 20 mm. As saved, part of it is off the K2 Plus bed. Arrange it again in your slicer.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
+  });
+
+  it("splits for the printer chosen in the viewport", async () => {
+    const user = userEvent.setup();
+    vi.mocked(plate.plateSetup).mockResolvedValue({ printers: [DEFAULT_BUILD_VOLUME, ENDER], defaultPrinter: DEFAULT_BUILD_VOLUME.machine, slicerInstalled: true });
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(300, 40, 40).mesh);
+    vi.mocked(api.printLabSplit).mockResolvedValue(splitOutcome("manifold_plane", 2));
+    render(<Viewport picked="bracket.stl" />);
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Printer build volume" }), ENDER.machine);
+    await user.click(await screen.findByRole("button", { name: "Split for Ender-3 V2" }));
+    expect(await screen.findByText("Split into 2 parts. Saved in print-lab/splits/bracket.")).toBeVisible();
+    expect(api.printLabSplit).toHaveBeenCalledExactlyOnceWith("bracket.stl", [220, 220, 250]);
+  });
+
+  it("says a model already fits when there was nothing to split", async () => {
+    const user = userEvent.setup();
+    const onSplitDone = vi.fn();
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(400, 40, 40).mesh);
+    vi.mocked(api.printLabSplit).mockResolvedValue(splitOutcome("already_fits", 1));
+    render(<Viewport picked="bracket.stl" onSplitDone={onSplitDone} />);
+    await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
+    expect(await screen.findByText("As saved, this model already fits the K2 Plus, so nothing was split.")).toBeVisible();
+    expect(screen.queryByText(/Split into/)).not.toBeInTheDocument();
+    expect(onSplitDone).not.toHaveBeenCalled();
+  });
+
+  it.each([["bracket.obj", "obj"], ["bracket.glb", "glb"]])("offers no split for %s, which can't be split", async (name, format) => {
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name, format }]);
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(400, 40, 40).mesh);
+    render(<Viewport picked={name} />);
+    expect(await screen.findByText(/Too big for the K2 Plus 350 mm cube/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
   });
 

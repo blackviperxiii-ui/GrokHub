@@ -184,7 +184,6 @@ struct Job {
     name: String,
     done_when: String,
     gate: Gate,
-    parked_ms: u64,
     doer: Who,
     work: String,
 }
@@ -201,26 +200,122 @@ fn job(config_dir: &Path, id: &str, now: u64) -> Result<Job, String> {
         .unwrap_or_default();
     let s = &c.steps[step];
     let cp = c.checkpoint.clone().unwrap_or_default();
-    let work = [c.result.trim(), c.report.trim(), cp.next.trim()]
+    let turns = match (&gate, c.thread_id.as_deref()) {
+        (Gate::Reviewer { .. }, Some(chat)) => crate::history::saved(config_dir, chat)
+            .map(|info| wg::doer_turns(&info))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let written = [c.result.trim(), c.report.trim()]
         .into_iter()
         .find(|t| !t.is_empty())
-        .unwrap_or("(nothing written on the card yet)")
-        .chars()
-        .take(4000)
-        .collect();
+        .unwrap_or("");
+    let work = if turns.is_empty() {
+        let text = if written.is_empty() {
+            cp.next.trim()
+        } else {
+            written
+        };
+        let text = if text.is_empty() {
+            "(nothing written on the card yet)"
+        } else {
+            text
+        };
+        text.chars().take(4000).collect()
+    } else {
+        reviewed_work(c, step, &turns, &cp.refs, written)
+    };
     Ok(Job {
         title: c.title.clone(),
         step,
         name: s.text.clone(),
         done_when: s.done_when.clone(),
         gate: gate.with_vars(&vars)?,
-        parked_ms: s.parked_ms,
         doer: Who {
             session: cp.session,
             model: cp.model,
         },
         work,
     })
+}
+
+/// Most characters of one reply, and of the whole text, a reviewer reads.
+const REPLY_CHARS: usize = 12_000;
+const EARLIER_CHARS: usize = 4_000;
+const WORK_CHARS: usize = 24_000;
+const FILES_SHOWN: usize = 40;
+
+/// `text` in at most `max` characters, keeping its start and its end.
+fn clip(text: &str, max: usize) -> String {
+    let len = text.chars().count();
+    if len <= max {
+        return text.to_string();
+    }
+    let half = max / 2;
+    let head: String = text.chars().take(half).collect();
+    let tail: String = text.chars().skip(len - half).collect();
+    format!("{head}\n[...]\n{tail}")
+}
+
+/// What the reviewer reads of the doer's turns: this step's newest reply,
+/// the files changed so far, the try before it, and each earlier step's
+/// reply (a build is checked against its plan).
+fn reviewed_work(
+    c: &BoardCard,
+    step: usize,
+    turns: &[wg::DoerTurn],
+    refs: &[String],
+    written: &str,
+) -> String {
+    let said = |t: &wg::DoerTurn| t.replies.join("\n\n");
+    let mut mine = turns.iter().rev().filter(|t| t.step == step);
+    let mut parts = Vec::new();
+    match mine.next().map(said).filter(|t| !t.is_empty()) {
+        Some(text) => parts.push(format!(
+            "What the doer wrote for this step:\n{}",
+            clip(&text, REPLY_CHARS)
+        )),
+        None => parts.push("The doer wrote nothing for this step.".to_string()),
+    }
+    let mut files: Vec<&str> = Vec::new();
+    let edited = turns
+        .iter()
+        .rev()
+        .filter(|t| t.step <= step)
+        .flat_map(|t| &t.files);
+    for f in refs.iter().chain(edited) {
+        if !files.contains(&f.as_str()) {
+            files.push(f);
+        }
+    }
+    if !files.is_empty() {
+        let mut list: Vec<String> = files
+            .iter()
+            .take(FILES_SHOWN)
+            .map(|f| format!("- {f}"))
+            .collect();
+        if files.len() > FILES_SHOWN {
+            list.push(format!("- and {} more", files.len() - FILES_SHOWN));
+        }
+        parts.push(format!("Files changed:\n{}", list.join("\n")));
+    }
+    if !written.is_empty() {
+        parts.push(format!("On the card:\n{}", clip(written, EARLIER_CHARS)));
+    }
+    if let Some(text) = mine.next().map(said).filter(|t| !t.is_empty()) {
+        parts.push(format!("Its earlier try:\n{}", clip(&text, EARLIER_CHARS)));
+    }
+    for (i, s) in c.steps.iter().enumerate().take(step) {
+        let last = turns.iter().rev().find(|t| t.step == i).map(said);
+        if let Some(text) = last.filter(|t| !t.is_empty()) {
+            parts.push(format!(
+                "Earlier step, {}:\n{}",
+                s.text,
+                clip(&text, EARLIER_CHARS)
+            ));
+        }
+    }
+    clip(&parts.join("\n\n"), WORK_CHARS)
 }
 
 /// The proof a check came to, or how it stopped short of one.
@@ -289,8 +384,7 @@ fn run_check(
     let j = job(config_dir, id, now)?;
     let ran = match &j.gate {
         Gate::Human { ask } => {
-            let parked = if j.parked_ms == 0 { now } else { j.parked_ms };
-            let out = wg::resolve_human(ask, parked, now, answer);
+            let out = wg::resolve_human(ask, answer);
             match (wg::human_proof(&out), out) {
                 (Some(p), _) => Ran::Proof(p),
                 (None, GateOutcome::Park { reason, .. }) => Ran::Park(reason),

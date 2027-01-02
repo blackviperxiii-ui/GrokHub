@@ -5,11 +5,13 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use mdns_sd::{instance_name_unescaped, ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
 
+use crate::creality::{Bucket, JobState, Snapshot};
 use crate::pulse::PulseMeta;
 use crate::update_feed::{suggestion_card, UpdateCard};
 
@@ -474,29 +476,50 @@ fn local_snapshot_path(url: &str) -> Option<String> {
     loopback.then(|| format!("/webcam/{}", path.trim_start_matches('/')))
 }
 
-/// Parse an OctoPrint `/api/job` JSON body.
+/// Parse an OctoPrint `/api/job` JSON body. OctoPrint sends `state` as text
+/// and any fault in `error`; the `{text, flags}` object of `/api/printer` is
+/// read too.
 pub fn parse_octoprint_job(body: &str) -> Option<PrinterStatus> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let state_obj = v.get("state")?;
+    let plain = state_obj.as_str();
     let flags = state_obj.get("flags");
-    let text = state_obj
-        .get("text")
-        .and_then(|t| t.as_str())
+    let text = plain
+        .or_else(|| state_obj.get("text").and_then(|t| t.as_str()))
         .unwrap_or("")
         .to_string();
+    let said = plain.unwrap_or("").trim().to_ascii_lowercase();
+    let fault = v
+        .get("error")
+        .or_else(|| state_obj.get("error"))
+        .and_then(|e| e.as_str())
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_string);
+    // Sending a file to the SD card is no print.
+    let to_sd = said.contains("send") && said.contains("to sd");
+    let cancelled = said.contains("cancel");
     let printing = flags
         .and_then(|f| f.get("printing"))
         .and_then(|b| b.as_bool())
-        .unwrap_or(false);
+        .unwrap_or_else(|| {
+            !to_sd
+                && ["printing", "starting", "resuming", "finishing"]
+                    .iter()
+                    .any(|s| said.starts_with(s))
+        });
     let paused = flags
         .and_then(|f| f.get("paused"))
         .and_then(|b| b.as_bool())
-        .unwrap_or(false);
+        .unwrap_or_else(|| said.starts_with("paus"));
     let error = flags
         .and_then(|f| f.get("error"))
         .and_then(|b| b.as_bool())
         .unwrap_or(false)
-        || text.to_ascii_lowercase().contains("error");
+        || text.to_ascii_lowercase().contains("error")
+        || cancelled;
+    // A fault left over from before says nothing about a printer that is back.
+    let fault = fault.filter(|_| error || plain.is_none());
     let operational = flags
         .and_then(|f| f.get("operational"))
         .and_then(|b| b.as_bool())
@@ -520,7 +543,7 @@ pub fn parse_octoprint_job(body: &str) -> Option<PrinterStatus> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let state = if filament_hint(&text) {
+    let state = if filament_hint(&text) || fault.as_deref().is_some_and(filament_hint) {
         PrintState::Filament
     } else if error {
         PrintState::Error
@@ -552,10 +575,89 @@ pub fn parse_octoprint_job(body: &str) -> Option<PrinterStatus> {
         progress_pct: progress,
         eta_secs: print_time_left,
         filename,
-        message: if text.is_empty() { None } else { Some(text) },
+        message: fault.or_else(|| {
+            let shown = plain.is_none() || error;
+            (shown && !text.is_empty()).then_some(text)
+        }),
         camera_path: None,
-        cancelled: false,
+        cancelled,
     })
+}
+
+/// A Print Lab printer's status in alert terms. `None` while it is between
+/// states: the caller keeps the last one, so a print that winds down through
+/// [`JobState::Preparing`] still finishes.
+pub fn fleet_status(name: &str, snap: &Snapshot) -> Option<PrinterStatus> {
+    let t = &snap.telemetry;
+    let message = t
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
+    let said = message.as_deref().unwrap_or("");
+    let lower = said.to_ascii_lowercase();
+    // Other CFS faults name filament too, but a new spool won't fix them.
+    let runout = if lower.starts_with("cfs ") {
+        lower.contains("runout")
+    } else {
+        filament_hint(said)
+    };
+    let or_runout = |state| if runout { PrintState::Filament } else { state };
+    let mut cancelled = false;
+    let state = match t.state {
+        JobState::Preparing | JobState::Unknown => return None,
+        // A spool tag that can't be read doesn't stop a print.
+        JobState::Error if said.contains("RFID") => return None,
+        JobState::Idle => PrintState::Idle,
+        JobState::Printing => PrintState::Printing,
+        JobState::Paused => or_runout(PrintState::Paused),
+        JobState::Complete => PrintState::Complete,
+        // Klipper explains a print it ended on an error; a cancel has no words.
+        JobState::Stopped if message.is_some() => or_runout(PrintState::Error),
+        JobState::Stopped => {
+            cancelled = true;
+            PrintState::Error
+        }
+        JobState::Error => or_runout(PrintState::Error),
+    };
+    Some(PrinterStatus {
+        name: name.to_string(),
+        // Only Pulse cards show the kind, and fleet alerts post none.
+        kind: match snap.fingerprint.bucket {
+            Bucket::OctoPrint => PrinterKind::OctoPrint,
+            _ => PrinterKind::Moonraker,
+        },
+        state,
+        progress_pct: t.progress_pct,
+        eta_secs: t.eta_secs.filter(|_| state != PrintState::Complete),
+        filename: t.file.clone(),
+        message: message.filter(|_| state != PrintState::Complete),
+        camera_path: None,
+        cancelled,
+    })
+}
+
+/// How long a pause sent from this app explains the next paused reading.
+const OWN_PAUSE_FOR: Duration = Duration::from_secs(120);
+static OWN_PAUSES: Mutex<BTreeMap<IpAddr, Instant>> = Mutex::new(BTreeMap::new());
+
+/// The person asked this app to pause the printer at `ip`.
+pub(crate) fn note_own_pause(ip: IpAddr) {
+    OWN_PAUSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ip, Instant::now());
+}
+
+/// Whether a pause just seen at `ip` is the one the person asked for. Answers
+/// yes once per pause.
+pub fn took_own_pause(ip: IpAddr) -> bool {
+    OWN_PAUSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&ip)
+        .is_some_and(|at| at.elapsed() < OWN_PAUSE_FOR)
 }
 
 /// Detect a user-visible alert from a previous → current state transition.
@@ -1031,6 +1133,150 @@ mod tests {
         "flags": { "operational": false, "printing": false, "paused": false, "error": true }
       }
     }"#;
+
+    fn octo_job(state: &str, done: f64, error: Option<&str>) -> PrinterStatus {
+        let body = serde_json::json!({
+            "job": {"file": {"name": "cube.gcode", "path": "cube.gcode"}},
+            "progress": {"completion": done, "printTime": 600, "printTimeLeft": 300},
+            "state": state,
+            "error": error,
+        });
+        parse_octoprint_job(&body.to_string()).expect("parse")
+    }
+
+    #[test]
+    fn real_octoprint_job_bodies_raise_one_finished_alert() {
+        let on = PrintAlertsSettings {
+            enabled: true,
+            camera: false,
+        };
+        let mut ledger = PrintAlertsLedger::default();
+        let mut seen = Vec::new();
+        for (i, (state, done)) in [
+            ("Printing", 40.0),
+            ("Finishing", 99.8),
+            ("Operational", 100.0),
+            ("Operational", 100.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let status = octo_job(state, done, None);
+            seen.extend(observe(
+                &on,
+                &mut ledger,
+                "octo",
+                &status,
+                1_000_000 + i as u64,
+            ));
+        }
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].kind, AlertKind::Finished);
+        assert_eq!(seen[0].status.filename.as_deref(), Some("cube.gcode"));
+        assert_eq!(seen[0].status.message, None);
+    }
+
+    #[test]
+    fn real_octoprint_states_and_errors_are_read() {
+        for (state, want) in [
+            ("Printing", PrintState::Printing),
+            ("Printing from SD", PrintState::Printing),
+            ("Starting", PrintState::Printing),
+            ("Starting print from SD", PrintState::Printing),
+            ("Resuming", PrintState::Printing),
+            ("Pausing", PrintState::Paused),
+            ("Paused", PrintState::Paused),
+            ("Operational", PrintState::Idle),
+            ("Offline", PrintState::Idle),
+            ("Sending file to SD", PrintState::Idle),
+            ("Starting to send file to SD", PrintState::Idle),
+        ] {
+            assert_eq!(octo_job(state, 30.0, None).state, want, "{state}");
+        }
+        let failed = octo_job("Offline after error", 30.0, Some("Thermal runaway"));
+        assert_eq!(failed.state, PrintState::Error);
+        assert_eq!(failed.message.as_deref(), Some("Thermal runaway"));
+        assert!(!failed.cancelled);
+        assert_eq!(
+            octo_job("Error: Thermal Runaway", 30.0, None).state,
+            PrintState::Error
+        );
+        assert_eq!(
+            octo_job("Error", 30.0, Some("Filament runout")).state,
+            PrintState::Filament
+        );
+        let cancelled = octo_job("Cancelling", 30.0, None);
+        assert_eq!(cancelled.state, PrintState::Error);
+        assert!(cancelled.cancelled);
+    }
+
+    fn fleet_read(state: JobState, message: Option<&str>) -> Option<PrinterStatus> {
+        let mut telemetry = crate::creality::Telemetry::new(state);
+        telemetry.message = message.map(str::to_string);
+        telemetry.eta_secs = Some(90);
+        let snap = Snapshot {
+            fingerprint: crate::creality::Fingerprint {
+                bucket: Bucket::CrealityOs,
+                creality_ws: true,
+                mac: None,
+                model: None,
+            },
+            telemetry,
+            cfs: None,
+        };
+        fleet_status("Shop", &snap)
+    }
+
+    #[test]
+    fn fleet_states_read_as_alert_states() {
+        let read = |state, message| fleet_read(state, message).map(|s| (s.state, s.cancelled));
+        assert_eq!(read(JobState::Preparing, None), None);
+        assert_eq!(read(JobState::Unknown, None), None);
+        assert_eq!(read(JobState::Idle, None), Some((PrintState::Idle, false)));
+        assert_eq!(
+            read(JobState::Printing, None),
+            Some((PrintState::Printing, false))
+        );
+        assert_eq!(
+            read(JobState::Paused, None),
+            Some((PrintState::Paused, false))
+        );
+        assert_eq!(
+            read(JobState::Complete, None),
+            Some((PrintState::Complete, false))
+        );
+        assert_eq!(
+            read(JobState::Stopped, None),
+            Some((PrintState::Error, true))
+        );
+        assert_eq!(
+            read(JobState::Error, Some("printer fault: errcode 500")),
+            Some((PrintState::Error, false))
+        );
+        assert_eq!(
+            read(
+                JobState::Error,
+                Some("CFS filament runout or feed blocked (key 2836)")
+            ),
+            Some((PrintState::Filament, false))
+        );
+        assert_eq!(
+            read(
+                JobState::Error,
+                Some("CFS filament cutter fault (key 2835)")
+            ),
+            Some((PrintState::Error, false))
+        );
+        assert_eq!(
+            read(JobState::Error, Some("CFS RFID tag read error (key 2860)")),
+            None
+        );
+        assert_eq!(fleet_read(JobState::Complete, None).unwrap().eta_secs, None);
+        assert_eq!(
+            fleet_read(JobState::Paused, None).unwrap().eta_secs,
+            Some(90)
+        );
+    }
 
     #[test]
     fn moonraker_printing_progress_and_eta() {

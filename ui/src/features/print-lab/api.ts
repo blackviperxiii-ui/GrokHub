@@ -167,8 +167,8 @@ export interface SplitOutcome {
   purchased: boolean;
 }
 
-export function printLabSplit(name: string): Promise<SplitOutcome> {
-  return call<SplitOutcome>("print_lab_split", { name });
+export function printLabSplit(name: string, buildVolumeMm: [number, number, number]): Promise<SplitOutcome> {
+  return call<SplitOutcome>("print_lab_split", { name, buildVolumeMm });
 }
 
 export interface MeshHealth {

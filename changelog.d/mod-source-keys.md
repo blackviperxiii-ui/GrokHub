@@ -1,0 +1,1 @@
+- Mods: save or forget a Steam Web API key to browse and search the Steam Workshop, and an optional Nexus Mods key, right on the Mods page. A saved key works at once.

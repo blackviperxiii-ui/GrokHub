@@ -659,9 +659,10 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     id: "pulse-auto-fixes",
     section: "pulse",
     label: "Fixes that run on their own",
-    help: "Automatic Pulse fixes, reminders, done-for-you pause, and PC health checks.",
-    keywords: ["fixes", "reminders", "pc health"],
-    targetText: "Fixes that run on their own",
+    help: "Automatic Pulse fixes, watchers, reminders, done-for-you pause, and PC health checks.",
+    keywords: ["fixes", "watchers", "reminders", "pc health"],
+    // Always shown; the fixes group is hidden where no fix can run.
+    targetText: "Reminder notifications",
     requires: (c) => c.pulse,
   },
 

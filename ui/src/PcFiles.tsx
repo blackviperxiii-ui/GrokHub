@@ -84,6 +84,7 @@ export function PcFiles() {
   const busyRef = useRef(false);
   const [discovering, setDiscovering] = useState(false);
   const [foundPrinters, setFoundPrinters] = useState<DiscoveredPrinter[] | null>(null);
+  const [locked, setLocked] = useState<{ endpoint: string; error: string } | null>(null);
 
   const setSectionNote = useCallback((section: PcSection, text: string | null) => {
     setNotes((prev) => {
@@ -176,6 +177,12 @@ export function PcFiles() {
     [setSectionNote],
   );
 
+  // A printer that wants an API key moves to the add row, which asks for it.
+  const askForKey = (endpoint: string) => (msg: string) => {
+    if (wantsKey(msg)) setLocked({ endpoint, error: msg });
+    else setSectionNote("printers", msg);
+  };
+
   async function undoRemove() {
     if (!undo || busyRef.current) return;
     if (undo.kind === "printer") {
@@ -186,7 +193,7 @@ export function PcFiles() {
           return setPcPrinterOn(target.key, false);
         }
         return next;
-      });
+      }, askForKey(target.key));
       return;
     }
     const { section, key, previous } = undo;
@@ -412,7 +419,7 @@ export function PcFiles() {
                         type="button"
                         disabled={busy || already}
                         aria-label={`Add ${d.name}`}
-                        onClick={() => void save("printers", () => addPcPrinter(d.endpoint))}
+                        onClick={() => void save("printers", () => addPcPrinter(d.endpoint), askForKey(d.endpoint))}
                       >
                         {already ? "Added" : "Add"}
                       </button>
@@ -421,14 +428,19 @@ export function PcFiles() {
                 })}
               </ul>
             )}
-            <AddRow
-              label="Printer address"
-              placeholder="192.168.1.50:7125"
-              initial=""
-              action="Add printer"
-              clearOnAdd
+            <AddPrinterRow
+              key={locked?.endpoint ?? ""}
+              locked={locked}
               disabled={busy}
-              onAdd={(endpoint, onError) => save("printers", () => addPcPrinter(endpoint), onError)}
+              onAdd={async (endpoint, apiKey, onError) => {
+                const ok = await save(
+                  "printers",
+                  () => (apiKey ? addPcPrinter(endpoint, apiKey) : addPcPrinter(endpoint)),
+                  onError,
+                );
+                if (ok) setLocked(null);
+                return ok;
+              }}
             />
           </>
         )}
@@ -569,6 +581,85 @@ function HomeAssistantPanel({
       )}
       <SectionStatus text={note} />
     </div>
+  );
+}
+
+/** `identify_printer` in pc_files_run.rs names the API key when a printer refuses access. */
+function wantsKey(error: string): boolean {
+  return error.includes("API key");
+}
+
+/** The printer address box, plus an API key box once the printer asks for one. */
+function AddPrinterRow({
+  locked,
+  disabled,
+  onAdd,
+}: {
+  locked: { endpoint: string; error: string } | null;
+  disabled: boolean;
+  onAdd: (endpoint: string, apiKey: string, onError: (msg: string) => void) => Promise<boolean>;
+}) {
+  const [text, setText] = useState(locked?.endpoint ?? "");
+  const [apiKey, setApiKey] = useState("");
+  const [needsKey, setNeedsKey] = useState(locked !== null);
+  const [rowError, setRowError] = useState<string | null>(locked?.error ?? null);
+
+  async function submit() {
+    setRowError(null);
+    const ok = await onAdd(text, needsKey ? apiKey.trim() : "", (msg) => {
+      setRowError(msg);
+      if (wantsKey(msg)) setNeedsKey(true);
+    });
+    if (ok) {
+      setText("");
+      setApiKey("");
+      setNeedsKey(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="card-buttons">
+        <input
+          aria-label="Printer address"
+          placeholder="192.168.1.50:7125"
+          value={text}
+          aria-invalid={rowError && !needsKey ? true : undefined}
+          onChange={(e) => {
+            setText(e.target.value);
+            setApiKey("");
+            setNeedsKey(false);
+            setRowError(null);
+          }}
+        />
+        {needsKey && (
+          <input
+            type="password"
+            autoComplete="off"
+            aria-label="Printer API key"
+            placeholder="API key"
+            value={apiKey}
+            aria-invalid={rowError ? true : undefined}
+            onChange={(e) => {
+              setApiKey(e.target.value);
+              setRowError(null);
+            }}
+          />
+        )}
+        <button
+          type="button"
+          disabled={disabled || !text.trim() || (needsKey && !apiKey.trim())}
+          onClick={() => void submit()}
+        >
+          Add printer
+        </button>
+      </div>
+      {rowError && (
+        <p className="note warn" role="alert">
+          {rowError}
+        </p>
+      )}
+    </>
   );
 }
 

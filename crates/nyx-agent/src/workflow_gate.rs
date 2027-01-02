@@ -1,6 +1,6 @@
 //! Running a workflow's gates ([`nyx_core::workflow`]): the hard-class
 //! lock on gate commands, the rule that a reviewer is never the doer, a
-//! person's check that parks and fails closed, and the checks that run here
+//! person's check that waits for an answer, and the checks that run here
 //! (a command, a file, CI on GitHub, a screenshot against its reference).
 //! Each one ends in a [`Proof`] for the step, or waits without counting as a
 //! failed check.
@@ -16,7 +16,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::board_github::{GhCall, GithubCall};
-use crate::harness::{GateOutcome, HardHit, Step, APPROVAL_TTL};
+use crate::harness::{GateOutcome, HardHit, Step};
 use crate::repair::repair_hit;
 
 /// A command gate is killed after this long.
@@ -137,18 +137,96 @@ pub fn parse_review(text: &str, by: &str) -> Proof {
     Proof::new(GateKind::Reviewer, verdict, &reason, by).with_evidence(vec![tail(text)])
 }
 
-/// A person's check: parked until you answer, never passed on its own, and
-/// failed (closed) when no answer comes within [`APPROVAL_TTL`].
-pub fn resolve_human(ask: &str, parked_ms: u64, now_ms: u64, answer: Option<bool>) -> GateOutcome {
-    let ttl = APPROVAL_TTL.as_millis() as u64;
-    if parked_ms > 0 && now_ms.saturating_sub(parked_ms) >= ttl {
-        return GateOutcome::Refuse {
-            reason: format!(
-                "no answer within {}s, so it failed closed",
-                APPROVAL_TTL.as_secs()
-            ),
+/// One doer turn in a workflow card's chat.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoerTurn {
+    pub step: usize,
+    /// What the doer wrote, oldest first.
+    pub replies: Vec<String>,
+    /// The files its edits changed, oldest first.
+    pub files: Vec<String>,
+}
+
+/// The doer turns in a card's saved chat, oldest first. What follows a work
+/// order belongs to its step until the next order, so a resumed turn and a
+/// follow-up you typed count too.
+pub fn doer_turns(chat: &crate::SessionInfo) -> Vec<DoerTurn> {
+    use crate::ShownRow;
+    let mut turns: Vec<DoerTurn> = Vec::new();
+    let mut pending: Vec<(String, Vec<String>)> = Vec::new();
+    for row in crate::shown_rows(chat) {
+        if let ShownRow::Message { role: "user", text } = &row {
+            if let Some(step) = nyx_core::workflow::drive::order_step(text) {
+                turns.push(DoerTurn {
+                    step,
+                    ..DoerTurn::default()
+                });
+                pending.clear();
+            }
+            continue;
+        }
+        let Some(turn) = turns.last_mut() else {
+            continue;
         };
+        match row {
+            ShownRow::Message { text, .. } => turn.replies.push(text.trim().to_string()),
+            ShownRow::Call {
+                call_id,
+                name,
+                arguments,
+            } => {
+                let files = changed_files(&name, &arguments);
+                if !files.is_empty() {
+                    pending.push((call_id, files));
+                }
+            }
+            ShownRow::Output {
+                call_id, failed, ..
+            } => {
+                let Some(at) = pending.iter().rposition(|(id, _)| *id == call_id) else {
+                    continue;
+                };
+                let (_, files) = pending.remove(at);
+                if !failed {
+                    for f in files {
+                        if !turn.files.contains(&f) {
+                            turn.files.push(f);
+                        }
+                    }
+                }
+            }
+            ShownRow::Thought(_) => {}
+        }
     }
+    turns
+}
+
+fn changed_files(name: &str, arguments: &str) -> Vec<String> {
+    use crate::tools::file_ops;
+    if name != "use_tool" && !file_ops::is_file_change(name) {
+        return Vec::new();
+    }
+    let Ok(args) = serde_json::from_str::<Value>(arguments) else {
+        return Vec::new();
+    };
+    let (name, args) = if name == "use_tool" {
+        (
+            args["name"].as_str().unwrap_or("").trim(),
+            &args["arguments"],
+        )
+    } else {
+        (name, &args)
+    };
+    file_ops::changes(name, args)
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+/// A person's check: parked until you answer, however long that takes, and
+/// never passed on its own.
+pub fn resolve_human(ask: &str, answer: Option<bool>) -> GateOutcome {
     match answer {
         Some(true) => GateOutcome::Allow,
         Some(false) => GateOutcome::Refuse {

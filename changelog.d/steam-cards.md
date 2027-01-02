@@ -1,0 +1,3 @@
+- Pulse: release radar posts upcoming DLC and sequels for your Steam games again.
+- Pulse: Steam achievement nudges show how rare each achievement is, and a friends-only profile is reported as private.
+- Pulse: "Lowest price seen" wishlist alerts held back by the daily limit arrive on the next check.

@@ -30,7 +30,7 @@ use crate::gguf::GgufExpect;
 use crate::local_setup::{FileCheck, LocalModel, ModelKind};
 
 mod hf;
-pub use hf::{download_hf, hf_file_name, HfDownloaded};
+pub use hf::{download_hf, download_hf_controlled, hf_file_name, remove_hf, HfDownloaded};
 
 pub const INSTALLED_FILE: &str = "installed.json";
 
@@ -583,6 +583,29 @@ pub fn remove(dir: &Path, m: &LocalModel) -> Result<(), String> {
             product = crate::brand::product_name()
         ));
     }
+    remove_files(dir, m)
+}
+
+/// Delete `m`'s files (and any `.part`) from `dir`, and the installed record
+/// when it names `m`. For a caller that decides itself whether `m` may go.
+pub fn remove_and_forget(dir: &Path, m: &LocalModel) -> Result<(), String> {
+    remove_files(dir, m)?;
+    let primary_file = m.shards.first().map_or(m.file, |s| s.file);
+    let record = dir.join(INSTALLED_FILE);
+    let rec: Option<Installed> = fs::read_to_string(&record)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    if rec.is_some_and(|rec| rec.id == m.id || rec.file == primary_file) {
+        match fs::remove_file(&record) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Couldn't remove {}: {e}", m.name)),
+        }
+    }
+    Ok(())
+}
+
+fn remove_files(dir: &Path, m: &LocalModel) -> Result<(), String> {
     for file in model_files(m) {
         let fin = dir.join(file);
         let _ = fs::remove_file(part_of(&fin));
@@ -744,7 +767,8 @@ struct RangeReader<'a> {
     cur: Option<Box<dyn Read + Send>>,
     cur_end: u64,
     unsupported: bool,
-    err: Option<String>,
+    /// Network trouble, which says nothing about the header itself.
+    err: Option<(String, NetClass)>,
 }
 
 impl<'a> RangeReader<'a> {
@@ -760,6 +784,11 @@ impl<'a> RangeReader<'a> {
             unsupported: false,
             err: None,
         }
+    }
+
+    fn fail(&mut self, why: String, class: NetClass) -> std::io::Error {
+        self.err = Some((why.clone(), class));
+        std::io::Error::other(why)
     }
 
     fn refill(&mut self) -> std::io::Result<bool> {
@@ -792,21 +821,23 @@ impl<'a> RangeReader<'a> {
         let (reader, actual_start, total) = match opened {
             Ok(x) => x,
             Err(e) => {
-                self.err = Some(e.clone());
-                return Err(std::io::Error::other(e));
+                let class = classify_net(&e);
+                return Err(self.fail(e, class));
             }
         };
         if let Some(t) = total {
             self.total = Some(t);
         }
-        if self.pos > 0 && actual_start == 0 {
-            return Err(std::io::Error::other(
-                "server ignored range offset during header preflight",
+        if actual_start != self.pos {
+            return Err(self.fail(
+                "server ignored range offset during header preflight".into(),
+                NetClass::Other,
             ));
         }
         let chunk_len = end.saturating_sub(self.pos).saturating_add(1);
         self.cur = Some(Box::new(reader.take(chunk_len)));
-        self.cur_end = end.saturating_add(1);
+        // The first read learns the total only now.
+        self.cur_end = end.saturating_add(1).min(self.total.unwrap_or(u64::MAX));
         Ok(true)
     }
 }
@@ -817,8 +848,15 @@ impl Read for RangeReader<'_> {
             if self.cur.is_none() && !self.refill()? {
                 return Ok(0);
             }
+            if buf.is_empty() {
+                return Ok(0);
+            }
             if let Some(r) = self.cur.as_mut() {
-                let n = r.read(buf)?;
+                let n = match r.read(buf) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(self.fail(e.to_string(), classify_io(&e))),
+                };
                 if n > 0 {
                     self.pos = self.pos.saturating_add(n as u64);
                     return Ok(n);
@@ -826,6 +864,13 @@ impl Read for RangeReader<'_> {
             }
             self.cur = None;
             if self.pos < self.cur_end {
+                // `cur_end` never passes a known total, so this body was cut.
+                if self.total.is_some() {
+                    return Err(self.fail(
+                        "the connection closed early".into(),
+                        NetClass::Transient("connection reset"),
+                    ));
+                }
                 return Ok(0);
             }
         }
@@ -835,7 +880,8 @@ impl Read for RangeReader<'_> {
 /// Read only the GGUF metadata header at `url` using bounded `Range` requests
 /// and run the locked template safety check before downloading the model.
 /// Returns `Ok(())` immediately if the `Fetch` implementation does not support
-/// `open_range`.
+/// `open_range`. Network trouble is retried like the download itself and ends
+/// as `Failed`, never `Unsafe`.
 pub fn preflight_gguf_url(
     fetch: &dyn Fetch,
     url: &str,
@@ -843,17 +889,31 @@ pub fn preflight_gguf_url(
     expect: GgufExpect,
     upstream: Option<&str>,
 ) -> Result<(), Outcome> {
-    let mut reader = RangeReader::new(fetch, url);
-    let parsed = crate::gguf::parse_header_scan(&mut reader, true, expect);
-    if reader.unsupported {
-        return Ok(());
-    }
-    if let Some(e) = reader.err {
-        return Err(Outcome::Failed {
+    let failed = |why| {
+        Err(Outcome::Failed {
             step: Step::Download,
-            why: format!("Couldn't download {name}: {e}"),
-        });
-    }
+            why,
+        })
+    };
+    let mut attempt = 1;
+    let parsed = loop {
+        let mut reader = RangeReader::new(fetch, url);
+        let parsed = crate::gguf::parse_header_scan(&mut reader, true, expect);
+        if reader.unsupported {
+            return Ok(());
+        }
+        match reader.err {
+            None => break parsed,
+            Some((_, NetClass::Transient(cause))) => {
+                if attempt >= DOWNLOAD_ATTEMPTS {
+                    return failed(download_gave_up(name, cause));
+                }
+                sleep_backoff(attempt);
+                attempt += 1;
+            }
+            Some((e, _)) => return failed(download_other(name, &e)),
+        }
+    };
     let info = match parsed {
         Ok(info) => info,
         Err(why) => {
@@ -3395,6 +3455,176 @@ mod tests {
         assert_eq!(partial_bytes(&dir, &model()), Some(40));
         assert_eq!(*srv.opens.lock().unwrap(), DOWNLOAD_ATTEMPTS);
         assert!(!dir.join("test.gguf.part.reget").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Serves `BODY`; the first `drops` header reads end after 30 bytes.
+    struct DroppingHeader {
+        inner: FakeServer,
+        reset: bool,
+        drops: Mutex<u32>,
+        reads: Mutex<u32>,
+    }
+
+    impl DroppingHeader {
+        fn new(reset: bool, drops: u32) -> Self {
+            Self {
+                inner: FakeServer::new(),
+                reset,
+                drops: Mutex::new(drops),
+                reads: Mutex::new(0),
+            }
+        }
+    }
+
+    impl Fetch for DroppingHeader {
+        fn open(&self, url: &str, offset: u64) -> Result<Opened, String> {
+            self.inner.open(url, offset)
+        }
+        fn open_range(&self, _: &str, _: u64, _: u64) -> Option<Result<Opened, String>> {
+            *self.reads.lock().unwrap() += 1;
+            let total = Some(BODY.len() as u64);
+            let mut left = self.drops.lock().unwrap();
+            if *left == 0 {
+                return Some(Ok((Box::new(Cursor::new(BODY.to_vec())), 0, total)));
+            }
+            *left -= 1;
+            let head = Cursor::new(BODY[..30].to_vec());
+            let body: Box<dyn Read + Send> = if self.reset {
+                Box::new(Broken(head))
+            } else {
+                Box::new(head)
+            };
+            Some(Ok((body, 0, total)))
+        }
+        fn sha256(&self, repo: &str, file: &str) -> Result<String, String> {
+            self.inner.sha256(repo, file)
+        }
+    }
+
+    #[test]
+    fn a_dropped_header_read_fails_and_keeps_the_part() {
+        for reset in [true, false] {
+            let dir = tmp("preflight-drop");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("test.gguf.part"), &BODY[..20]).unwrap();
+            let srv = DroppingHeader::new(reset, 99);
+            let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+            assert_eq!(
+                out,
+                Outcome::Failed {
+                    step: Step::Download,
+                    why: "Download of Test Model failed after 3 tries (connection reset). Try again later.".into(),
+                }
+            );
+            assert_eq!(*srv.reads.lock().unwrap(), 3);
+            assert_eq!(fs::read(dir.join("test.gguf.part")).unwrap(), &BODY[..20]);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_header_read_that_drops_once_is_retried_and_resumes() {
+        let dir = tmp("preflight-retry");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("test.gguf.part"), &BODY[..20]).unwrap();
+        let srv = DroppingHeader::new(true, 1);
+        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        assert!(matches!(out, Outcome::Done(_)), "{out:?}");
+        assert_eq!(*srv.reads.lock().unwrap(), 2);
+        assert_eq!(*srv.inner.opens.lock().unwrap(), vec![20]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_whole_but_invalid_header_is_still_unsafe() {
+        struct Junk;
+        impl Fetch for Junk {
+            fn open(&self, _: &str, _: u64) -> Result<Opened, String> {
+                unreachable!()
+            }
+            fn open_range(&self, _: &str, _: u64, _: u64) -> Option<Result<Opened, String>> {
+                Some(Ok((
+                    Box::new(Cursor::new(BODY[..30].to_vec())),
+                    0,
+                    Some(30),
+                )))
+            }
+            fn sha256(&self, _: &str, _: &str) -> Result<String, String> {
+                Ok(sha(BODY))
+            }
+        }
+        let dir = tmp("preflight-junk");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("test.gguf.part"), &BODY[..20]).unwrap();
+        let out = download(&dir, &model(), &Junk, &Control::default(), &mut |_| {});
+        assert!(matches!(out, Outcome::Unsafe { .. }), "{out:?}");
+        assert!(!dir.join("test.gguf.part").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_last_download_can_be_removed_with_its_record() {
+        let dir = tmp("forget");
+        fs::create_dir_all(&dir).unwrap();
+        let a = LocalModel {
+            id: "a",
+            file: "a.gguf",
+            ..model()
+        };
+        let b = model();
+        fs::write(dir.join("a.gguf"), BODY).unwrap();
+        let out = download(
+            &dir,
+            &b,
+            &FakeServer::new(),
+            &Control::default(),
+            &mut |_| {},
+        );
+        assert!(matches!(out, Outcome::Done(_)), "{out:?}");
+        // Removing another model leaves the record alone.
+        fs::write(dir.join("c.gguf"), BODY).unwrap();
+        let c = LocalModel {
+            id: "c",
+            file: "c.gguf",
+            ..model()
+        };
+        remove_and_forget(&dir, &c).unwrap();
+        assert_eq!(installed(&dir).map(|r| r.id), Some("test-model".into()));
+        remove_and_forget(&dir, &b).unwrap();
+        assert!(!dir.join("test.gguf").exists());
+        assert!(!dir.join(INSTALLED_FILE).exists());
+        assert_eq!(fs::read(final_path(&dir, &a)).unwrap(), BODY);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cancelled_hf_download_leaves_nothing_and_a_finished_one_can_be_removed() {
+        let dir = tmp("hf-control");
+        let srv = Flaky::new("", 0, 0);
+        let ctl = Control::default();
+        let got =
+            download_hf_controlled(&dir, "acme/test-GGUF", "test.gguf", &srv, &ctl, &mut |_| {
+                ctl.cancel()
+            });
+        assert_eq!(got, Err("The download of test.gguf stopped.".into()));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let got = download_hf(&dir, "acme/test-GGUF", "test.gguf", &srv, &mut |_| {}).unwrap();
+        assert_eq!(got.entry, dir.join("test.gguf"));
+        remove_hf(&got.entry).unwrap();
+        assert!(!dir.join("test.gguf").exists());
+
+        for n in 1..=2 {
+            fs::write(dir.join(format!("big-0000{n}-of-00002.gguf")), BODY).unwrap();
+        }
+        fs::write(dir.join("other.gguf"), BODY).unwrap();
+        remove_hf(&dir.join("big-00001-of-00002.gguf")).unwrap();
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["other.gguf"]);
         let _ = fs::remove_dir_all(dir);
     }
 }
