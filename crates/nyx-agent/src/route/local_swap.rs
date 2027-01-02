@@ -1445,7 +1445,35 @@ pub fn vision_plan(n: &Now<'_>, seeing: &[&'static str]) -> Option<Plan> {
     vision_plan_with(n, seeing, coding_only())
 }
 
+/// [`vision_plan`] where a model the catalog doesn't list may load its own
+/// projector when the turn aims at it and `added_sees` says it has one.
+pub fn vision_plan_added(
+    n: &Now<'_>,
+    seeing: &[&'static str],
+    added_sees: &dyn Fn(&Path) -> bool,
+) -> Option<Plan> {
+    if super::local_vision::helper_enabled() {
+        return None;
+    }
+    let target = if n.kept_loaded || n.forced {
+        n.home.to_path_buf()
+    } else {
+        target_with(n, true).0
+    };
+    let added = (catalog_for(&target).is_none() && added_sees(&target)).then_some(target);
+    vision_plan_for(n, seeing, coding_only(), added.as_deref())
+}
+
 fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> Option<Plan> {
+    vision_plan_for(n, seeing, only_coding, None)
+}
+
+fn vision_plan_for(
+    n: &Now<'_>,
+    seeing: &[&'static str],
+    only_coding: bool,
+    added: Option<&Path>,
+) -> Option<Plan> {
     if n.in_flight > 0 && n.loaded.is_some() {
         return None;
     }
@@ -1454,7 +1482,8 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
     if n.residency_lock && !residency_override_for(n, true) {
         return None;
     }
-    let sees = |p: &Path| catalog_for(p).is_some_and(|m| seeing.contains(&m.id));
+    let sees =
+        |p: &Path| added == Some(p) || catalog_for(p).is_some_and(|m| seeing.contains(&m.id));
     let load = |model: PathBuf, stand_in: Option<StandIn>| Some(Plan::Load { model, stand_in });
     if n.kept_loaded || n.forced {
         return if sees(n.home) {
@@ -1471,6 +1500,9 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
         } else {
             None
         };
+    }
+    if added == Some(target.as_path()) && free_to_load(&target) {
+        return load(target, why);
     }
     let t = catalog_for(&target)?;
     // Stopping what runs frees its drafter too, when it loaded one.

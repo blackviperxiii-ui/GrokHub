@@ -32,6 +32,14 @@
 //! the room free. The prefix the server cached then stays the same from turn
 //! to turn, so it reuses its KV instead of reading the whole prompt again.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+
+use super::local_autoconfig::{self as autoconfig, Ceiling, GovState, LaunchArgs};
+use super::local_ladder::records;
+use super::local_sidecar;
 use crate::client::{ContentPart, InputItem, ResponsesRequest};
 use crate::compact::estimate_input_tokens;
 
@@ -1002,6 +1010,214 @@ pub(super) fn note_trimmed(head: &mut Vec<InputItem>) {
         role: "system".into(),
         content: vec![ContentPart::InputText(TRIMMED_NOTE.into())],
     });
+}
+
+/// Whether an installed model can read pictures here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Vision {
+    /// It runs with its projector now.
+    Loaded,
+    /// Its projector is installed and a launch with it fits.
+    Installed {
+        projector: PathBuf,
+        /// The context that launch gets.
+        ctx: u64,
+    },
+    /// No projector to load, or no room for it; the reason in words.
+    Unavailable(String),
+}
+
+impl Vision {
+    pub fn sees(&self) -> bool {
+        !matches!(self, Vision::Unavailable(_))
+    }
+}
+
+/// What one installed local model launches with, for the router to decide
+/// on before anything starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchFacts {
+    /// The catalog id, or the `local:<stem>-<hash>` id of an added file.
+    pub id: String,
+    pub path: PathBuf,
+    /// The context and placement it runs with now or would launch with.
+    /// `None` when it can't fit this computer.
+    pub ceiling: Option<Ceiling>,
+    pub vision: Vision,
+    pub loaded: bool,
+}
+
+/// Share of a context, in percent, that content needed at once may fill.
+pub const CEILING_FILL_PCT: u64 = 85;
+
+impl LaunchFacts {
+    /// The launchable context; 0 when the model can't fit.
+    pub fn context(&self) -> u64 {
+        self.ceiling.map_or(0, |c| c.ctx)
+    }
+
+    /// Whether `tokens` the task must see at once fit this model's context.
+    pub fn holds(&self, tokens: u64) -> bool {
+        self.context() > 0 && tokens.saturating_mul(100) <= self.context() * CEILING_FILL_PCT
+    }
+
+    /// Seconds `uncached` prompt tokens take at the measured prefill speed.
+    pub fn prefill_secs(&self, uncached: u64) -> Option<f64> {
+        let speed = self.ceiling?.prefill_tok_s?;
+        Some(uncached as f64 / speed)
+    }
+}
+
+/// How long planned facts are reused while nothing they depend on changes.
+const KEEP_FACTS: Duration = Duration::from_secs(60);
+
+#[derive(PartialEq)]
+struct FactsKey {
+    dir: PathBuf,
+    binary: PathBuf,
+    state: GovState,
+    tier: Option<u32>,
+    loaded: Option<(PathBuf, u32, bool)>,
+    stamps: Vec<Option<SystemTime>>,
+}
+
+type FactsCache = Option<(FactsKey, Instant, BTreeMap<PathBuf, LaunchFacts>)>;
+static FACTS: Mutex<FactsCache> = Mutex::new(None);
+
+/// Forget planned facts, so the next lookup plans again.
+pub fn forget_launch_facts() {
+    *FACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+struct Planner {
+    dir: PathBuf,
+    binary: PathBuf,
+    tune: PathBuf,
+    loaded: Option<(PathBuf, LaunchArgs)>,
+}
+
+impl Planner {
+    fn new(dir: &Path) -> Option<Self> {
+        let tune = autoconfig::tune_dir()?;
+        let binary = local_sidecar::find_binary(dir)?;
+        let loaded = local_sidecar::loaded().and_then(|l| Some((l.model, l.launch?)));
+        let stamp = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let key = FactsKey {
+            dir: dir.to_path_buf(),
+            binary: binary.clone(),
+            state: autoconfig::state(),
+            tier: super::hardware_profiler::ctx_ceiling(),
+            loaded: loaded
+                .as_ref()
+                .map(|(m, l)| (m.clone(), l.ctx, l.projector.is_some())),
+            stamps: vec![
+                stamp(dir.join("models")),
+                stamp(dir.join(nyx_core::local_picker::BENCH_CACHE_FILE)),
+                stamp(tune.clone()),
+                stamp(tune.join(super::local_vision::REFUSED_FILE)),
+            ],
+        };
+        let mut cache = FACTS.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache
+            .as_ref()
+            .is_some_and(|(k, at, _)| *k == key && at.elapsed() < KEEP_FACTS)
+        {
+            *cache = Some((key, Instant::now(), BTreeMap::new()));
+        }
+        Some(Planner {
+            dir: dir.to_path_buf(),
+            binary,
+            tune,
+            loaded,
+        })
+    }
+
+    fn facts(&self, path: &Path) -> Option<LaunchFacts> {
+        let hit = FACTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|(_, _, all)| all.get(path).cloned());
+        if let Some(hit) = hit {
+            return Some(hit);
+        }
+        let running = self
+            .loaded
+            .as_ref()
+            .filter(|(m, _)| m == path)
+            .map(|(_, l)| l);
+        let ceiling = match running {
+            Some(l) => Some(autoconfig::ceiling_of(&self.tune, path, l)),
+            None => autoconfig::launch_ceiling(&self.binary, path)?,
+        };
+        let vision = if running.is_some_and(|l| l.projector.is_some()) {
+            Vision::Loaded
+        } else {
+            match autoconfig::projector_args(&self.binary, path) {
+                Err(e) => Vision::Unavailable(e.to_string()),
+                Ok(v) => match autoconfig::vision_ceiling(&self.binary, path) {
+                    Some(c) => Vision::Installed {
+                        projector: v.file,
+                        ctx: c.ctx,
+                    },
+                    None => Vision::Unavailable(autoconfig::PROJECTOR_NO_ROOM.into()),
+                },
+            }
+        };
+        let facts = LaunchFacts {
+            id: records::id_for_path(&self.dir, path),
+            path: path.to_path_buf(),
+            ceiling,
+            vision,
+            loaded: running.is_some(),
+        };
+        if let Some((_, _, all)) = FACTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            all.insert(path.to_path_buf(), facts.clone());
+        }
+        Some(facts)
+    }
+}
+
+/// What the installed model `id` launches with. `None` when it isn't
+/// installed, the hardware isn't read yet or its header can't be read.
+pub fn launch_facts(config_dir: &Path, id: &str) -> Option<LaunchFacts> {
+    let model = records::resolve(config_dir, id)?;
+    Planner::new(config_dir)?.facts(&model.path)
+}
+
+/// [`launch_facts`] for every installed chat model.
+pub fn installed_launch_facts(config_dir: &Path) -> Vec<LaunchFacts> {
+    let Some(planner) = Planner::new(config_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = local_sidecar::on_disk(config_dir)
+        .into_iter()
+        .filter(|(m, _)| m.is_chat() && !m.is_drafter)
+        .map(|(_, p)| p)
+        .collect();
+    paths.extend(
+        super::local::uncatalogued_files(config_dir)
+            .into_iter()
+            .map(|f| f.path),
+    );
+    paths.iter().filter_map(|p| planner.facts(p)).collect()
+}
+
+/// The largest context any installed model can launch with; 0 with none.
+pub fn largest_context(config_dir: &Path) -> u64 {
+    installed_launch_facts(config_dir)
+        .iter()
+        .map(LaunchFacts::context)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The installed models that can read pictures, the loaded one first.
+pub fn vision_models(config_dir: &Path) -> Vec<LaunchFacts> {
+    let mut all = installed_launch_facts(config_dir);
+    all.retain(|f| f.vision.sees());
+    all.sort_by_key(|f| !f.loaded);
+    all
 }
 
 #[cfg(test)]
