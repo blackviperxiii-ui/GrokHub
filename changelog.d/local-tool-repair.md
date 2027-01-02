@@ -1,0 +1,1 @@
+- Local models: broken, misnamed or cut-off tool calls are repaired on the same model before a turn moves to an online model, and each model starts in the edit format that suits it.

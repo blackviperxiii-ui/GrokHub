@@ -17710,6 +17710,71 @@ fn zero_tool_action_exhausted_reports_visible_failure() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A loop client whose steps go to a scripted llama-server on the device.
+struct DeviceEngine(crate::route::local_http::HttpLocalRuntime);
+
+impl ModelClient for DeviceEngine {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        use crate::route::local::LocalRuntime;
+        let step_mark = crate::route::live::StepOnDeviceScope::enter_local_client();
+        let out = self.0.chat_tools(req, cancel).unwrap();
+        if !out.text.is_empty() {
+            sink(StreamEvent::TextDelta(out.text.clone()));
+        }
+        step_mark.keep();
+        Ok(out)
+    }
+}
+
+/// A second promise on a device that repairs gets one constrained retry there.
+#[test]
+fn zero_tool_action_retries_constrained_before_escalating() {
+    use crate::local_harness::repair::tests::{says, FakeEngine};
+    let dir = workspace("zt-constrained");
+    let conv = format!("zt-con-{}", std::process::id());
+    let _on_device = crate::route::live::StepOnDeviceScope::preserve();
+    let engine = FakeEngine::start(vec![
+        says("I'll fetch the card from Notion now."),
+        says("Looking up the card now."),
+        says(r#"{"calls":[{"name":"read_file","arguments":{"target_file":"card.md"}}]}"#),
+        says("Done."),
+    ]);
+    let client = DeviceEngine(crate::route::local_http::HttpLocalRuntime::new(
+        &engine.base,
+        "t",
+    ));
+    let (out, history, _) = zero_tool_drive(
+        &client,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        12,
+        "qwen2.5-coder-7b",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        note_bodies(&history)
+            .iter()
+            .any(|n| n == super::zero_tool_guard::CONSTRAINED_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    let held: Vec<bool> = engine
+        .seen()
+        .iter()
+        .map(|body| body["response_format"]["json_schema"]["name"] == "tool_calls")
+        .collect();
+    assert_eq!(held[..4], [false, false, true, false]);
+    assert!(crate::route::escalate::held(&conv).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Zero-tool guard (b): second promise escalates to a stronger local model, then tools run.
 #[test]
 fn zero_tool_action_escalates_local_model_then_tools() {

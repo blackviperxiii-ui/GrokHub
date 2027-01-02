@@ -9,6 +9,7 @@ pub(crate) mod grammar;
 pub(crate) mod hashline;
 pub(crate) use crate::route::local_pool as pool;
 pub(crate) mod prefix;
+pub(crate) mod repair;
 pub(crate) mod window;
 
 use std::sync::Mutex;

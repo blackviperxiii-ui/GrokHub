@@ -1292,13 +1292,28 @@ pub(super) fn after_tool_batch(
         };
         let switch_note =
             strikes::note_edit_outcomes(input, state, &replies, denied_in_reply.is_some());
-        let struck_why = state
+        let repaired = state
+            .step_on_device
+            .then(|| crate::local_harness::repair::take(input.conversation_id))
+            .flatten();
+        // A miss that ends the turn can't be asked again.
+        let open = state
             .strikes
-            .note_reply(&replies, &finished, schema_miss, denied_in_reply.is_some())
-            // A second miss that ends the turn is reason enough to hand it on.
-            .or(batch_schema_plain.then_some(strikes::CALLS));
+            .after_repair(repaired.filter(|_| !batch_schema_plain));
+        let reask = (open && schema_miss.is_none())
+            .then(|| strikes::reask_note(&replies))
+            .flatten();
+        let mut struck_why =
+            state
+                .strikes
+                .note_reply(&replies, &finished, schema_miss, denied_in_reply.is_some());
+        if repaired.is_some() && switch_note.is_some() {
+            struck_why = state.strikes.format_switched(struck_why);
+        }
+        // A second miss that ends the turn is reason enough to hand it on.
+        let struck_why = struck_why.or(batch_schema_plain.then_some(strikes::CALLS));
         drop(replies);
-        if let Some(note) = switch_note {
+        for note in [reask, switch_note].into_iter().flatten() {
             history.push(cabin_note(&note));
         }
         struck_why

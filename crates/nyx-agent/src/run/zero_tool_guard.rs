@@ -7,6 +7,9 @@ use super::finalize::EmptyReplyOutcome;
 use super::{LoopEvent, LoopIn, StopReason, TurnState, ZeroToolGuard};
 use super::Kept;
 
+/// The note before the constrained retry on the same local model.
+pub(super) const CONSTRAINED_NOTE: &str = "That was a second promise and still no tool ran. Answer with the one tool call that starts this task. Only if no tool can help, say exactly what is missing.";
+
 /// Whether the legacy announced-not-done path should stay off this reply.
 pub(super) fn skips_announced(state: &TurnState) -> bool {
     state.zero_tool_action
@@ -78,6 +81,18 @@ pub(super) fn handle(
             history.push(cabin_note(
                 crate::route::action_intent::ZERO_TOOL_ACTION_NOTE,
             ));
+            state.tools_forced = true;
+            return Some(EmptyReplyOutcome::ContinueStep);
+        }
+        ZeroToolGuard::Retried
+            if state.step_on_device
+                && crate::local_harness::repair::checked(input.conversation_id)
+                && state.strikes.take_constrained_retry() =>
+        {
+            // The same model once more, held to a grammar of its tools.
+            crate::local_harness::repair::constrain_next(input.conversation_id);
+            drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
+            history.push(cabin_note(CONSTRAINED_NOTE));
             state.tools_forced = true;
             return Some(EmptyReplyOutcome::ContinueStep);
         }

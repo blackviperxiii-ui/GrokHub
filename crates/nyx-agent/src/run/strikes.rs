@@ -1,5 +1,6 @@
 //! Two strikes on the device: a model on this computer that fails the same
-//! way twice in a row hands the rest of the turn to a frontier model.
+//! way twice in a row hands the rest of the turn to a frontier model. A bad
+//! call counts only once repairing it on that model has failed.
 
 use std::sync::OnceLock;
 
@@ -9,6 +10,7 @@ use super::events::cabin_note;
 use super::repeats::failed_check_ran;
 use super::{LoopIn, TurnState};
 use crate::edit_verify::is_verify_command;
+use crate::local_harness::repair;
 use crate::post_check::{is_test_command, Ran};
 use crate::tools::{self, ToolErrorKind};
 use crate::InputItem;
@@ -42,6 +44,12 @@ pub(super) struct Strikes {
     last_edit_failure: Option<String>,
     /// One-time offline re-plan note already emitted for this turn.
     replan_sent: bool,
+    /// The next bad call goes back to the model before any strike counts.
+    spare_next: bool,
+    /// A bad call was spared and none has worked since.
+    spared: bool,
+    /// This turn's promises already got a constrained retry on the device.
+    constrained_retry: bool,
 }
 
 impl Strikes {
@@ -73,11 +81,17 @@ impl Strikes {
         // An edit the user or a guard refused was never applied, so it didn't miss.
         let missed_edit = ran.iter().find(|(r, _)| !denied && edit_missed(r));
 
+        let spare = std::mem::take(&mut self.spare_next);
         if let Some(error) = schema_miss.or(bad_call.map(|(_, output)| *output)) {
-            self.calls += 1;
-            self.keep(error);
+            if spare && !self.spared {
+                self.spared = true;
+            } else {
+                self.calls += 1;
+                self.keep(error);
+            }
         } else if ran.iter().any(|(r, _)| r.ok) {
             self.calls = 0;
+            self.spared = false;
         }
         if let Some((_, output)) = missed_edit {
             self.note_edit_miss(output);
@@ -85,7 +99,10 @@ impl Strikes {
             self.edits = 0;
         }
         self.note_checks(finished);
+        self.struck()
+    }
 
+    fn struck(&self) -> Option<&'static str> {
         if self.calls >= LIMIT {
             Some(CALLS)
         } else if self.edits >= LIMIT {
@@ -95,6 +112,29 @@ impl Strikes {
         } else {
             None
         }
+    }
+
+    /// Takes in how repair went for the reply about to be counted. A call that
+    /// passed repair and then failed in its tool gets one re-ask first.
+    /// Returns true when that re-ask is still open.
+    pub(super) fn after_repair(&mut self, outcome: Option<repair::Outcome>) -> bool {
+        self.spare_next = outcome == Some(repair::Outcome::Sound) && !self.spared;
+        self.spare_next
+    }
+
+    /// True once per turn, for the constrained retry after a second promise.
+    pub(super) fn take_constrained_retry(&mut self) -> bool {
+        !std::mem::replace(&mut self.constrained_retry, true)
+    }
+
+    /// The model was moved to another edit format, which is its repair: the
+    /// misses in the old format no longer count.
+    pub(super) fn format_switched(&mut self, struck: Option<&'static str>) -> Option<&'static str> {
+        self.edits = 0;
+        if struck == Some(EDITS) {
+            return self.struck();
+        }
+        struck
     }
 
     /// Counts an edit that didn't apply. True when it is the second in a row.
@@ -146,6 +186,16 @@ fn bad_arguments(r: &Ran) -> bool {
     }
     let empty_args = r.args.trim().is_empty() || r.args.trim() == "{}";
     !tools::file_ops::is_file_change(&r.name) || empty_args
+}
+
+/// The re-ask for a call its tool refused over its arguments.
+pub(super) fn reask_note(ran: &[(&Ran, &str)]) -> Option<String> {
+    let (r, output) = ran.iter().find(|(r, _)| bad_arguments(r))?;
+    Some(format!(
+        "Your {} call was refused: {}. Fix exactly that and call it again.",
+        r.name,
+        clip(output).trim_end_matches('.')
+    ))
 }
 
 fn edit_missed(r: &Ran) -> bool {
@@ -672,6 +722,36 @@ mod tests {
             s.note_reply(&[], &[], Some("missing target_file"), false),
             CALLS
         );
+    }
+
+    #[test]
+    fn a_bad_call_counts_only_after_its_repair_failed() {
+        use repair::Outcome::{Failed, Sound};
+        let mut s = Strikes::default();
+        let bad = read(false);
+        assert_eq!(
+            reask_note(&[(&bad, "limit must be positive.")]).as_deref(),
+            Some("Your read_file call was refused: limit must be positive. Fix exactly that and call it again.")
+        );
+        assert!(s.after_repair(Some(Sound)));
+        assert_eq!(note(&mut s, &bad), None);
+        assert!(!s.after_repair(Some(Sound)));
+        assert_eq!(note(&mut s, &bad), None);
+        assert!(!s.after_repair(Some(Sound)));
+        assert_eq!(note(&mut s, &bad), CALLS);
+
+        let mut s = Strikes::default();
+        assert!(!s.after_repair(Some(Failed)));
+        assert_eq!(note(&mut s, &bad), None);
+        s.after_repair(Some(Failed));
+        assert_eq!(note(&mut s, &bad), CALLS);
+
+        let mut s = Strikes::default();
+        note(&mut s, &edit(false));
+        let struck = note(&mut s, &edit(false));
+        assert_eq!(struck, EDITS);
+        assert_eq!(s.format_switched(struck), None);
+        assert_eq!(note(&mut s, &edit(false)), None);
     }
 
     #[test]

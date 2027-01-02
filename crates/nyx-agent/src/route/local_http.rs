@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use super::local::{ChatMessage, LocalRuntime};
 use super::local_calls::{settle_turn, Reader, Settled};
 use crate::client::{CancelToken, InputItem, ResponsesRequest, StreamEvent, TurnOutput};
+use crate::local_harness::repair;
 use crate::prompt::local as lp;
 use crate::route::providers::{openai_body, parse_openai_reply};
 
@@ -1185,7 +1186,13 @@ impl LocalRuntime for HttpLocalRuntime {
             && self.model == super::local_preset::SLOT_CHAT)
             .then(|| lp::startup_caps(&self.base_url, &self.token, &self.sample_key()))
             .flatten();
-        let run = self.execution(req, pooled.as_ref().unwrap_or(&caps));
+        let mut run = self.execution(req, pooled.as_ref().unwrap_or(&caps));
+        let repairs = caps.llama
+            && !super::local::whole_call()
+            && !super::local_harmony::offered_tool_names(&req.tools).is_empty();
+        if repairs && repair::begin(&req.conversation_id) {
+            run.shape.constrain = lp::Constrain::Always;
+        }
         run.control.sent.apply(&mut body);
         if let Some(sampling) = &run.sampling {
             super::local_repeat::apply_family_sampling(&mut body, sampling);
@@ -1236,6 +1243,7 @@ impl LocalRuntime for HttpLocalRuntime {
         if let Some(id) = chat.as_ref().and_then(|c| c.id()) {
             body["id_slot"] = json!(id);
         }
+        let repair_caps = caps.clone();
         let _prompt = LocalPromptGuard::set(LocalPromptState {
             prepared,
             caps,
@@ -1244,9 +1252,26 @@ impl LocalRuntime for HttpLocalRuntime {
         });
         // Stop also hangs up while the server is still reading the prompt,
         // before any token, so the GPU goes back to the game at once.
-        let sent = self
-            .send_and_read_tools(&mut body, budget, &stop, cancel, on_event)
-            .map(|turn| settle(turn, &req.tools));
+        let sent = self.send_and_read_tools(&mut body, budget, &stop, cancel, on_event);
+        if repairs {
+            let mut engine = RepairEngine {
+                rt: self,
+                budget,
+                stop: &stop,
+                cancel,
+                on_event,
+            };
+            let turn = repair::recover(
+                &mut engine,
+                &body,
+                &repair_caps,
+                &req.tools,
+                &req.conversation_id,
+                sent,
+            )?;
+            return Ok(self.keep_thinking(turn));
+        }
+        let sent = sent.map(|turn| settle(turn, &req.tools));
         let mut kept = None;
         let why = match sent {
             Ok((turn, Settled::None | Settled::Recovered(_))) => {
@@ -1336,6 +1361,57 @@ struct Execution {
     prepare_effort: Option<String>,
     slack: bool,
     code: bool,
+}
+
+/// The server of one step, for [`repair::recover`].
+struct RepairEngine<'a> {
+    rt: &'a HttpLocalRuntime,
+    budget: u64,
+    stop: &'a nyx_core::http::StopSwitch,
+    cancel: &'a CancelToken,
+    on_event: &'a mut dyn FnMut(StreamEvent),
+}
+
+impl repair::Engine for RepairEngine<'_> {
+    /// Exactly one generation: the repair budget counts each.
+    fn generate(&mut self, body: &mut Value) -> Result<TurnOutput, String> {
+        let out = self.rt.send_and_read_tools_once(
+            body,
+            self.budget,
+            self.stop,
+            self.cancel,
+            self.on_event,
+        );
+        if self.cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        if let Some(why) = super::local_sidecar::cut_reason() {
+            return Err(why.to_string());
+        }
+        let over = local_prompt_state()
+            .is_some_and(|s| s.exceeded.swap(false, std::sync::atomic::Ordering::SeqCst));
+        if over {
+            return Err(lp::THINKING_EXCEEDED.into());
+        }
+        out
+    }
+
+    fn prepared(&self) -> lp::Prepared {
+        local_prompt_state()
+            .map(|s| s.prepared)
+            .expect("a repair runs inside its step")
+    }
+
+    fn set_prepared(&mut self, prepared: lp::Prepared) {
+        if let Some(mut state) = local_prompt_state() {
+            state.prepared = prepared;
+            store_local_prompt(state);
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancel.is_cancelled() || super::local_sidecar::cut_reason().is_some()
+    }
 }
 
 /// Moves the thinking and the calls this turn wrote as text where they belong.
