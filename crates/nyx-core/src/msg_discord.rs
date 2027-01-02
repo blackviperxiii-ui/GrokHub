@@ -357,6 +357,18 @@ mod tests {
             message_body(&long)["content"].as_str().unwrap().len(),
             MAX_CONTENT
         );
+        let parts = crate::msg_split::split_message(&long, MAX_CONTENT);
+        assert_eq!(parts.len(), 2);
+        let mut joined = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            let body = message_body(part);
+            assert_eq!(body["allowed_mentions"], json!({ "parse": [] }));
+            let content = body["content"].as_str().unwrap();
+            assert!(content.chars().count() <= MAX_CONTENT);
+            let prefix = format!("({}/2) ", i + 1);
+            joined.push_str(content.strip_prefix(&prefix).unwrap());
+        }
+        assert_eq!(joined, long);
     }
 
     const TOKEN: &str = "MTIz.abc_DEF.ghi-jkl";

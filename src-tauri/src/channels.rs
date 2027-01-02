@@ -21,7 +21,7 @@ use nyx_agent::channels_net::{
 use nyx_agent::harness::DataClass;
 use nyx_agent::keyring_blob::Backend;
 use nyx_core::msg_channels::{self, ChannelKind, DmTrust};
-use nyx_core::{msg_email, msg_signal, msg_telegram};
+use nyx_core::{msg_discord, msg_email, msg_signal, msg_split, msg_telegram};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -143,17 +143,46 @@ fn recent(config_dir: &Path) -> Vec<RecentView> {
         .collect()
 }
 
+fn ensure_paired(config_dir: &Path, to: &crate::channel_inbox::ReplyTo) -> Result<(), String> {
+    if !DmTrust::load(config_dir).is_paired(to.channel, &to.sender) {
+        return Err("The sender was unpaired, so the answer wasn't sent.".into());
+    }
+    Ok(())
+}
+
 /// Send an answer back to a paired chat with the bot's saved token, only
-/// while the sender is still paired. The text is chat the assistant wrote.
+/// while the sender is still paired. Long Telegram and Discord answers are
+/// split into ordered numbered parts and pairing is re-checked before each
+/// part. The text is chat the assistant wrote.
 pub fn send_answer(
     config_dir: &Path,
     store: &dyn Backend,
     to: &crate::channel_inbox::ReplyTo,
     text: &str,
 ) -> Result<(), String> {
-    if !DmTrust::load(config_dir).is_paired(to.channel, &to.sender) {
-        return Err("The sender was unpaired, so the answer wasn't sent.".into());
-    }
+    send_answer_with(
+        config_dir,
+        store,
+        to,
+        text,
+        TelegramLink::new,
+        DiscordLink::new,
+    )
+}
+
+fn send_answer_with<FT, FD>(
+    config_dir: &Path,
+    store: &dyn Backend,
+    to: &crate::channel_inbox::ReplyTo,
+    text: &str,
+    make_telegram: FT,
+    make_discord: FD,
+) -> Result<(), String>
+where
+    FT: FnOnce(&str) -> Result<TelegramLink, String>,
+    FD: FnOnce(&str) -> Result<DiscordLink, String>,
+{
+    ensure_paired(config_dir, to)?;
     let token = channels_net::load_token(store, to.channel)?
         .ok_or_else(|| format!("{} isn't connected any more.", name(to.channel)))?;
     let stop_generation = stop_gen(to.channel);
@@ -171,21 +200,23 @@ pub fn send_answer(
                 .to
                 .parse()
                 .map_err(|_| "That isn't a Telegram chat id.".to_string())?;
-            TelegramLink::new(&token)?.send_until(
-                config_dir,
-                chat,
-                text,
-                &[DataClass::Chat],
-                &stopped,
-            )
+            let link = make_telegram(&token)?;
+            let parts = msg_split::split_message(text, msg_telegram::MAX_TEXT);
+            for part in &parts {
+                ensure_paired(config_dir, to)?;
+                link.send_until(config_dir, chat, part, &[DataClass::Chat], &stopped)?;
+            }
+            Ok(())
         }
-        ChannelKind::Discord => DiscordLink::new(&token)?.send_until(
-            config_dir,
-            &to.to,
-            text,
-            &[DataClass::Chat],
-            &stopped,
-        ),
+        ChannelKind::Discord => {
+            let link = make_discord(&token)?;
+            let parts = msg_split::split_message(text, msg_discord::MAX_CONTENT);
+            for part in &parts {
+                ensure_paired(config_dir, to)?;
+                link.send_until(config_dir, &to.to, part, &[DataClass::Chat], &stopped)?;
+            }
+            Ok(())
+        }
         ChannelKind::Slack => {
             SlackLink::new(&token)?.send(config_dir, &to.to, text, &[DataClass::Chat])
         }
@@ -1541,6 +1572,406 @@ mod tests {
         let count = server.join().unwrap();
         assert!(elapsed < Duration::from_secs(1), "elapsed {elapsed:?}");
         assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const TEST_DC_TOKEN: &str = "MTIz.abc_DEF.ghi-jkl";
+
+    fn read_http_json_request(stream: &mut std::net::TcpStream) -> (String, serde_json::Value) {
+        use std::io::{BufRead, BufReader, Read};
+        let mut reader = BufReader::new(stream);
+        let mut req_line = String::new();
+        reader.read_line(&mut req_line).unwrap();
+        let mut content_len = 0usize;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = header.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap();
+                }
+            }
+        }
+        let mut body_bytes = vec![0u8; content_len];
+        reader.read_exact(&mut body_bytes).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        (req_line.trim_end().to_string(), body)
+    }
+
+    fn fake_json_server<F>(
+        done: Arc<AtomicBool>,
+        mut respond: F,
+    ) -> (String, JoinHandle<Vec<(String, serde_json::Value)>>)
+    where
+        F: FnMut(usize, &serde_json::Value) -> (u16, serde_json::Value) + Send + 'static,
+    {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let (req_line, body) = read_http_json_request(&mut stream);
+                        let idx = seen.len();
+                        let (status, reply) = respond(idx, &body);
+                        seen.push((req_line, body));
+                        let text = reply.to_string();
+                        write!(
+                            stream,
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                            text.len()
+                        )
+                        .unwrap();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    fn temp_channel_dir(tag: &str) -> PathBuf {
+        let mut nonce = [0; 8];
+        nyx_core::fill_random(&mut nonce);
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-split-{tag}-{:016x}",
+            u64::from_le_bytes(nonce)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn setup_paired(
+        dir: &Path,
+        store: &MemoryStore,
+        channel: ChannelKind,
+        sender: &str,
+        token: &str,
+    ) {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load(dir);
+        trust.pair(channel, sender);
+        trust.save(dir).unwrap();
+        channels_net::save_token(store, channel, token).unwrap();
+    }
+
+    fn make_exact_answer(target_chars: usize) -> String {
+        let para = "This is a clear reply sentence with spaces and normal words. ";
+        let mut out = String::new();
+        while out.chars().count() < target_chars {
+            out.push_str(para);
+            if out.chars().count() % 240 < para.chars().count() {
+                out.push_str("\n\n");
+            }
+        }
+        out.chars().take(target_chars).collect()
+    }
+
+    fn join_numbered(parts: &[String]) -> String {
+        let total = parts.len();
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let prefix = format!("({}/{total}) ", i + 1);
+                p.strip_prefix(&prefix)
+                    .unwrap_or_else(|| panic!("expected prefix {prefix:?} on {p:?}"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn telegram_9000_char_answer_arrives_as_three_ordered_parts() {
+        let dir = temp_channel_dir("tg-9000");
+        let store = MemoryStore::default();
+        setup_paired(&dir, &store, ChannelKind::Telegram, "777", TEST_TG_TOKEN);
+        let answer = make_exact_answer(9000);
+        assert_eq!(answer.chars().count(), 9000);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let (base, server) = fake_json_server(done.clone(), |idx, _| {
+            (
+                200,
+                serde_json::json!({ "ok": true, "result": { "message_id": idx + 1 } }),
+            )
+        });
+        let to = crate::channel_inbox::ReplyTo {
+            channel: ChannelKind::Telegram,
+            sender: "777".into(),
+            to: "5001".into(),
+        };
+        let result = send_answer_with(
+            &dir,
+            &store,
+            &to,
+            &answer,
+            |t| TelegramLink::at_for_test(&base, t, None),
+            |t| DiscordLink::at_for_test(&base, t, None),
+        );
+        done.store(true, Ordering::SeqCst);
+        let requests = server.join().unwrap();
+        assert_eq!(result, Ok(()));
+        assert_eq!(requests.len(), 3, "expected 3 Telegram requests");
+
+        let mut received_texts = Vec::new();
+        for (i, (req_line, body)) in requests.iter().enumerate() {
+            assert!(
+                req_line.starts_with("POST ") && req_line.contains("/sendMessage "),
+                "unexpected request line: {req_line}"
+            );
+            assert_eq!(body["chat_id"], 5001);
+            let text = body["text"].as_str().unwrap().to_string();
+            assert!(
+                text.chars().count() <= msg_telegram::MAX_TEXT,
+                "part {} exceeds Telegram limit: {}",
+                i + 1,
+                text.chars().count()
+            );
+            assert!(
+                text.starts_with(&format!("({}/3) ", i + 1)),
+                "part {} missing prefix: {:?}",
+                i + 1,
+                &text[..text.len().min(20)]
+            );
+            received_texts.push(text);
+        }
+        assert_eq!(join_numbered(&received_texts), answer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discord_long_answer_is_split_at_2000() {
+        let dir = temp_channel_dir("dc-long");
+        let store = MemoryStore::default();
+        setup_paired(
+            &dir,
+            &store,
+            ChannelKind::Discord,
+            "1300000000000000003",
+            TEST_DC_TOKEN,
+        );
+        let answer = make_exact_answer(4500);
+        assert_eq!(answer.chars().count(), 4500);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let (base, server) = fake_json_server(done.clone(), |idx, _| {
+            (200, serde_json::json!({ "id": format!("{}", idx + 1) }))
+        });
+        let to = crate::channel_inbox::ReplyTo {
+            channel: ChannelKind::Discord,
+            sender: "1300000000000000003".into(),
+            to: "1200000000000000002".into(),
+        };
+        let result = send_answer_with(
+            &dir,
+            &store,
+            &to,
+            &answer,
+            |t| TelegramLink::at_for_test(&base, t, None),
+            |t| DiscordLink::at_for_test(&base, t, None),
+        );
+        done.store(true, Ordering::SeqCst);
+        let requests = server.join().unwrap();
+        assert_eq!(result, Ok(()));
+        assert!(requests.len() >= 3, "expected at least 3 Discord requests");
+
+        let total = requests.len();
+        let mut received_parts = Vec::new();
+        for (i, (req_line, body)) in requests.iter().enumerate() {
+            assert!(
+                req_line.starts_with("POST /channels/1200000000000000002/messages "),
+                "unexpected request line: {req_line}"
+            );
+            assert_eq!(body["allowed_mentions"], serde_json::json!({ "parse": [] }));
+            let content = body["content"].as_str().unwrap().to_string();
+            assert!(
+                content.chars().count() <= msg_discord::MAX_CONTENT,
+                "part {} exceeds Discord limit: {}",
+                i + 1,
+                content.chars().count()
+            );
+            assert!(
+                content.starts_with(&format!("({}/{total}) ", i + 1)),
+                "part {} missing prefix",
+                i + 1
+            );
+            received_parts.push(content);
+        }
+        assert_eq!(join_numbered(&received_parts), answer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_answer_is_one_message_without_part_number() {
+        let dir = temp_channel_dir("short");
+        let store = MemoryStore::default();
+        setup_paired(&dir, &store, ChannelKind::Telegram, "777", TEST_TG_TOKEN);
+        setup_paired(
+            &dir,
+            &store,
+            ChannelKind::Discord,
+            "1300000000000000003",
+            TEST_DC_TOKEN,
+        );
+
+        let tg_done = Arc::new(AtomicBool::new(false));
+        let (tg_base, tg_server) = fake_json_server(tg_done.clone(), |_, _| {
+            (
+                200,
+                serde_json::json!({ "ok": true, "result": { "message_id": 1 } }),
+            )
+        });
+        let tg_to = crate::channel_inbox::ReplyTo {
+            channel: ChannelKind::Telegram,
+            sender: "777".into(),
+            to: "5001".into(),
+        };
+        let short_tg = "All checks passed.";
+        let tg_res = send_answer_with(
+            &dir,
+            &store,
+            &tg_to,
+            short_tg,
+            |t| TelegramLink::at_for_test(&tg_base, t, None),
+            |t| DiscordLink::at_for_test(&tg_base, t, None),
+        );
+        tg_done.store(true, Ordering::SeqCst);
+        let tg_reqs = tg_server.join().unwrap();
+        assert_eq!(tg_res, Ok(()));
+        assert_eq!(tg_reqs.len(), 1);
+        assert_eq!(tg_reqs[0].1["text"], short_tg);
+
+        let dc_done = Arc::new(AtomicBool::new(false));
+        let (dc_base, dc_server) = fake_json_server(dc_done.clone(), |_, _| {
+            (200, serde_json::json!({ "id": "1" }))
+        });
+        let dc_to = crate::channel_inbox::ReplyTo {
+            channel: ChannelKind::Discord,
+            sender: "1300000000000000003".into(),
+            to: "1200000000000000002".into(),
+        };
+        let short_dc = "Short Discord reply.";
+        let dc_res = send_answer_with(
+            &dir,
+            &store,
+            &dc_to,
+            short_dc,
+            |t| TelegramLink::at_for_test(&dc_base, t, None),
+            |t| DiscordLink::at_for_test(&dc_base, t, None),
+        );
+        dc_done.store(true, Ordering::SeqCst);
+        let dc_reqs = dc_server.join().unwrap();
+        assert_eq!(dc_res, Ok(()));
+        assert_eq!(dc_reqs.len(), 1);
+        assert_eq!(dc_reqs[0].1["content"], short_dc);
+        assert_eq!(
+            dc_reqs[0].1["allowed_mentions"],
+            serde_json::json!({ "parse": [] })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_later_part_stops_and_reports() {
+        let dir = temp_channel_dir("fail-part-2");
+        let store = MemoryStore::default();
+        setup_paired(&dir, &store, ChannelKind::Telegram, "777", TEST_TG_TOKEN);
+        let answer = make_exact_answer(9000);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let (base, server) = fake_json_server(done.clone(), |idx, _| {
+            if idx == 1 {
+                (
+                    500,
+                    serde_json::json!({ "ok": false, "error_code": 500, "description": "Internal" }),
+                )
+            } else {
+                (
+                    200,
+                    serde_json::json!({ "ok": true, "result": { "message_id": idx + 1 } }),
+                )
+            }
+        });
+        let to = crate::channel_inbox::ReplyTo {
+            channel: ChannelKind::Telegram,
+            sender: "777".into(),
+            to: "5001".into(),
+        };
+        let err = send_answer_with(
+            &dir,
+            &store,
+            &to,
+            &answer,
+            |t| TelegramLink::at_for_test(&base, t, None),
+            |t| DiscordLink::at_for_test(&base, t, None),
+        )
+        .unwrap_err();
+        done.store(true, Ordering::SeqCst);
+        let requests = server.join().unwrap();
+        assert!(err.contains("500"), "expected 500 error, got: {err}");
+        assert_eq!(
+            requests.len(),
+            2,
+            "part 3 must not be sent after part 2 fails"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpaired_between_parts_stops() {
+        let dir = temp_channel_dir("unpaired-mid");
+        let store = MemoryStore::default();
+        setup_paired(&dir, &store, ChannelKind::Telegram, "777", TEST_TG_TOKEN);
+        let answer = make_exact_answer(9000);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let unpair_dir = dir.clone();
+        let (base, server) = fake_json_server(done.clone(), move |idx, _| {
+            if idx == 0 {
+                let _guard = msg_channels::trust_lock();
+                let mut trust = DmTrust::load_ensured(&unpair_dir);
+                trust.revoke(ChannelKind::Telegram, "777");
+                trust.save(&unpair_dir).unwrap();
+            }
+            (
+                200,
+                serde_json::json!({ "ok": true, "result": { "message_id": idx + 1 } }),
+            )
+        });
+        let to = crate::channel_inbox::ReplyTo {
+            channel: ChannelKind::Telegram,
+            sender: "777".into(),
+            to: "5001".into(),
+        };
+        let err = send_answer_with(
+            &dir,
+            &store,
+            &to,
+            &answer,
+            |t| TelegramLink::at_for_test(&base, t, None),
+            |t| DiscordLink::at_for_test(&base, t, None),
+        )
+        .unwrap_err();
+        done.store(true, Ordering::SeqCst);
+        let requests = server.join().unwrap();
+        assert_eq!(err, "The sender was unpaired, so the answer wasn't sent.");
+        assert_eq!(
+            requests.len(),
+            1,
+            "later parts must not be sent after sender is unpaired"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
