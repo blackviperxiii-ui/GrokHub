@@ -387,6 +387,57 @@ export function restoreNotices(
   };
 }
 
+/** One clear's restorable entries and removed count, kept until the bell closes. */
+export interface ClearedBatch {
+  taken: readonly ClearedNotice[];
+  watermark: number;
+  /** Entries removed by this clear (including any non-restorable plan nudge). */
+  removed: number;
+}
+
+/** Clears collected during one opening of the bell, offered as one Undo on close. */
+export interface PendingClear {
+  batches: readonly ClearedBatch[];
+  /** Whether the latest restorable clear removed every remaining bell entry. */
+  all: boolean;
+}
+
+/** Adds a clear's batch to the pending Undo group for this bell opening.
+ * An empty batch (nothing restorable) leaves earlier pending batches untouched. */
+export function appendClearedBatch(
+  pending: PendingClear | null,
+  batch: ClearedBatch,
+  all: boolean,
+): PendingClear | null {
+  if (batch.taken.length === 0) return pending;
+  return {
+    batches: pending ? [...pending.batches, batch] : [batch],
+    all,
+  };
+}
+
+/** Toast message for one or more clears accumulated in a single opening. */
+export function clearedMessage(pending: PendingClear): string {
+  if (pending.all) return "Cleared all notifications.";
+  const total = pending.batches.reduce((sum, batch) => sum + batch.removed, 0);
+  return `Cleared ${total} notifications.`;
+}
+
+/** Restores every batch from one bell opening in reverse chronological order,
+ * applying each batch with its own watermark so entries return to their places
+ * and newer arrivals stay ahead. */
+export function restoreClearedBatches(
+  notices: Notices,
+  batches: readonly Pick<ClearedBatch, "taken" | "watermark">[],
+): Notices {
+  let next = notices;
+  for (let i = batches.length - 1; i >= 0; i--) {
+    const { taken, watermark } = batches[i];
+    next = restoreNotices(next, taken, watermark);
+  }
+  return next;
+}
+
 /** A pressed one-time button (Undo) is spent: the entry stays as the record,
  * without it. Buttons that open something stay, since opening twice is fine. */
 export function spendAction(notices: Notices, id: number): Notices {

@@ -1,0 +1,1 @@
+- Print Lab: apply the Quality chip's 80 mm/s outer wall speed as a ceiling so slower printers never speed up, and preserve user edits, clears, and out-of-range entries across Purpose changes.

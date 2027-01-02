@@ -73,6 +73,8 @@ export interface SliceRequest {
   install: boolean;
   layout?: PlacedModel[];
   overrides?: SliceOverrides;
+  /** Cap outer wall speed at 80 mm/s in Rust without raising slower profiles. */
+  qualitySpeedCap?: boolean;
   /** The printer slot of each filament, in the same order. */
   slots?: string[];
   /** The material the printer reports in each of them, empty when unknown. */

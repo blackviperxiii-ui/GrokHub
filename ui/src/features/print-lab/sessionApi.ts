@@ -20,6 +20,8 @@ export interface SessionSelection {
   preset: string | null;
   /** What that Print Lab preset sets on top of the process. */
   presetSettings: SliceOverrides;
+  /** Cap outer wall speed at 80 mm/s in Rust without raising slower profiles. */
+  qualitySpeedCap?: boolean;
   purpose: Purpose;
   supports: boolean;
   brim: boolean;

@@ -1967,6 +1967,285 @@ describe("App", () => {
       expect(menu).toHaveTextContent("Version 1.0.2 is ready to install.");
     });
 
+    it("combines clears across filters in one opening so Undo restores every batch in order", async () => {
+      await shown();
+      act(() => {
+        ranHandlers[0]({ id: "first", name: "first", result: { text: "done 1", error: "", stop: "end_turn" } });
+        ranHandlers[0](failed("second"));
+        ranHandlers[0]({ id: "third", name: "third", result: { text: "done 3", error: "", stop: "end_turn" } });
+      });
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 3 new" }));
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
+
+      await userEvent.click(within(menu).getByRole("tab", { name: "Needs attention" }));
+      await userEvent.click(within(menu).getByRole("button", { name: "Clear these" }));
+
+      await userEvent.click(within(menu).getByRole("tab", { name: "All" }));
+      await userEvent.click(within(menu).getByRole("button", { name: "Clear all" }));
+      expect(toasts()).toBeNull();
+
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog", { name: "Notifications" })).toBeNull();
+
+      const toastItems = within(toasts()!).getAllByRole("listitem");
+      expect(toastItems).toHaveLength(1);
+      expect(toastItems[0]).toHaveTextContent("Cleared all notifications.");
+      const undoButtons = within(toasts()!).getAllByRole("button", { name: "Undo" });
+      expect(undoButtons).toHaveLength(1);
+
+      await userEvent.click(undoButtons[0]);
+      expect(toasts()).toBeNull();
+
+      await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+      const reopened = screen.getByRole("dialog", { name: "Notifications" });
+      const rows = within(reopened).getAllByRole("listitem");
+      expect(rows.map((row) => row.textContent)).toEqual([
+        expect.stringContaining("third finished: done 3"),
+        expect.stringContaining("second failed: API key rejected"),
+        expect.stringContaining("first finished: done 1"),
+      ]);
+    });
+
+    it("combines partial clears across filters, keeps surviving read rows and focus behavior, and activates Undo with Enter", async () => {
+      await shown();
+      act(() => {
+        ranHandlers[0]({ id: "oldest", name: "oldest", result: { text: "done 1", error: "", stop: "end_turn" } });
+        ranHandlers[0](failed("middle"));
+        ranHandlers[0]({ id: "newest", name: "newest", result: { text: "done 3", error: "", stop: "end_turn" } });
+      });
+      const bell = screen.getByRole("button", { name: "Notifications, 3 new" });
+      await userEvent.click(bell);
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
+      await userEvent.click(within(menu).getByRole("button", { name: /^Mark read: oldest finished/ }));
+
+      await userEvent.click(within(menu).getByRole("tab", { name: "Needs attention" }));
+      await userEvent.click(within(menu).getByRole("button", { name: "Clear these" }));
+
+      await userEvent.click(within(menu).getByRole("tab", { name: "Unread" }));
+      await userEvent.click(within(menu).getByRole("button", { name: "Clear these" }));
+
+      await userEvent.keyboard("{Escape}");
+      expect(screen.getByRole("button", { name: "Notifications" })).toHaveFocus();
+
+      const toastItems = within(toasts()!).getAllByRole("listitem");
+      expect(toastItems).toHaveLength(1);
+      expect(toastItems[0]).toHaveTextContent("Cleared 2 notifications.");
+      const undo = within(toastItems[0]).getByRole("button", { name: "Undo" });
+      act(() => undo.focus());
+      expect(undo).toHaveFocus();
+      await userEvent.keyboard("{Enter}");
+      expect(toasts()).toBeNull();
+
+      await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+      const rows = within(screen.getByRole("dialog", { name: "Notifications" })).getAllByRole("listitem");
+      expect(rows.map((row) => [row.textContent, row.classList.contains("unread")])).toEqual([
+        [expect.stringContaining("newest finished: done 3"), true],
+        [expect.stringContaining("middle failed: API key rejected"), true],
+        [expect.stringContaining("oldest finished: done 1"), false],
+      ]);
+    });
+
+    it("single clears keep their existing messages, and closing without clearing shows no Undo", async () => {
+      await shown();
+      act(() => {
+        ranHandlers[0]({ id: "first", name: "first", result: { text: "done 1", error: "", stop: "end_turn" } });
+        ranHandlers[0](failed("second"));
+      });
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
+      await userEvent.keyboard("{Escape}");
+      expect(toasts()).toBeNull();
+
+      await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
+      await userEvent.click(within(menu).getByRole("tab", { name: "Needs attention" }));
+      await userEvent.click(within(menu).getByRole("button", { name: "Clear these" }));
+      await userEvent.keyboard("{Escape}");
+      expect(within(toasts()!).getByText("Cleared 1 notifications.")).toBeVisible();
+      await userEvent.click(within(toasts()!).getByRole("button", { name: "Undo" }));
+
+      await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+      await userEvent.click(within(screen.getByRole("dialog", { name: "Notifications" })).getByRole("button", { name: "Clear all" }));
+      await userEvent.keyboard("{Escape}");
+      expect(within(toasts()!).getByText("Cleared all notifications.")).toBeVisible();
+      await userEvent.click(within(toasts()!).getByRole("button", { name: "Undo" }));
+
+      await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+      expect(within(screen.getByRole("dialog", { name: "Notifications" })).getAllByRole("listitem")).toHaveLength(2);
+    });
+
+    it("keeps both cleared batches pending while the bell stays open longer than 6 seconds", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        await shown();
+        act(() => {
+          ranHandlers[0]({ id: "first", name: "first", result: { text: "done 1", error: "", stop: "end_turn" } });
+          ranHandlers[0](failed("second"));
+          ranHandlers[0]({ id: "third", name: "third", result: { text: "done 3", error: "", stop: "end_turn" } });
+        });
+        await userEvent.click(screen.getByRole("button", { name: "Notifications, 3 new" }));
+        const menu = screen.getByRole("dialog", { name: "Notifications" });
+        await userEvent.click(within(menu).getByRole("tab", { name: "Needs attention" }));
+        await userEvent.click(within(menu).getByRole("button", { name: "Clear these" }));
+        await userEvent.click(within(menu).getByRole("tab", { name: "All" }));
+        await userEvent.click(within(menu).getByRole("button", { name: "Clear all" }));
+
+        act(() => vi.advanceTimersByTime(10_000));
+        expect(toasts()).toBeNull();
+
+        await userEvent.keyboard("{Escape}");
+        expect(within(toasts()!).getByText("Cleared all notifications.")).toBeVisible();
+        await userEvent.click(within(toasts()!).getByRole("button", { name: "Undo" }));
+
+        await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+        const rows = within(screen.getByRole("dialog", { name: "Notifications" })).getAllByRole("listitem");
+        expect(rows.map((row) => row.textContent)).toEqual([
+          expect.stringContaining("third finished: done 3"),
+          expect.stringContaining("second failed: API key rejected"),
+          expect.stringContaining("first finished: done 1"),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("after the combined Undo expires, neither batch returns and a later clear only restores itself", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        await shown();
+        act(() => {
+          ranHandlers[0]({ id: "first", name: "first", result: { text: "done 1", error: "", stop: "end_turn" } });
+          ranHandlers[0](failed("second"));
+          ranHandlers[0]({ id: "third", name: "third", result: { text: "done 3", error: "", stop: "end_turn" } });
+        });
+        await userEvent.click(screen.getByRole("button", { name: "Notifications, 3 new" }));
+        const menu = screen.getByRole("dialog", { name: "Notifications" });
+        await userEvent.click(within(menu).getByRole("tab", { name: "Needs attention" }));
+        await userEvent.click(within(menu).getByRole("button", { name: "Clear these" }));
+        await userEvent.click(within(menu).getByRole("tab", { name: "All" }));
+        await userEvent.click(within(menu).getByRole("button", { name: "Clear all" }));
+        await userEvent.keyboard("{Escape}");
+        expect(within(toasts()!).getByRole("button", { name: "Undo" })).toBeVisible();
+
+        act(() => vi.advanceTimersByTime(6_000));
+        expect(toasts()).toBeNull();
+
+        await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+        expect(screen.getByRole("dialog", { name: "Notifications" })).toHaveTextContent("Nothing new.");
+        await userEvent.keyboard("{Escape}");
+
+        act(() => {
+          ranHandlers[0]({ id: "fourth", name: "fourth", result: { text: "done 4", error: "", stop: "end_turn" } });
+        });
+        await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+        await userEvent.click(within(screen.getByRole("dialog", { name: "Notifications" })).getByRole("button", { name: "Clear all" }));
+        await userEvent.keyboard("{Escape}");
+        await userEvent.click(within(toasts()!).getByRole("button", { name: "Undo" }));
+
+        await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+        const rows = within(screen.getByRole("dialog", { name: "Notifications" })).getAllByRole("listitem");
+        expect(rows.map((row) => row.textContent)).toEqual([
+          expect.stringContaining("fourth finished: done 4"),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("a plan-only clear after a real clear keeps the pending batch and never restores the plan question", async () => {
+      const desktop = window as unknown as Record<string, unknown>;
+      const TITLE = "A bigger Grok plan includes more capacity for this kind of work. Want details?";
+      const invoke = vi.fn(async (command: string): Promise<unknown> => {
+        if (command === "budget_card") return { title: TITLE, primary: "Details", secondary: "Not now" };
+        if (command === "answer_budget_card") return null;
+        if (command === "plugin:event|listen") return 1;
+        if (command === "plugin:event|unlisten") return null;
+        throw new Error(`not mocked: ${command}`);
+      });
+      desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+      desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+      try {
+        const page = await shown();
+        await screen.findByRole("button", { name: "Notifications, 1 new" });
+        act(() => ranHandlers[0](failed("board")));
+        await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
+        const menu = screen.getByRole("dialog", { name: "Notifications" });
+
+        await userEvent.click(within(menu).getByRole("tab", { name: "Needs attention" }));
+        await userEvent.click(within(menu).getByRole("button", { name: "Clear these" }));
+
+        await userEvent.click(within(menu).getByRole("tab", { name: "All" }));
+        expect(within(menu).getAllByRole("listitem")).toHaveLength(1);
+        expect(menu).toHaveTextContent(TITLE);
+        await userEvent.click(within(menu).getByRole("button", { name: "Clear all" }));
+        expect(invoke).toHaveBeenCalledWith("answer_budget_card", { key: "nudge", primary: false }, undefined);
+
+        await userEvent.keyboard("{Escape}");
+        const undo = within(toasts()!).getByRole("button", { name: "Undo" });
+        await userEvent.click(undo);
+
+        await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+        const rows = within(screen.getByRole("dialog", { name: "Notifications" })).getAllByRole("listitem");
+        expect(rows.map((row) => row.textContent)).toEqual([
+          expect.stringContaining("board failed: API key rejected"),
+        ]);
+        expect(screen.getByRole("dialog", { name: "Notifications" })).not.toHaveTextContent(TITLE);
+        expect(invoke.mock.calls.filter(([c]) => c === "answer_budget_card")).toHaveLength(1);
+        page.unmount();
+        await act(async () => {});
+      } finally {
+        delete desktop.__TAURI_INTERNALS__;
+        delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+      }
+    });
+
+    it("combining clears that include a plan question restores the other entries and leaves the plan question answered", async () => {
+      const desktop = window as unknown as Record<string, unknown>;
+      const TITLE = "A bigger Grok plan includes more capacity for this kind of work. Want details?";
+      const invoke = vi.fn(async (command: string): Promise<unknown> => {
+        if (command === "budget_card") return { title: TITLE, primary: "Details", secondary: "Not now" };
+        if (command === "answer_budget_card") return null;
+        if (command === "plugin:event|listen") return 1;
+        if (command === "plugin:event|unlisten") return null;
+        throw new Error(`not mocked: ${command}`);
+      });
+      desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+      desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+      try {
+        const page = await shown();
+        await screen.findByRole("button", { name: "Notifications, 1 new" });
+        act(() => {
+          ranHandlers[0]({ id: "digest", name: "digest", result: { text: "ok", error: "", stop: "end_turn" } });
+          ranHandlers[0](failed("board"));
+        });
+        await userEvent.click(screen.getByRole("button", { name: "Notifications, 3 new" }));
+        const menu = screen.getByRole("dialog", { name: "Notifications" });
+
+        await userEvent.click(within(menu).getByRole("tab", { name: "Needs attention" }));
+        await userEvent.click(within(menu).getByRole("button", { name: "Clear these" }));
+
+        await userEvent.click(within(menu).getByRole("tab", { name: "All" }));
+        await userEvent.click(within(menu).getByRole("button", { name: "Clear all" }));
+        expect(invoke).toHaveBeenCalledWith("answer_budget_card", { key: "nudge", primary: false }, undefined);
+
+        await userEvent.keyboard("{Escape}");
+        await userEvent.click(within(toasts()!).getByRole("button", { name: "Undo" }));
+
+        await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+        const rows = within(screen.getByRole("dialog", { name: "Notifications" })).getAllByRole("listitem");
+        expect(rows.map((row) => row.textContent)).toEqual([
+          expect.stringContaining("board failed: API key rejected"),
+          expect.stringContaining("digest finished: ok"),
+        ]);
+        expect(screen.getByRole("dialog", { name: "Notifications" })).not.toHaveTextContent(TITLE);
+        expect(invoke.mock.calls.filter(([c]) => c === "answer_budget_card")).toHaveLength(1);
+        page.unmount();
+        await act(async () => {});
+      } finally {
+        delete desktop.__TAURI_INTERNALS__;
+        delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+      }
+    });
+
     it.each(["toast", "bell"])("using an entry's button from the %s reads that entry only", async (from) => {
       const first = await shown();
       act(() => ranHandlers[0](failed("board")));

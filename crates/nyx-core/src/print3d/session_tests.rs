@@ -1665,3 +1665,100 @@ fn picker_records_diagnostic_when_skipping_out_of_range_value() {
         p.adjusted
     );
 }
+
+#[test]
+fn quality_speed_cap_preserves_slow_printer_and_caps_fast_printer_across_purposes() {
+    let reg = registry();
+
+    // AC-1 & AC-3: Ender-3 V2 (25 mm/s) stays at 25 with quality_speed_cap under all Purposes.
+    let ender = "Creality Ender-3 V2 0.4 nozzle";
+    let ender_process = "0.20mm Standard @Creality Ender3V2";
+    for purpose in [
+        Purpose::Standard,
+        Purpose::Decorative,
+        Purpose::Functional,
+        Purpose::Articulated,
+    ] {
+        let mut s = Session::new(&reg, ender);
+        let mut sel = s.selection().clone();
+        sel.process = ender_process.into();
+        sel.preset = Some("quality".into());
+        sel.quality_speed_cap = true;
+        sel.purpose = purpose;
+        s.select(&reg, sel).unwrap();
+        assert_eq!(
+            setting(&s, "outerWallSpeed"),
+            json!([25.0, "preset", null]),
+            "{purpose:?}"
+        );
+    }
+
+    // AC-2 & AC-3: K2 Plus (200 mm/s) drops to 80 with quality_speed_cap under all Purposes.
+    for purpose in [
+        Purpose::Standard,
+        Purpose::Decorative,
+        Purpose::Functional,
+        Purpose::Articulated,
+    ] {
+        let mut s = Session::new(&reg, K2);
+        let mut sel = s.selection().clone();
+        sel.preset = Some("quality".into());
+        sel.quality_speed_cap = true;
+        sel.purpose = purpose;
+        s.select(&reg, sel).unwrap();
+        assert_eq!(
+            setting(&s, "outerWallSpeed"),
+            json!([80.0, "preset", null]),
+            "{purpose:?}"
+        );
+    }
+
+    // AC-3: Explicit user edits override the cap exactly (150 on K2 Plus, 80 on Ender-3 V2).
+    let mut fast_user = Session::new(&reg, K2);
+    let mut sel = fast_user.selection().clone();
+    sel.preset = Some("quality".into());
+    sel.quality_speed_cap = true;
+    sel.purpose = Purpose::Decorative;
+    fast_user.select(&reg, sel).unwrap();
+    edit(&mut fast_user, json!({"outerWallSpeed": 150}));
+    assert_eq!(
+        setting(&fast_user, "outerWallSpeed"),
+        json!([150.0, "user", null])
+    );
+
+    let mut slow_user = Session::new(&reg, ender);
+    let mut sel = slow_user.selection().clone();
+    sel.process = ender_process.into();
+    sel.preset = Some("quality".into());
+    sel.quality_speed_cap = true;
+    slow_user.select(&reg, sel).unwrap();
+    edit(&mut slow_user, json!({"outerWallSpeed": 80}));
+    assert_eq!(
+        setting(&slow_user, "outerWallSpeed"),
+        json!([80.0, "user", null])
+    );
+}
+
+#[test]
+fn selection_without_quality_speed_cap_defaults_false_and_keeps_exact_overrides() {
+    let reg = registry();
+    let parsed: Selection = serde_json::from_value(json!({
+        "machine": K2,
+        "process": "0.20mm Standard @Creality K2 Plus 0.4 nozzle",
+        "preset": "quality",
+        "presetSettings": {"outerWallSpeed": 150},
+        "purpose": "standard",
+        "supports": true,
+        "brim": false,
+        "filaments": [{"name": PLA}],
+    }))
+    .unwrap();
+    assert!(!parsed.quality_speed_cap);
+
+    let mut s = Session::new(&reg, K2);
+    s.select(&reg, parsed).unwrap();
+    assert_eq!(
+        setting(&s, "outerWallSpeed"),
+        json!([150.0, "preset", null])
+    );
+}

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  appendClearedBatch,
   categoryLabel,
   clearNotices,
+  clearedMessage,
   COALESCE_MS,
   filterNotices,
   FOLD_WINDOW_MS,
@@ -19,6 +21,7 @@ import {
   pushToastOnly,
   pushUpdateNotice,
   removeNotice,
+  restoreClearedBatches,
   restoreNotices,
   saveNotices,
   shownText,
@@ -30,6 +33,7 @@ import {
   type NoticeCategory,
   type NoticeFilter,
   type Notices,
+  type PendingClear,
 } from "./notices";
 
 /** A stand-in for localStorage. */
@@ -219,6 +223,119 @@ describe("the Notifications menu's model", () => {
     const arrived = pushNotice(next, "info", "meanwhile", 3);
     const restored = restoreNotices(arrived, taken, watermark);
     expect(restored.items.map((i) => i.text)).toEqual(["meanwhile", "two", "one"]);
+  });
+
+  it("restores middle then outer clears back to their original order", () => {
+    let n = NO_NOTICES;
+    n = pushNotice(n, "info", "oldest", 1);
+    n = pushNotice(n, "info", "middle", 2);
+    n = pushNotice(n, "info", "newest", 3);
+    const middleId = n.items[1].id;
+    const first = takeNotices(n, [middleId]);
+    let pending = appendClearedBatch(null, { taken: first.taken, watermark: first.watermark, removed: first.taken.length }, false);
+    const restIds = first.next.items.map((i) => i.id);
+    const second = takeNotices(first.next, restIds);
+    pending = appendClearedBatch(pending, { taken: second.taken, watermark: second.watermark, removed: second.taken.length }, true);
+
+    const restored = restoreClearedBatches(second.next, pending!.batches);
+    expect(restored.items.map((i) => i.text)).toEqual(["newest", "middle", "oldest"]);
+  });
+
+  it("restores three clears with an arrival between them, and running restore twice adds no duplicates", () => {
+    let n = NO_NOTICES;
+    n = pushNotice(n, "info", "a", 1);
+    n = pushNotice(n, "info", "b", 2);
+    n = pushNotice(n, "info", "c", 3);
+    const [cId, bId, aId] = n.items.map((i) => i.id);
+
+    const batch1 = takeNotices(n, [bId]);
+    let pending = appendClearedBatch(null, { taken: batch1.taken, watermark: batch1.watermark, removed: 1 }, false);
+
+    const arrived = pushNotice(batch1.next, "info", "d", 4);
+    const batch2 = takeNotices(arrived, [cId]);
+    pending = appendClearedBatch(pending, { taken: batch2.taken, watermark: batch2.watermark, removed: 1 }, false);
+
+    const batch3 = takeNotices(batch2.next, [aId]);
+    pending = appendClearedBatch(pending, { taken: batch3.taken, watermark: batch3.watermark, removed: 1 }, false);
+
+    const restored = restoreClearedBatches(batch3.next, pending!.batches);
+    expect(restored.items.map((i) => i.text)).toEqual(["d", "c", "b", "a"]);
+    expect(restoreClearedBatches(restored, pending!.batches)).toBe(restored);
+  });
+
+  it("restores an arrival that was itself cleared while keeping a post-clear arrival ahead", () => {
+    let n = NO_NOTICES;
+    n = pushNotice(n, "info", "old", 1);
+    const first = takeNotices(n, [n.items[0].id]);
+    let pending = appendClearedBatch(null, { taken: first.taken, watermark: first.watermark, removed: 1 }, true);
+
+    const mid = pushNotice(first.next, "info", "mid", 2);
+    const second = takeNotices(mid, [mid.items[0].id]);
+    pending = appendClearedBatch(pending, { taken: second.taken, watermark: second.watermark, removed: 1 }, true);
+
+    const after = pushNotice(second.next, "info", "after", 3);
+    const restored = restoreClearedBatches(after, pending!.batches);
+    expect(restored.items.map((i) => i.text)).toEqual(["after", "mid", "old"]);
+  });
+
+  it("ignores empty batches and preserves earlier pending state and messages", () => {
+    let pending: PendingClear | null = null;
+    expect(appendClearedBatch(pending, { taken: [], watermark: 1, removed: 0 }, false)).toBeNull();
+
+    let n = pushNotice(NO_NOTICES, "info", "one", 1);
+    n = pushNotice(n, "info", "two", 2);
+    const first = takeNotices(n, [n.items[0].id]);
+    pending = appendClearedBatch(pending, { taken: first.taken, watermark: first.watermark, removed: 1 }, false);
+    expect(clearedMessage(pending!)).toBe("Cleared 1 notifications.");
+
+    const empty = appendClearedBatch(pending, { taken: [], watermark: first.next.next, removed: 1 }, true);
+    expect(empty).toBe(pending);
+    expect(clearedMessage(empty!)).toBe("Cleared 1 notifications.");
+
+    // Full clear followed by an arrival and a partial clear uses the latest clear's `all` flag and sums `removed`.
+    const full = takeNotices(n, n.items.map((i) => i.id));
+    let group = appendClearedBatch(null, { taken: full.taken, watermark: full.watermark, removed: 2 }, true);
+    expect(clearedMessage(group!)).toBe("Cleared all notifications.");
+
+    let later = pushNotice(full.next, "info", "three", 3);
+    later = pushNotice(later, "info", "four", 4);
+    const partial = takeNotices(later, [later.items[0].id]);
+    group = appendClearedBatch(group, { taken: partial.taken, watermark: partial.watermark, removed: 2 }, false);
+    expect(clearedMessage(group!)).toBe("Cleared 4 notifications.");
+
+    const last = takeNotices(partial.next, [partial.next.items[0].id]);
+    group = appendClearedBatch(group, { taken: last.taken, watermark: last.watermark, removed: 1 }, true);
+    expect(clearedMessage(group!)).toBe("Cleared all notifications.");
+  });
+
+  it("clears skippedUpdate when an update notice returns from an earlier batch and keeps the 50-entry cap", () => {
+    let n = pushUpdateNotice(NO_NOTICES, "3.18.0", 1);
+    n = pushNotice(n, "info", "regular", 2);
+    const updateId = n.items.find((i) => i.dedupKey === "update:3.18.0")!.id;
+    const regularId = n.items.find((i) => i.text === "regular")!.id;
+
+    const b1 = takeNotices(n, [updateId]);
+    expect(b1.next.skippedUpdate).toBe("3.18.0");
+    const b2 = takeNotices(b1.next, [regularId]);
+    const restored = restoreClearedBatches(b2.next, [
+      { taken: b1.taken, watermark: b1.watermark },
+      { taken: b2.taken, watermark: b2.watermark },
+    ]);
+    expect(restored.skippedUpdate).toBeUndefined();
+    expect(restored.items.map((i) => i.text)).toEqual(["regular", "Version 3.18.0 is ready to install."]);
+
+    let many = NO_NOTICES;
+    for (let i = 0; i < NOTICE_CAP; i++) many = pushNotice(many, "info", `old ${i}`, i);
+    const c1 = takeNotices(many, [many.items[0].id, many.items[1].id]);
+    const c2 = takeNotices(c1.next, [c1.next.items[0].id, c1.next.items[1].id]);
+    let arrivals = c2.next;
+    for (let i = 0; i < 6; i++) arrivals = pushNotice(arrivals, "info", `new ${i}`, 100 + i);
+    const capped = restoreClearedBatches(arrivals, [
+      { taken: c1.taken, watermark: c1.watermark },
+      { taken: c2.taken, watermark: c2.watermark },
+    ]);
+    expect(capped.items).toHaveLength(NOTICE_CAP);
+    expect(capped.items[0].text).toBe("new 5");
   });
 
   it("a pressed Undo is spent but the entry stays; an Open button stays", () => {
