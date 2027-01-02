@@ -47,7 +47,13 @@ pub fn schema() -> Value {
     })
 }
 
+#[cfg(test)]
 pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
+    run_until(workspace, args, &|| false)
+}
+
+/// Answer the query; stops waiting for the index when `stop` says so.
+pub fn run_until(workspace: &Path, args: &Value, stop: &dyn Fn() -> bool) -> ToolOutput {
     let mode = ExploreMode::parse(&str_field(args, "mode"));
     let query = str_field(args, "query");
     let path = {
@@ -82,7 +88,7 @@ pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
         include_source,
         max_chars,
     };
-    match code_graph::explore(workspace, &crate::perm::config_dir(), &req) {
+    match code_graph::explore_until(workspace, &crate::perm::config_dir(), &req, stop) {
         Ok(text) => ToolOutput::ok(text),
         Err(e) => ToolOutput::err(e),
     }
@@ -235,3 +241,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "code_explore_index_tests.rs"]
+mod index_tests;

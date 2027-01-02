@@ -1,0 +1,1 @@
+- Coding: the code index behind `code_explore` and `@symbol` builds several times faster in the background, and a first lookup in a large project answers within seconds.
