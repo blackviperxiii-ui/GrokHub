@@ -132,7 +132,11 @@ pub(crate) async fn list_chats(
     state: State<'_, ShellState>,
 ) -> Result<Vec<history::ChatRow>, String> {
     let dir = state.config_dir.clone();
-    off_main(move || history::list(&dir)).await
+    off_main(move || {
+        history::migrate_pulse_chats(&dir);
+        history::list(&dir)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -178,6 +182,7 @@ pub(crate) async fn get_start_chat(
     let dir = state.config_dir.clone();
     let ticket = begin_chat_load(&state);
     let shown = off_main(move || {
+        history::migrate_pulse_chats(&dir);
         let id = chat_tabs::ensure_main(&dir, nyx_core::now_ms())?;
         history::load(&dir, &id, history::LOAD_CAP)
     })
@@ -238,7 +243,12 @@ pub(crate) async fn list_chat_tabs(
     state: State<'_, ShellState>,
 ) -> Result<Vec<chat_tabs::ChatTab>, String> {
     let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::list_tabs(&dir)).await
+    off_main(move || {
+        // The tab strip can ask before the start chat does.
+        history::migrate_pulse_chats(&dir);
+        chat_tabs::list_tabs(&dir)
+    })
+    .await
 }
 
 #[tauri::command]

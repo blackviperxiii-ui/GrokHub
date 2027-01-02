@@ -614,3 +614,24 @@ fn read_utf8_capped_keeps_prefix_on_split_char() {
     assert_eq!(read_utf8_capped(&p, 5), "abc");
     assert_eq!(read_utf8_capped(&p, 6), "abc€");
 }
+
+#[test]
+fn a_deleted_chat_is_left_out_of_review_until_restored() {
+    let dir = temp_dir("trashed");
+    chat(&dir, "shell-review-gone", &["Plan the surprise party"]);
+    chat(&dir, "shell-review-kept", &["Water the plants"]);
+    let asks = || {
+        let mut asks: Vec<String> = chat_pairs(&dir)
+            .into_iter()
+            .map(|pairs| pairs[0].1.clone())
+            .collect();
+        asks.sort();
+        asks
+    };
+    assert_eq!(asks(), ["Plan the surprise party", "Water the plants"]);
+    crate::chat_tabs::soft_delete_tab(&dir, "shell-review-gone", nyx_core::now_ms()).unwrap();
+    assert_eq!(asks(), ["Water the plants"]);
+    crate::chat_tabs::restore_deleted_tab(&dir, "shell-review-gone").unwrap();
+    assert_eq!(asks(), ["Plan the surprise party", "Water the plants"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
