@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tree_sitter::{Node, Parser};
 
+use super::walk;
+
 /// How many files this process parsed. Tests use it to prove a no-op sync.
 pub static PARSE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -128,37 +130,129 @@ pub fn parse_file_quiet(src: &str, lang: Lang) -> Option<ExtractedFile> {
     let root = tree.root_node();
     let bytes = src.as_bytes();
     let mut symbols = Vec::new();
-    collect_defs(root, bytes, lang, None, &mut symbols);
+    let mut sites = Vec::new();
+    walk::collect(root, lang, |node, parent, at| {
+        if at.edge {
+            sites.push((node, at.in_call, at.up));
+        }
+        if !at.def {
+            return parent;
+        }
+        let Some(sym) = definition_under(node, bytes, lang, parent, Some(at.up)) else {
+            return parent;
+        };
+        symbols.push(sym);
+        Some(symbols.len() - 1)
+    });
     if root.has_error() && symbols.is_empty() {
         return None;
     }
     fill_qualified(&mut symbols, lang);
     let mut edges = Vec::new();
-    collect_edges(root, bytes, lang, &symbols, &mut edges);
+    walk::with_symbols(&symbols, || {
+        for (node, in_call, up) in sites {
+            walk::set_in_call(in_call);
+            edges_at(node, up[0], bytes, lang, &mut edges);
+        }
+    });
     contains_edges(&symbols, &mut edges);
     Some(ExtractedFile { symbols, edges })
 }
 
 type DefParts = (String, &'static str, bool, String, (usize, usize));
 
-fn collect_defs(
-    node: Node<'_>,
-    bytes: &[u8],
-    lang: Lang,
-    parent: Option<usize>,
-    out: &mut Vec<ExtractedSymbol>,
-) {
-    let mut next_parent = parent;
-    if let Some(sym) = definition_at(node, bytes, lang, parent) {
-        next_parent = Some(out.len());
-        out.push(sym);
-    }
-    let mut i = 0;
-    while let Some(child) = node.child(i) {
-        collect_defs(child, bytes, lang, next_parent, out);
-        i += 1;
-    }
-}
+/// Every node kind the `*_def` functions below read. A kind added there
+/// must be added here, or it is never visited.
+pub(super) const DEF_KINDS: &[&str] = &[
+    "abstract_class_declaration",
+    "alias_declaration",
+    "class",
+    "class_declaration",
+    "class_definition",
+    "class_specifier",
+    "const_item",
+    "constructor_declaration",
+    "enum_declaration",
+    "enum_item",
+    "enum_specifier",
+    "export_statement",
+    "field_definition",
+    "file_scoped_namespace_declaration",
+    "function_declaration",
+    "function_definition",
+    "function_item",
+    "function_signature_item",
+    "generator_function_declaration",
+    "impl_item",
+    "interface_declaration",
+    "method",
+    "method_declaration",
+    "method_definition",
+    "method_signature",
+    "mod_item",
+    "module",
+    "namespace_declaration",
+    "namespace_definition",
+    "preproc_def",
+    "preproc_function_def",
+    "public_field_definition",
+    "record_declaration",
+    "singleton_method",
+    "static_item",
+    "struct_declaration",
+    "struct_item",
+    "struct_specifier",
+    "trait_declaration",
+    "trait_item",
+    "type_alias_declaration",
+    "type_definition",
+    "type_item",
+    "type_spec",
+    "variable_declarator",
+];
+
+/// Every node kind the `*_edges` functions below read. A kind added there
+/// must be added here, or it is never visited.
+pub(super) const EDGE_KINDS: &[&str] = &[
+    "base_class_clause",
+    "base_clause",
+    "base_list",
+    "call",
+    "call_expression",
+    "class_definition",
+    "class_heritage",
+    "class_interface_clause",
+    "command",
+    "constant",
+    "extends_clause",
+    "extends_interfaces",
+    "field_declaration",
+    "field_identifier",
+    "function_call_expression",
+    "identifier",
+    "impl_item",
+    "implements_clause",
+    "import_declaration",
+    "import_from_statement",
+    "import_spec",
+    "import_statement",
+    "invocation_expression",
+    "macro_invocation",
+    "member_call_expression",
+    "method_invocation",
+    "name",
+    "namespace_use_declaration",
+    "nullsafe_member_call_expression",
+    "object_creation_expression",
+    "preproc_include",
+    "property_identifier",
+    "scoped_call_expression",
+    "super_interfaces",
+    "superclass",
+    "type_identifier",
+    "use_declaration",
+    "using_directive",
+];
 
 pub(crate) fn definition_at(
     node: Node<'_>,
@@ -166,9 +260,21 @@ pub(crate) fn definition_at(
     lang: Lang,
     parent: Option<usize>,
 ) -> Option<ExtractedSymbol> {
+    definition_under(node, bytes, lang, parent, None)
+}
+
+fn definition_under<'a>(
+    node: Node<'a>,
+    bytes: &[u8],
+    lang: Lang,
+    parent: Option<usize>,
+    up: Option<walk::Up<'a>>,
+) -> Option<ExtractedSymbol> {
     let (name, kind, exported, signature, (name_start, name_end)) = match lang {
         Lang::Rust => rust_def(node, bytes)?,
-        Lang::TypeScript | Lang::Tsx | Lang::JavaScript => js_def(node, bytes)?,
+        Lang::TypeScript | Lang::Tsx | Lang::JavaScript => {
+            js_def(node, up.unwrap_or_else(|| walk::up_from(node)), bytes)?
+        }
         Lang::Python => py_def(node, bytes)?,
         Lang::Go => go_def(node, bytes)?,
         Lang::Java => java_def(node, bytes)?,
@@ -273,7 +379,7 @@ fn is_js_fn_expr(node: Node<'_>) -> bool {
     )
 }
 
-fn js_def(node: Node<'_>, bytes: &[u8]) -> Option<DefParts> {
+fn js_def<'a>(node: Node<'a>, up: walk::Up<'a>, bytes: &[u8]) -> Option<DefParts> {
     match node.kind() {
         "function_declaration"
         | "generator_function_declaration"
@@ -297,9 +403,7 @@ fn js_def(node: Node<'_>, bytes: &[u8]) -> Option<DefParts> {
             if name.is_empty() {
                 return None;
             }
-            let exported = node
-                .parent()
-                .is_some_and(|p| p.kind() == "export_statement");
+            let exported = up[0].is_some_and(|p| p.kind() == "export_statement");
             Some((
                 name,
                 kind,
@@ -317,11 +421,11 @@ fn js_def(node: Node<'_>, bytes: &[u8]) -> Option<DefParts> {
             if name.is_empty() {
                 return None;
             }
-            let decl = node.parent()?;
+            let decl = up[0]?;
             if !matches!(decl.kind(), "lexical_declaration" | "variable_declaration") {
                 return None;
             }
-            let export_stmt = decl.parent().filter(|p| p.kind() == "export_statement");
+            let export_stmt = up[1].filter(|p| p.kind() == "export_statement");
             let exported = export_stmt.is_some();
             let value = node.child_by_field_name("value");
             let is_fn = value.is_some_and(is_js_fn_expr);
@@ -810,40 +914,30 @@ fn fill_qualified(symbols: &mut [ExtractedSymbol], lang: Lang) {
     }
 }
 
-fn collect_edges(
-    node: Node<'_>,
+fn edges_at<'a>(
+    node: Node<'a>,
+    up: Option<Node<'a>>,
     bytes: &[u8],
     lang: Lang,
-    symbols: &[ExtractedSymbol],
     edges: &mut Vec<ExtractedEdge>,
 ) {
     match lang {
-        Lang::Rust => rust_edges(node, bytes, symbols, edges),
-        Lang::TypeScript | Lang::Tsx | Lang::JavaScript => js_edges(node, bytes, symbols, edges),
-        Lang::Python => py_edges(node, bytes, symbols, edges),
-        Lang::Go => go_edges(node, bytes, symbols, edges),
-        Lang::Java => java_edges(node, bytes, symbols, edges),
-        Lang::C | Lang::Cpp => c_cpp_edges(node, bytes, symbols, edges),
-        Lang::CSharp => csharp_edges(node, bytes, symbols, edges),
-        Lang::Ruby => ruby_edges(node, bytes, symbols, edges),
-        Lang::Php => php_edges(node, bytes, symbols, edges),
-        Lang::Bash => bash_edges(node, bytes, symbols, edges),
-    }
-    let mut i = 0;
-    while let Some(child) = node.child(i) {
-        collect_edges(child, bytes, lang, symbols, edges);
-        i += 1;
+        Lang::Rust => rust_edges(node, bytes, edges),
+        Lang::TypeScript | Lang::Tsx | Lang::JavaScript => js_edges(node, bytes, edges),
+        Lang::Python => py_edges(node, bytes, edges),
+        Lang::Go => go_edges(node, bytes, edges),
+        Lang::Java => java_edges(node, bytes, edges),
+        Lang::C | Lang::Cpp => c_cpp_edges(node, bytes, edges),
+        Lang::CSharp => csharp_edges(node, bytes, edges),
+        Lang::Ruby => ruby_edges(node, up, bytes, edges),
+        Lang::Php => php_edges(node, bytes, edges),
+        Lang::Bash => bash_edges(node, bytes, edges),
     }
 }
 
-fn rust_edges(
-    node: Node<'_>,
-    bytes: &[u8],
-    symbols: &[ExtractedSymbol],
-    edges: &mut Vec<ExtractedEdge>,
-) {
+fn rust_edges(node: Node<'_>, bytes: &[u8], edges: &mut Vec<ExtractedEdge>) {
     let line = node.start_position().row + 1;
-    let src = enclosing(symbols, node.start_byte());
+    let src = walk::enclosing(node.start_byte());
     match node.kind() {
         "call_expression" => {
             if let Some(func) = node.child_by_field_name("function")
@@ -874,10 +968,10 @@ fn rust_edges(
         "type_identifier" | "identifier" | "field_identifier" => {
             if let Ok(text) = node.utf8_text(bytes) {
                 let name = text.trim();
-                if !name.is_empty()
+                if !walk::in_call()
+                    && !name.is_empty()
                     && !is_noise(name)
-                    && !is_def_name(symbols, node.start_byte(), node.end_byte())
-                    && !in_call_or_import(node)
+                    && !walk::is_def_name(node.start_byte(), node.end_byte())
                 {
                     edges.push(edge(src, name.to_string(), "references", line, None));
                 }
@@ -887,14 +981,9 @@ fn rust_edges(
     }
 }
 
-fn js_edges(
-    node: Node<'_>,
-    bytes: &[u8],
-    symbols: &[ExtractedSymbol],
-    edges: &mut Vec<ExtractedEdge>,
-) {
+fn js_edges(node: Node<'_>, bytes: &[u8], edges: &mut Vec<ExtractedEdge>) {
     let line = node.start_position().row + 1;
-    let src = enclosing(symbols, node.start_byte());
+    let src = walk::enclosing(node.start_byte());
     match node.kind() {
         "call_expression" => {
             if let Some(func) = node.child_by_field_name("function")
@@ -915,10 +1004,10 @@ fn js_edges(
         "identifier" | "type_identifier" | "property_identifier" => {
             if let Ok(text) = node.utf8_text(bytes) {
                 let name = text.trim();
-                if !name.is_empty()
+                if !walk::in_call()
+                    && !name.is_empty()
                     && !is_noise(name)
-                    && !is_def_name(symbols, node.start_byte(), node.end_byte())
-                    && !in_call_or_import(node)
+                    && !walk::is_def_name(node.start_byte(), node.end_byte())
                 {
                     edges.push(edge(src, name.to_string(), "references", line, None));
                 }
@@ -928,14 +1017,9 @@ fn js_edges(
     }
 }
 
-fn py_edges(
-    node: Node<'_>,
-    bytes: &[u8],
-    symbols: &[ExtractedSymbol],
-    edges: &mut Vec<ExtractedEdge>,
-) {
+fn py_edges(node: Node<'_>, bytes: &[u8], edges: &mut Vec<ExtractedEdge>) {
     let line = node.start_position().row + 1;
-    let src = enclosing(symbols, node.start_byte());
+    let src = walk::enclosing(node.start_byte());
     match node.kind() {
         "call" => {
             if let Some(func) = node.child_by_field_name("function")
@@ -964,10 +1048,10 @@ fn py_edges(
         "identifier" => {
             if let Ok(text) = node.utf8_text(bytes) {
                 let name = text.trim();
-                if !name.is_empty()
+                if !walk::in_call()
+                    && !name.is_empty()
                     && !is_noise(name)
-                    && !is_def_name(symbols, node.start_byte(), node.end_byte())
-                    && !in_call_or_import(node)
+                    && !walk::is_def_name(node.start_byte(), node.end_byte())
                 {
                     edges.push(edge(src, name.to_string(), "references", line, None));
                 }
@@ -977,14 +1061,9 @@ fn py_edges(
     }
 }
 
-fn go_edges(
-    node: Node<'_>,
-    bytes: &[u8],
-    symbols: &[ExtractedSymbol],
-    edges: &mut Vec<ExtractedEdge>,
-) {
+fn go_edges(node: Node<'_>, bytes: &[u8], edges: &mut Vec<ExtractedEdge>) {
     let line = node.start_position().row + 1;
-    let src = enclosing(symbols, node.start_byte());
+    let src = walk::enclosing(node.start_byte());
     match node.kind() {
         "call_expression" => {
             if let Some(func) = node.child_by_field_name("function")
@@ -1019,10 +1098,10 @@ fn go_edges(
         "type_identifier" | "identifier" | "field_identifier" => {
             if let Ok(text) = node.utf8_text(bytes) {
                 let name = text.trim();
-                if !name.is_empty()
+                if !walk::in_call()
+                    && !name.is_empty()
                     && !is_noise(name)
-                    && !is_def_name(symbols, node.start_byte(), node.end_byte())
-                    && !in_call_or_import(node)
+                    && !walk::is_def_name(node.start_byte(), node.end_byte())
                 {
                     edges.push(edge(src, name.to_string(), "references", line, None));
                 }
@@ -1032,14 +1111,9 @@ fn go_edges(
     }
 }
 
-fn java_edges(
-    node: Node<'_>,
-    bytes: &[u8],
-    symbols: &[ExtractedSymbol],
-    edges: &mut Vec<ExtractedEdge>,
-) {
+fn java_edges(node: Node<'_>, bytes: &[u8], edges: &mut Vec<ExtractedEdge>) {
     let line = node.start_position().row + 1;
-    let src = enclosing(symbols, node.start_byte());
+    let src = walk::enclosing(node.start_byte());
     match node.kind() {
         "method_invocation" => {
             if let Some(name) = field_text(node, "name", bytes) {
@@ -1077,10 +1151,10 @@ fn java_edges(
         "identifier" | "type_identifier" => {
             if let Ok(text) = node.utf8_text(bytes) {
                 let name = text.trim();
-                if !name.is_empty()
+                if !walk::in_call()
+                    && !name.is_empty()
                     && !is_noise(name)
-                    && !is_def_name(symbols, node.start_byte(), node.end_byte())
-                    && !in_call_or_import(node)
+                    && !walk::is_def_name(node.start_byte(), node.end_byte())
                 {
                     edges.push(edge(src, name.to_string(), "references", line, None));
                 }
@@ -1090,14 +1164,9 @@ fn java_edges(
     }
 }
 
-fn c_cpp_edges(
-    node: Node<'_>,
-    bytes: &[u8],
-    symbols: &[ExtractedSymbol],
-    edges: &mut Vec<ExtractedEdge>,
-) {
+fn c_cpp_edges(node: Node<'_>, bytes: &[u8], edges: &mut Vec<ExtractedEdge>) {
     let line = node.start_position().row + 1;
-    let src = enclosing(symbols, node.start_byte());
+    let src = walk::enclosing(node.start_byte());
     match node.kind() {
         "call_expression" => {
             if let Some(func) = node.child_by_field_name("function")
@@ -1127,10 +1196,10 @@ fn c_cpp_edges(
         "identifier" | "type_identifier" | "field_identifier" => {
             if let Ok(text) = node.utf8_text(bytes) {
                 let name = text.trim();
-                if !name.is_empty()
+                if !walk::in_call()
+                    && !name.is_empty()
                     && !is_noise(name)
-                    && !is_def_name(symbols, node.start_byte(), node.end_byte())
-                    && !in_call_or_import(node)
+                    && !walk::is_def_name(node.start_byte(), node.end_byte())
                 {
                     edges.push(edge(src, name.to_string(), "references", line, None));
                 }
@@ -1140,14 +1209,9 @@ fn c_cpp_edges(
     }
 }
 
-fn csharp_edges(
-    node: Node<'_>,
-    bytes: &[u8],
-    symbols: &[ExtractedSymbol],
-    edges: &mut Vec<ExtractedEdge>,
-) {
+fn csharp_edges(node: Node<'_>, bytes: &[u8], edges: &mut Vec<ExtractedEdge>) {
     let line = node.start_position().row + 1;
-    let src = enclosing(symbols, node.start_byte());
+    let src = walk::enclosing(node.start_byte());
     match node.kind() {
         "invocation_expression" => {
             if let Some(func) = node.child_by_field_name("function")
@@ -1175,10 +1239,10 @@ fn csharp_edges(
         "identifier" => {
             if let Ok(text) = node.utf8_text(bytes) {
                 let name = text.trim();
-                if !name.is_empty()
+                if !walk::in_call()
+                    && !name.is_empty()
                     && !is_noise(name)
-                    && !is_def_name(symbols, node.start_byte(), node.end_byte())
-                    && !in_call_or_import(node)
+                    && !walk::is_def_name(node.start_byte(), node.end_byte())
                 {
                     edges.push(edge(src, name.to_string(), "references", line, None));
                 }
@@ -1188,14 +1252,14 @@ fn csharp_edges(
     }
 }
 
-fn ruby_edges(
-    node: Node<'_>,
+fn ruby_edges<'a>(
+    node: Node<'a>,
+    up: Option<Node<'a>>,
     bytes: &[u8],
-    symbols: &[ExtractedSymbol],
     edges: &mut Vec<ExtractedEdge>,
 ) {
     let line = node.start_position().row + 1;
-    let src = enclosing(symbols, node.start_byte());
+    let src = walk::enclosing(node.start_byte());
     match node.kind() {
         "call" => {
             if let Some(name) = field_text(node, "method", bytes) {
@@ -1228,13 +1292,13 @@ fn ruby_edges(
         "identifier" => {
             if let Ok(text) = node.utf8_text(bytes) {
                 let name = text.trim();
-                if !name.is_empty()
+                if !walk::in_call()
+                    && !name.is_empty()
                     && !is_noise(name)
-                    && !is_def_name(symbols, node.start_byte(), node.end_byte())
-                    && !in_call_or_import(node)
+                    && !walk::is_def_name(node.start_byte(), node.end_byte())
                 {
                     // In Ruby, a bare identifier statement inside a body is a 0-arg call.
-                    if node.parent().is_some_and(|p| {
+                    if up.is_some_and(|p| {
                         matches!(p.kind(), "body_statement" | "program" | "then" | "else")
                     }) {
                         edges.push(edge(src, name.to_string(), "calls", line, None));
@@ -1247,10 +1311,10 @@ fn ruby_edges(
         "constant" => {
             if let Ok(text) = node.utf8_text(bytes) {
                 let name = text.trim();
-                if !name.is_empty()
+                if !walk::in_call()
+                    && !name.is_empty()
                     && !is_noise(name)
-                    && !is_def_name(symbols, node.start_byte(), node.end_byte())
-                    && !in_call_or_import(node)
+                    && !walk::is_def_name(node.start_byte(), node.end_byte())
                 {
                     edges.push(edge(src, name.to_string(), "references", line, None));
                 }
@@ -1260,14 +1324,9 @@ fn ruby_edges(
     }
 }
 
-fn php_edges(
-    node: Node<'_>,
-    bytes: &[u8],
-    symbols: &[ExtractedSymbol],
-    edges: &mut Vec<ExtractedEdge>,
-) {
+fn php_edges(node: Node<'_>, bytes: &[u8], edges: &mut Vec<ExtractedEdge>) {
     let line = node.start_position().row + 1;
-    let src = enclosing(symbols, node.start_byte());
+    let src = walk::enclosing(node.start_byte());
     match node.kind() {
         "function_call_expression" => {
             if let Some(func) = node.child_by_field_name("function")
@@ -1295,10 +1354,10 @@ fn php_edges(
         "name" => {
             if let Ok(text) = node.utf8_text(bytes) {
                 let name = text.trim();
-                if !name.is_empty()
+                if !walk::in_call()
+                    && !name.is_empty()
                     && !is_noise(name)
-                    && !is_def_name(symbols, node.start_byte(), node.end_byte())
-                    && !in_call_or_import(node)
+                    && !walk::is_def_name(node.start_byte(), node.end_byte())
                 {
                     edges.push(edge(src, name.to_string(), "references", line, None));
                 }
@@ -1308,17 +1367,12 @@ fn php_edges(
     }
 }
 
-fn bash_edges(
-    node: Node<'_>,
-    bytes: &[u8],
-    symbols: &[ExtractedSymbol],
-    edges: &mut Vec<ExtractedEdge>,
-) {
+fn bash_edges(node: Node<'_>, bytes: &[u8], edges: &mut Vec<ExtractedEdge>) {
     if node.kind() != "command" {
         return;
     }
     let line = node.start_position().row + 1;
-    let src = enclosing(symbols, node.start_byte());
+    let src = walk::enclosing(node.start_byte());
     let Some(name) = field_text(node, "name", bytes) else {
         return;
     };
@@ -1519,71 +1573,50 @@ fn import_source(node: Node<'_>, bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn enclosing(symbols: &[ExtractedSymbol], byte: usize) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for (i, s) in symbols.iter().enumerate() {
-        if s.start_byte <= byte && byte < s.end_byte {
-            best = Some(i);
-        }
+/// Whether names under a node of `kind` sit in a call or an import;
+/// `None` when the node above decides.
+pub(super) fn call_scope(kind: &str) -> Option<bool> {
+    match kind {
+        "call_expression"
+        | "call"
+        | "macro_invocation"
+        | "method_invocation"
+        | "invocation_expression"
+        | "function_call_expression"
+        | "member_call_expression"
+        | "nullsafe_member_call_expression"
+        | "scoped_call_expression"
+        | "use_declaration"
+        | "import_statement"
+        | "import_from_statement"
+        | "import_spec"
+        | "import_declaration"
+        | "using_directive"
+        | "preproc_include"
+        | "namespace_use_declaration"
+        | "extends_clause"
+        | "class_heritage"
+        | "implements_clause"
+        | "superclass"
+        | "super_interfaces"
+        | "extends_interfaces"
+        | "base_class_clause"
+        | "base_list"
+        | "base_clause"
+        | "class_interface_clause" => Some(true),
+        "function_item"
+        | "function_declaration"
+        | "function_definition"
+        | "arrow_function"
+        | "function_expression"
+        | "method_definition"
+        | "method_declaration"
+        | "class_declaration"
+        | "class_definition"
+        | "impl_item"
+        | "struct_item" => Some(false),
+        _ => None,
     }
-    best
-}
-
-fn is_def_name(symbols: &[ExtractedSymbol], start: usize, end: usize) -> bool {
-    symbols
-        .iter()
-        .any(|s| s.name_start == start && s.name_end == end)
-}
-
-fn in_call_or_import(node: Node<'_>) -> bool {
-    let mut cur = node.parent();
-    while let Some(p) = cur {
-        match p.kind() {
-            "call_expression"
-            | "call"
-            | "macro_invocation"
-            | "method_invocation"
-            | "invocation_expression"
-            | "function_call_expression"
-            | "member_call_expression"
-            | "nullsafe_member_call_expression"
-            | "scoped_call_expression"
-            | "use_declaration"
-            | "import_statement"
-            | "import_from_statement"
-            | "import_spec"
-            | "import_declaration"
-            | "using_directive"
-            | "preproc_include"
-            | "namespace_use_declaration"
-            | "extends_clause"
-            | "class_heritage"
-            | "implements_clause"
-            | "superclass"
-            | "super_interfaces"
-            | "extends_interfaces"
-            | "base_class_clause"
-            | "base_list"
-            | "base_clause"
-            | "class_interface_clause" => return true,
-            "function_item"
-            | "function_declaration"
-            | "function_definition"
-            | "arrow_function"
-            | "function_expression"
-            | "method_definition"
-            | "method_declaration"
-            | "class_declaration"
-            | "class_definition"
-            | "impl_item"
-            | "struct_item" => {
-                return false;
-            }
-            _ => {}
-        }
-        cur = p.parent();
-    }
-    false
 }
 
 fn last_ident(node: Node<'_>, bytes: &[u8]) -> Option<String> {
@@ -1608,15 +1641,18 @@ fn last_ident(node: Node<'_>, bytes: &[u8]) -> Option<String> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
     }
-    let mut last = None;
-    let mut i = 0;
-    while let Some(c) = node.child(i) {
-        if let Some(name) = last_ident(c, bytes) {
-            last = Some(name);
-        }
-        i += 1;
+    let mut cursor = node.walk();
+    if !cursor.goto_last_child() {
+        return None;
     }
-    last
+    loop {
+        if let Some(name) = last_ident(cursor.node(), bytes) {
+            return Some(name);
+        }
+        if !cursor.goto_previous_sibling() {
+            return None;
+        }
+    }
 }
 
 fn field_text(node: Node<'_>, field: &str, bytes: &[u8]) -> Option<String> {
@@ -1627,6 +1663,9 @@ fn field_text(node: Node<'_>, field: &str, bytes: &[u8]) -> Option<String> {
 }
 
 fn has_ancestor(node: Node<'_>, target: &str) -> bool {
+    if let Some(found) = walk::has_ancestor(target) {
+        return found;
+    }
     let mut cur = node.parent();
     while let Some(p) = cur {
         if p.kind() == target {
@@ -1674,7 +1713,12 @@ fn signature_before_body(node: Node<'_>, bytes: &[u8], stops: &[&str]) -> String
     };
     let mut cut = raw.len();
     for stop in stops {
-        if let Some(pos) = raw.find(stop) {
+        // A longer stop may start before `cut` and end after it.
+        let mut end = (cut + stop.len() - 1).min(raw.len());
+        while !raw.is_char_boundary(end) {
+            end += 1;
+        }
+        if let Some(pos) = raw[..end].find(stop) {
             cut = cut.min(pos);
         }
     }
@@ -1775,5 +1819,261 @@ fn import_edge(
         line,
         import_path,
         import_orig: Some(orig),
+    }
+}
+
+const DOC_CHARS: usize = 600;
+const DOC_LINES: usize = 40;
+
+fn hash_comments(lang: Lang) -> bool {
+    matches!(lang, Lang::Python | Lang::Ruby | Lang::Bash)
+}
+
+fn clean_doc(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        let word = word
+            .trim_start_matches("<summary>")
+            .trim_end_matches("</summary>");
+        if word.is_empty() || !word.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        if out.len() + word.len() > DOC_CHARS {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn is_directive(text: &str) -> bool {
+    let t = text.trim_start();
+    [
+        "eslint",
+        "prettier",
+        "@ts-",
+        "nolint",
+        "go:",
+        "noqa",
+        "type:",
+        "pylint",
+        "rubocop",
+        "frozen_string_literal",
+        "shellcheck",
+        "region",
+        "endregion",
+        "SAFETY",
+        "Copyright",
+        "SPDX",
+        "istanbul",
+        "c8 ",
+        "biome-ignore",
+        "@flow",
+        "jshint",
+    ]
+    .iter()
+    .any(|d| t.starts_with(d))
+}
+
+/// The text of a one-line comment.
+fn line_comment(line: &str, lang: Lang) -> Option<&str> {
+    let t = line.trim();
+    if hash_comments(lang) || (lang == Lang::Php && t.starts_with('#') && !t.starts_with("#[")) {
+        return t
+            .strip_prefix('#')
+            .filter(|r| !r.starts_with('!'))
+            .map(|r| r.trim_start_matches('#'));
+    }
+    let rest = t.strip_prefix("//")?;
+    if lang == Lang::Rust && rest.starts_with('!') {
+        return None;
+    }
+    Some(rest.trim_start_matches(['/', '!']))
+}
+
+/// A line that may sit between a doc comment and its definition.
+fn is_attribute(line: &str, lang: Lang) -> bool {
+    let t = line.trim();
+    match lang {
+        Lang::Rust | Lang::Php => t.starts_with("#["),
+        Lang::CSharp => t.starts_with('[') && t.ends_with(']'),
+        Lang::Go => t == "type (",
+        Lang::Cpp | Lang::C => t.starts_with("template") || t.starts_with("[["),
+        Lang::Python | Lang::Java | Lang::TypeScript | Lang::Tsx | Lang::JavaScript => {
+            t.starts_with('@')
+        }
+        _ => false,
+    }
+}
+
+/// The comment block that ends right above line index `above`.
+fn comment_above(lines: &[&str], lang: Lang, above: usize) -> String {
+    let mut i = above.min(lines.len());
+    let mut skipped = 0;
+    while i > 0 && skipped < 6 {
+        let t = lines[i - 1].trim();
+        if is_attribute(t, lang) {
+            i -= 1;
+            skipped += 1;
+            continue;
+        }
+        // An attribute spread over several lines.
+        if matches!(lang, Lang::Rust | Lang::Php) && t.ends_with(']') && !t.starts_with("//") {
+            let open = (i.saturating_sub(8)..i)
+                .rev()
+                .find(|&j| lines[j].trim().starts_with("#["));
+            if let Some(j) = open
+                && lines[j..i - 1].iter().all(|l| !l.trim().ends_with(']'))
+            {
+                i = j;
+                skipped += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    while i > 0 && parts.len() < DOC_LINES {
+        let t = lines[i - 1].trim();
+        if let Some(text) = line_comment(t, lang) {
+            if !is_directive(text) {
+                parts.push(text);
+            }
+            i -= 1;
+            continue;
+        }
+        if !hash_comments(lang) && t.ends_with("*/") && parts.is_empty() {
+            let Some(open) = (i.saturating_sub(DOC_LINES * 2)..i)
+                .rev()
+                .find(|&j| lines[j].contains("/*"))
+            else {
+                break;
+            };
+            if !lines[open].trim().starts_with("/*") || lines[open].trim().starts_with("/*!") {
+                break;
+            }
+            let text: Vec<&str> = lines[open..i]
+                .iter()
+                .map(|l| {
+                    l.trim()
+                        .trim_start_matches("/*")
+                        .trim_end_matches("*/")
+                        .trim_start_matches(['*', '!'])
+                })
+                .collect();
+            let joined = text.join(" ");
+            return if is_directive(&joined) {
+                String::new()
+            } else {
+                clean_doc(&joined)
+            };
+        }
+        break;
+    }
+    parts.reverse();
+    clean_doc(&parts.join(" "))
+}
+
+/// A Python string literal opening at line index `at`.
+fn docstring(lines: &[&str], at: usize) -> Option<String> {
+    let first = lines.get(at)?.trim();
+    let first = first.trim_start_matches(['r', 'u', 'R', 'U']);
+    let quote = ["\"\"\"", "'''"].into_iter().find(|q| first.starts_with(q));
+    let Some(quote) = quote else {
+        let q = first.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let inner = first[1..].strip_suffix(q)?;
+        return Some(clean_doc(inner));
+    };
+    let rest = &first[3..];
+    if let Some((text, _)) = rest.split_once(quote) {
+        return Some(clean_doc(text));
+    }
+    let mut text = rest.to_string();
+    for line in lines.iter().skip(at + 1).take(DOC_LINES) {
+        text.push(' ');
+        if let Some((last, _)) = line.split_once(quote) {
+            text.push_str(last);
+            break;
+        }
+        text.push_str(line);
+    }
+    Some(clean_doc(&text))
+}
+
+/// The doc comment of the symbol on lines `start..=end` (from 1).
+pub fn doc_comment(lines: &[&str], lang: Lang, kind: &str, start: usize, end: usize) -> String {
+    let at = start.saturating_sub(1);
+    if at >= lines.len() {
+        return String::new();
+    }
+    if lang == Lang::Python && matches!(kind, "function" | "method" | "class") {
+        let last = end.min(lines.len()).min(at + 20);
+        let head = (at..last).find(|&i| {
+            let code = lines[i].split('#').next().unwrap_or("").trim_end();
+            code.ends_with(':')
+        });
+        if let Some(head) = head {
+            let body = (head + 1..end.min(lines.len()))
+                .find(|&i| !lines[i].trim().is_empty() && !lines[i].trim().starts_with('#'));
+            if let Some(doc) = body.and_then(|i| docstring(lines, i)) {
+                return doc;
+            }
+        }
+    }
+    comment_above(lines, lang, at)
+}
+
+/// What the comment at the top of a file says about the whole file.
+pub fn file_doc(lines: &[&str], lang: Lang) -> String {
+    let mut i = lines
+        .iter()
+        .position(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with("#!") && !(lang == Lang::Python && t.starts_with('#'))
+        })
+        .unwrap_or(lines.len());
+    match lang {
+        Lang::Rust => {
+            let text: Vec<&str> = lines[i..]
+                .iter()
+                .map_while(|l| l.trim().strip_prefix("//!"))
+                .take(DOC_LINES)
+                .collect();
+            clean_doc(&text.join(" "))
+        }
+        Lang::Python => docstring(lines, i).unwrap_or_default(),
+        _ => {
+            let from = i;
+            while i < lines.len() && i - from < DOC_LINES {
+                let t = lines[i].trim();
+                if line_comment(t, lang).is_some() {
+                    i += 1;
+                } else if t.starts_with("/*") && !hash_comments(lang) {
+                    match (i..lines.len().min(from + DOC_LINES)).find(|&j| lines[j].contains("*/"))
+                    {
+                        Some(j) => i = j + 1,
+                        None => break,
+                    }
+                } else {
+                    break;
+                }
+            }
+            // Only a block set apart from the code below is about the file.
+            let apart = lines.get(i).is_some_and(|l| {
+                let t = l.trim();
+                t.is_empty() || t.starts_with("package ")
+            });
+            if i == from || !apart {
+                return String::new();
+            }
+            let text = lines[from..i].join(" ").to_ascii_lowercase();
+            if text.contains("copyright") || text.contains("license") || text.contains("spdx") {
+                return String::new();
+            }
+            comment_above(lines, lang, i)
+        }
     }
 }

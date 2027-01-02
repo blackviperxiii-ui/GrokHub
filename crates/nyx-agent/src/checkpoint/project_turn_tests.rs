@@ -128,6 +128,8 @@ pub(crate) struct Turn {
     pub(crate) reply: String,
     pub(crate) findings: usize,
     pub(crate) stop: String,
+    /// Everything the first model call was sent.
+    pub(crate) context: String,
 }
 
 impl Turn {
@@ -236,6 +238,7 @@ impl Chat {
             reply: String::new(),
             findings: 0,
             stop: String::new(),
+            context: String::new(),
         };
         self.engine
             .prompt(ask, None, &mut |ev| match ev {
@@ -249,6 +252,13 @@ impl Chat {
             .unwrap();
         let seen = self.script.seen.lock().unwrap();
         turn.calls = seen.len();
+        if let Some(first) = seen.first() {
+            turn.context = first
+                .iter()
+                .map(crate::compact::message_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         if let Some(last) = seen.last() {
             let from = seen[0].len().saturating_sub(1).min(last.len());
             for item in &last[from..] {

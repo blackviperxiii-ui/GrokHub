@@ -85,6 +85,9 @@ pub struct Thresholds {
     pub tool_reliability: u8,
     /// Scores this close are a tie, which the faster model wins.
     pub tie_points: u8,
+    /// Extreme work skips local models when the best one misses `extreme`
+    /// by more than this. The default draws the line at `standard`.
+    pub beyond_gap: u8,
 }
 
 impl Default for Thresholds {
@@ -96,6 +99,7 @@ impl Default for Thresholds {
             extreme: 85,
             tool_reliability: 75,
             tie_points: 3,
+            beyond_gap: 25,
         }
     }
 }

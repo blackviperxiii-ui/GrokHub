@@ -5,6 +5,8 @@ use std::path::Path;
 
 use rusqlite::{params, Connection};
 
+use super::extract::{ExtractedEdge, ExtractedFile, ExtractedSymbol};
+
 #[derive(Clone)]
 struct Sym {
     id: i64,
@@ -50,7 +52,17 @@ fn edge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Edge> {
     })
 }
 
+#[cfg(test)]
 pub fn resolve_all(conn: &Connection) -> Result<(), String> {
+    resolve_all_until(conn, &|| false).map(|_| ())
+}
+
+/// How many edge updates one transaction of a full resolution writes.
+const UPDATE_BATCH: usize = 20_000;
+
+/// Resolve every edge, writing in batches. `false` when `stop` ended it
+/// early; running it again finishes the rest.
+pub fn resolve_all_until(conn: &Connection, stop: &dyn Fn() -> bool) -> Result<bool, String> {
     let mut stmt = conn.prepare(EDGE_SELECT).map_err(err)?;
     let edges = stmt
         .query_map([], edge_row)
@@ -60,7 +72,55 @@ pub fn resolve_all(conn: &Connection) -> Result<(), String> {
     drop(stmt);
     let imports = load_imports(conn)?;
     let symbols = load_symbols(conn)?;
-    resolve_edges(conn, edges, symbols, &imports)
+    let updates = plan(conn, &edges, &symbols, &imports)?;
+    drop(edges);
+    let mut update = conn
+        .prepare("UPDATE edges SET dst_symbol = ?1, soft = ?2 WHERE id = ?3")
+        .map_err(err)?;
+    for batch in updates.chunks(UPDATE_BATCH) {
+        if stop() {
+            return Ok(false);
+        }
+        // Inside a caller's transaction the batch joins it.
+        let tx = if conn.is_autocommit() {
+            Some(conn.unchecked_transaction().map_err(err)?)
+        } else {
+            None
+        };
+        for (id, target, soft) in batch {
+            update
+                .execute(params![target, i64::from(*soft), id])
+                .map_err(err)?;
+        }
+        if let Some(tx) = tx {
+            tx.commit().map_err(err)?;
+        }
+    }
+    Ok(!stop())
+}
+
+/// Resolve the edges into and out of the symbols called `name`, and out of
+/// the symbols that call them, so one question has an answer while the
+/// rest of the graph waits for [`resolve_all_until`].
+pub fn resolve_around(conn: &Connection, name: &str) -> Result<(), String> {
+    let mut changes = Changes::default();
+    changes.names.insert(name.to_string());
+    let mut stmt = conn
+        .prepare(
+            "SELECT file_id FROM (SELECT DISTINCT file_id FROM symbols WHERE name = ?1 LIMIT 20)
+             UNION SELECT src_file FROM (SELECT DISTINCT src_file FROM edges
+               WHERE dst_name = ?1 AND kind = 'calls' LIMIT 20)",
+        )
+        .map_err(err)?;
+    for file in stmt
+        .query_map([name], |r| r.get::<_, i64>(0))
+        .map_err(err)?
+    {
+        changes.files.insert(file.map_err(err)?);
+    }
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    resolve_changed(&tx, &changes)?;
+    tx.commit().map_err(err)
 }
 
 /// Re-resolve outgoing edges of changed files and incoming edges that may
@@ -192,18 +252,40 @@ fn tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
+type Target = Option<(i64, bool)>;
+
 fn resolve_edges(
     conn: &Connection,
     edges: Vec<Edge>,
     symbols: Vec<Sym>,
     imports: &HashMap<i64, Vec<ImportBind>>,
 ) -> Result<(), String> {
-    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut by_file_name: HashMap<(i64, String), Vec<usize>> = HashMap::new();
+    let mut update = conn
+        .prepare("UPDATE edges SET dst_symbol = ?1, soft = ?2 WHERE id = ?3")
+        .map_err(err)?;
+    for (id, target, soft) in plan(conn, &edges, &symbols, imports)? {
+        update
+            .execute(params![target, i64::from(soft), id])
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
+/// The edges whose target changes: edge id, new target, soft match.
+type Update = (i64, Option<i64>, bool);
+
+fn plan(
+    conn: &Connection,
+    edges: &[Edge],
+    symbols: &[Sym],
+    imports: &HashMap<i64, Vec<ImportBind>>,
+) -> Result<Vec<Update>, String> {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_file_name: HashMap<(i64, &str), Vec<usize>> = HashMap::new();
     for (i, s) in symbols.iter().enumerate() {
-        by_name.entry(s.name.clone()).or_default().push(i);
+        by_name.entry(&s.name).or_default().push(i);
         by_file_name
-            .entry((s.file_id, s.name.clone()))
+            .entry((s.file_id, &s.name))
             .or_default()
             .push(i);
     }
@@ -213,14 +295,23 @@ fn resolve_edges(
     } else {
         HashMap::new()
     };
-    let mut update = conn
-        .prepare("UPDATE edges SET dst_symbol = ?1, soft = ?2 WHERE id = ?3")
-        .map_err(err)?;
+    let mut resolver = Resolver {
+        symbols,
+        by_name,
+        by_file_name,
+        files,
+        imports,
+        mapped: HashMap::new(),
+        shared: HashMap::new(),
+    };
+    let mut memo: HashMap<(i64, &str, &str), Target> = HashMap::new();
+    let mut updates = Vec::new();
 
     for e in edges {
         if e.kind == "contains" {
-            let child = by_file_name
-                .get(&(e.src_file, e.dst_name.clone()))
+            let child = resolver
+                .by_file_name
+                .get(&(e.src_file, e.dst_name.as_str()))
                 .and_then(|idxs| {
                     idxs.iter()
                         .map(|&i| &symbols[i])
@@ -229,30 +320,28 @@ fn resolve_edges(
             if let Some(child) = child
                 && (e.dst_symbol != Some(child.id) || e.soft)
             {
-                update.execute(params![child.id, 0i64, e.id]).map_err(err)?;
+                updates.push((e.id, Some(child.id), false));
             }
             continue;
         }
-        let (target, soft) = match pick(
-            &e.dst_name,
-            &e.kind,
-            e.src_file,
-            &symbols,
-            &by_name,
-            &by_file_name,
-            &files,
-            imports,
-        ) {
+        let key = (e.src_file, e.dst_name.as_str(), e.kind.as_str());
+        let found = match memo.get(&key) {
+            Some(found) => *found,
+            None => {
+                let found = resolver.pick(&e.dst_name, &e.kind, e.src_file);
+                memo.insert(key, found);
+                found
+            }
+        };
+        let (target, soft) = match found {
             Some((id, soft)) => (Some(id), soft),
             None => (None, false),
         };
         if target != e.dst_symbol || soft != e.soft {
-            update
-                .execute(params![target, i64::from(soft), e.id])
-                .map_err(err)?;
+            updates.push((e.id, target, soft));
         }
     }
-    Ok(())
+    Ok(updates)
 }
 
 fn err(e: rusqlite::Error) -> String {
@@ -264,14 +353,20 @@ struct Files {
     by_id: HashMap<i64, String>,
     exact: HashMap<String, i64>,
     suffixes: HashMap<String, i64>,
+    /// File id -> a number shared by the files in the same folder.
+    dirs: HashMap<i64, usize>,
 }
 
 impl Files {
     fn new(by_id: HashMap<i64, String>) -> Self {
         let mut exact = HashMap::new();
         let mut suffixes: HashMap<String, i64> = HashMap::new();
+        let mut dirs = HashMap::new();
+        let mut dir_ids: HashMap<&str, usize> = HashMap::new();
         for (&id, path) in &by_id {
             exact.insert(path.clone(), id);
+            let next = dir_ids.len();
+            dirs.insert(id, *dir_ids.entry(parent_dir(path)).or_insert(next));
             for (idx, _) in path.match_indices('/') {
                 let suffix = &path[idx + 1..];
                 match suffixes.get(suffix) {
@@ -291,6 +386,7 @@ impl Files {
             by_id,
             exact,
             suffixes,
+            dirs,
         }
     }
 
@@ -303,105 +399,186 @@ fn parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pick(
-    dst_name: &str,
-    kind: &str,
-    src_file: i64,
-    symbols: &[Sym],
-    by_name: &HashMap<String, Vec<usize>>,
-    by_file_name: &HashMap<(i64, String), Vec<usize>>,
-    files: &Files,
-    imports: &HashMap<i64, Vec<ImportBind>>,
-) -> Option<(i64, bool)> {
-    if let Some(idxs) = by_file_name.get(&(src_file, dst_name.to_string()))
-        && let Some(id) = best_kind(idxs, symbols, kind)
-    {
-        return Some((id, false));
-    }
-    if let Some(imps) = imports.get(&src_file) {
-        for (local, orig, path) in imps {
-            if local == dst_name
-                && let Some(file_id) = map_import(src_file, path, files)
-                && let Some(idxs) = by_file_name.get(&(file_id, orig.to_string()))
-                && let Some(id) = best_kind(idxs, symbols, kind)
-            {
-                return Some((id, false));
+/// How many symbols of one name there are, and which fit an edge kind.
+#[derive(Default, Clone, Copy)]
+struct Tally {
+    all: usize,
+    first: i64,
+    fitted: usize,
+    first_fitted: i64,
+}
+
+impl Tally {
+    fn add(&mut self, sym: &Sym, kind: &str) {
+        if self.all == 0 {
+            self.first = sym.id;
+        }
+        self.all += 1;
+        if kind_fits(&sym.kind, kind) {
+            if self.fitted == 0 {
+                self.first_fitted = sym.id;
             }
-            // Imported name may differ from the defining file's symbol when
-            // the import names the module; still try unique name in that file.
-            if local == dst_name
-                && let Some(file_id) = map_import(src_file, path, files)
-                && let Some(idxs) = by_name.get(orig)
-            {
-                let in_file: Vec<usize> = idxs
-                    .iter()
-                    .copied()
-                    .filter(|&i| symbols[i].file_id == file_id)
-                    .collect();
-                if let Some(id) = best_kind(&in_file, symbols, kind) {
+            self.fitted += 1;
+        }
+    }
+
+    fn only(&self) -> Option<i64> {
+        if self.all == 1 {
+            Some(self.first)
+        } else if self.fitted == 1 {
+            Some(self.first_fitted)
+        } else {
+            None
+        }
+    }
+}
+
+/// A name several symbols share, tallied once per edge kind.
+enum Shared {
+    One(i64),
+    ByDir(HashMap<usize, Tally>),
+}
+
+struct Resolver<'a> {
+    symbols: &'a [Sym],
+    by_name: HashMap<&'a str, Vec<usize>>,
+    by_file_name: HashMap<(i64, &'a str), Vec<usize>>,
+    files: Files,
+    imports: &'a HashMap<i64, Vec<ImportBind>>,
+    /// (importing file, import path) -> the file it names.
+    mapped: HashMap<(i64, &'a str), Option<i64>>,
+    shared: HashMap<(&'a str, u8), Shared>,
+}
+
+impl<'a> Resolver<'a> {
+    fn pick(&mut self, dst_name: &str, kind: &str, src_file: i64) -> Target {
+        let symbols = self.symbols;
+        if let Some(idxs) = self.by_file_name.get(&(src_file, dst_name))
+            && let Some(id) = best_kind(idxs, symbols, kind)
+        {
+            return Some((id, false));
+        }
+        let imports = self.imports;
+        if let Some(imps) = imports.get(&src_file) {
+            for (local, orig, path) in imps {
+                if local != dst_name {
+                    continue;
+                }
+                let files = &self.files;
+                let mapped = *self
+                    .mapped
+                    .entry((src_file, path))
+                    .or_insert_with(|| map_import(src_file, path, files));
+                if let Some(file_id) = mapped
+                    && let Some(idxs) = self.by_file_name.get(&(file_id, orig.as_str()))
+                    && let Some(id) = best_kind(idxs, symbols, kind)
+                {
                     return Some((id, false));
                 }
             }
         }
-    }
-    // Generic references need a local definition or an explicit import.
-    // Calls and type relationships may still use a unique workspace match
-    // or a same-directory soft match when multiple files define the name.
-    if kind == "references" {
-        return None;
-    }
-    if let Some(idxs) = by_name.get(dst_name) {
+        // Generic references need a local definition or an explicit import.
+        // Calls and type relationships may still use a unique workspace match
+        // or a same-directory soft match when multiple files define the name.
+        if kind == "references" {
+            return None;
+        }
+        let (&name, idxs) = self.by_name.get_key_value(dst_name)?;
         if idxs.len() == 1 {
             return Some((symbols[idxs[0]].id, false));
         }
-        let fitted: Vec<usize> = idxs
-            .iter()
-            .copied()
-            .filter(|&i| kind_fits(&symbols[i].kind, kind))
-            .collect();
-        if fitted.len() == 1 {
-            return Some((symbols[fitted[0]].id, false));
-        }
-        if let Some(src_path) = files.get(&src_file) {
-            let src_dir = parent_dir(src_path);
-            let same_dir: Vec<usize> = idxs
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    files
-                        .get(&symbols[i].file_id)
-                        .is_some_and(|p| parent_dir(p) == src_dir)
-                })
-                .collect();
-            if same_dir.len() == 1 {
-                return Some((symbols[same_dir[0]].id, true));
+        let class = match kind {
+            "calls" => 0,
+            "extends" => 1,
+            _ => 2,
+        };
+        let files = &self.files;
+        let shared = self.shared.entry((name, class)).or_insert_with(|| {
+            let mut tally = Tally::default();
+            for &i in idxs {
+                tally.add(&symbols[i], kind);
             }
-            let same_dir_fitted: Vec<usize> = same_dir
-                .into_iter()
-                .filter(|&i| kind_fits(&symbols[i].kind, kind))
-                .collect();
-            if same_dir_fitted.len() == 1 {
-                return Some((symbols[same_dir_fitted[0]].id, true));
+            if tally.fitted == 1 {
+                return Shared::One(tally.first_fitted);
+            }
+            let mut by_dir: HashMap<usize, Tally> = HashMap::new();
+            for &i in idxs {
+                if let Some(&dir) = files.dirs.get(&symbols[i].file_id) {
+                    by_dir.entry(dir).or_default().add(&symbols[i], kind);
+                }
+            }
+            by_dir.retain(|_, t| t.only().is_some());
+            Shared::ByDir(by_dir)
+        });
+        match shared {
+            Shared::One(id) => Some((*id, false)),
+            Shared::ByDir(by_dir) => {
+                let dir = files.dirs.get(&src_file)?;
+                by_dir.get(dir)?.only().map(|id| (id, true))
             }
         }
     }
-    None
 }
 
 fn best_kind(idxs: &[usize], symbols: &[Sym], kind: &str) -> Option<i64> {
-    if idxs.is_empty() {
-        return None;
-    }
-    let fitted: Vec<usize> = idxs
+    let first = *idxs.first()?;
+    let best = idxs
         .iter()
         .copied()
-        .filter(|&i| kind_fits(&symbols[i].kind, kind))
-        .collect();
-    if let Some(&i) = fitted.first() {
-        return Some(symbols[i].id);
+        .find(|&i| kind_fits(&symbols[i].kind, kind))
+        .unwrap_or(first);
+    Some(symbols[best].id)
+}
+
+/// What a file's own symbols settle about its edges before the rest of
+/// the graph is known.
+pub struct Local<'a> {
+    by_name: HashMap<&'a str, Vec<usize>>,
+    imported: HashSet<&'a str>,
+    symbols: &'a [ExtractedSymbol],
+}
+
+impl<'a> Local<'a> {
+    pub fn new(file: &'a ExtractedFile) -> Self {
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, s) in file.symbols.iter().enumerate() {
+            by_name.entry(&s.name).or_default().push(i);
+        }
+        let imported = file
+            .edges
+            .iter()
+            .filter(|e| e.kind == "imports")
+            .map(|e| e.dst_name.as_str())
+            .collect();
+        Self {
+            by_name,
+            imported,
+            symbols: &file.symbols,
+        }
     }
-    Some(symbols[idxs[0]].id)
+
+    /// A reference to a name the file neither defines nor imports can
+    /// never resolve, whatever else the workspace holds.
+    pub fn keeps(&self, edge: &ExtractedEdge) -> bool {
+        edge.kind != "references"
+            || self.by_name.contains_key(edge.dst_name.as_str())
+            || self.imported.contains(edge.dst_name.as_str())
+    }
+
+    /// The symbol in the same file that resolution picks for `edge`.
+    pub fn target(&self, edge: &ExtractedEdge) -> Option<usize> {
+        let idxs = self.by_name.get(edge.dst_name.as_str())?;
+        if edge.kind == "contains" {
+            return idxs
+                .iter()
+                .copied()
+                .find(|&i| self.symbols[i].parent == edge.src_symbol);
+        }
+        idxs.iter()
+            .copied()
+            .find(|&i| kind_fits(&self.symbols[i].kind, edge.kind))
+            .or(idxs.first().copied())
+    }
 }
 
 fn kind_fits(sym_kind: &str, edge_kind: &str) -> bool {
@@ -500,51 +677,62 @@ fn normalize_rel(path: &str) -> String {
     parts.join("/")
 }
 
+const PATH_ENDS: &[&str] = &[
+    "",
+    ".rs",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".py",
+    ".go",
+    ".java",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".cs",
+    ".rb",
+    ".php",
+    ".sh",
+    "/mod.rs",
+    "/index.ts",
+    "/index.tsx",
+    "/index.js",
+    "/__init__.py",
+];
+
 fn find_path(norm: &str, files: &Files) -> Option<i64> {
     let stem = norm.trim_end_matches('/').trim_start_matches("./");
-    let candidates = [
-        stem.to_string(),
-        format!("{stem}.rs"),
-        format!("{stem}.ts"),
-        format!("{stem}.tsx"),
-        format!("{stem}.js"),
-        format!("{stem}.jsx"),
-        format!("{stem}.py"),
-        format!("{stem}.go"),
-        format!("{stem}.java"),
-        format!("{stem}.c"),
-        format!("{stem}.h"),
-        format!("{stem}.cpp"),
-        format!("{stem}.hpp"),
-        format!("{stem}.cs"),
-        format!("{stem}.rb"),
-        format!("{stem}.php"),
-        format!("{stem}.sh"),
-        format!("{stem}/mod.rs"),
-        format!("{stem}/index.ts"),
-        format!("{stem}/index.tsx"),
-        format!("{stem}/index.js"),
-        format!("{stem}/__init__.py"),
-        format!("src/{stem}.rs"),
-        format!("src/{stem}/mod.rs"),
-    ];
-    let exact = candidates
-        .iter()
-        .filter_map(|c| files.exact.get(c).copied())
+    let mut exact = Vec::new();
+    let mut suffixed = Vec::new();
+    let mut candidate = String::with_capacity(stem.len() + 16);
+    let mut look = |start: &str, end: &str| {
+        candidate.clear();
+        candidate.push_str(start);
+        candidate.push_str(stem);
+        candidate.push_str(end);
+        exact.extend(files.exact.get(candidate.as_str()).copied());
+        suffixed.extend(files.suffixes.get(candidate.as_str()).copied());
+    };
+    for end in PATH_ENDS {
+        look("", end);
+    }
+    look("src/", ".rs");
+    look("src/", "/mod.rs");
+    let exact = exact
+        .into_iter()
         .min_by(|&a, &b| files.by_id[&a].cmp(&files.by_id[&b]).then(a.cmp(&b)));
     if exact.is_some() {
         return exact;
     }
-    candidates
-        .iter()
-        .filter_map(|c| files.suffixes.get(c).copied())
-        .min_by(|&a, &b| {
-            let (pa, pb) = (&files.by_id[&a], &files.by_id[&b]);
-            pa.len()
-                .cmp(&pb.len())
-                .then_with(|| pa.cmp(pb))
-                .then(a.cmp(&b))
-        })
+    suffixed.into_iter().min_by(|&a, &b| {
+        let (pa, pb) = (&files.by_id[&a], &files.by_id[&b]);
+        pa.len()
+            .cmp(&pb.len())
+            .then_with(|| pa.cmp(pb))
+            .then(a.cmp(&b))
+    })
 }
 
 fn find_mod(rest: &str, files: &Files) -> Option<i64> {

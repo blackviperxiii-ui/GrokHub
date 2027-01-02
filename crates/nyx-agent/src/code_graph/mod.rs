@@ -2,16 +2,27 @@
 //!
 //! `code_explore` (and tests) call [`explore`]. The DB lives under the config
 //! dir, never inside the workspace. `repo_map` stays the in-memory ranked map.
+//!
+//! Indexing runs on a background thread ([`warm_up`] starts it early). A
+//! query that can't wait for all of it answers from what is indexed.
 
+mod background;
 pub(crate) mod extract;
 mod query;
 mod resolve;
 pub(crate) mod sampling;
 mod schema;
+mod search;
 mod sync;
+mod walk;
 
 use std::path::{Path, PathBuf};
 
+pub use background::{cancel_indexing, is_indexing, warm_up};
+#[cfg(test)]
+pub(crate) use background::{
+    hold as hold_index, release as release_index, wait_held as wait_index_held,
+};
 pub use extract::PARSE_COUNT;
 pub use query::{ExploreMode, ExploreRequest};
 pub use sync::{mark_dirty, SyncStats};
@@ -21,6 +32,16 @@ pub fn explore(
     workspace: &Path,
     config_dir: &Path,
     req: &ExploreRequest,
+) -> Result<String, String> {
+    explore_until(workspace, config_dir, req, &|| false)
+}
+
+/// [`explore`] that stops waiting when `stop` says so. Indexing goes on.
+pub fn explore_until(
+    workspace: &Path,
+    config_dir: &Path,
+    req: &ExploreRequest,
+    stop: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let path = req.path.as_deref().map(str::trim).filter(|p| !p.is_empty());
     let query = req.query.trim();
@@ -45,8 +66,14 @@ pub fn explore(
     {
         focus.push(query.to_string());
     }
-    let (conn, stats) = sync::sync_focused(&root, config_dir, &focus, sync::DEFAULT_LIMIT)?;
-    query::render(&conn, &root, req, &stats)
+    background::answer(
+        &root,
+        config_dir,
+        req,
+        &focus,
+        background::budget(&root, config_dir),
+        stop,
+    )
 }
 
 /// Absolute path of the SQLite cache for `workspace` under `config_dir`.
@@ -58,5 +85,9 @@ pub fn db_path(workspace: &Path, config_dir: &Path) -> PathBuf {
     config_dir.join("code_graph").join(format!("{key}.sqlite"))
 }
 
+#[cfg(test)]
+mod background_tests;
+#[cfg(test)]
+mod search_tests;
 #[cfg(test)]
 mod tests;

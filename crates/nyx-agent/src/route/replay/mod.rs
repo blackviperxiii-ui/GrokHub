@@ -7,6 +7,7 @@
 //! success guard: run `--suite coding --out <dir>/coding.md` and
 //! `--suite do-anything --out <dir>/do-anything.md`. The baseline lives in
 //! `tests/fixtures/route_replay/task_success.json`.
+//! `route_replay_shadow` runs the local-first policy over the same fixtures.
 //! `NYX_ROUTE_REPLAY_BLESS=1` rewrites the no-local golden file.
 //!
 //! A `doc=<tokens>` turn carries its document the way an attached file
@@ -16,6 +17,7 @@
 
 mod report;
 mod sessions;
+mod shadow;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -26,12 +28,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use nyx_core::attach::{attach_send_line, AttachKind};
 use nyx_core::hardware_tier::{self, MicroBench};
+use nyx_core::local_facts::routing;
 use nyx_core::local_governor::Level as GovLevel;
 use nyx_core::local_picker::CpuSimd;
 use nyx_core::local_profile::{
     Backend, CpuInfo, DiskKind, Gpu, GpuVendor, LocalProfile, PowerInfo, Thermal,
 };
 use nyx_core::local_setup::{Hardware, LocalModel};
+use nyx_core::local_skills::record;
 use nyx_core::model_registry::profile::{read_profiles, write_profile};
 use nyx_core::model_registry::store::{load_registry, save_registry};
 use nyx_core::model_registry::{Listing, ModelMeta, SourceKind};
@@ -85,16 +89,10 @@ fn id_of(file: &Path) -> &'static str {
     local_swap::catalog_for(file).expect("catalog file").id
 }
 
+/// The skill the capability record gives `m` in `domain`.
 fn skill(m: &LocalModel, domain: Domain) -> u8 {
-    let s = nyx_core::local_skills::resolved(m);
-    match domain {
-        Domain::Chat => s.chat,
-        Domain::Writing => s.write,
-        Domain::Agentic => s.quality,
-        Domain::Code => s.code,
-        Domain::Reasoning => s.reason,
-        Domain::LongContext => s.long,
-    }
+    let domain = routing::Domain::ALL[domain as usize];
+    record::for_catalog(m, None, record::Memory::Gpu).skill(domain)
 }
 
 /// What the stand-in servers saw and should do in the current step.

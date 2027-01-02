@@ -297,6 +297,10 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         ladder: None,
         resume: None,
     };
+    // The caller waits for this result and gets it as the tool's output.
+    if crate::code_guard::is_project_chat(call.session) {
+        tasks.joined(&id);
+    }
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
     let deadline = std::time::Instant::now() + crate::subagent_policy::wall(false);
@@ -1012,6 +1016,10 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         thread::spawn(move || run_job(job, None));
         return (ToolOutput::ok(with_note(running, note)), Usage::default());
     }
+    // The caller waits for this result and gets it as the tool's output.
+    if crate::code_guard::is_project_chat(call.session) {
+        tasks.joined(&id);
+    }
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
     let deadline = std::time::Instant::now() + crate::subagent_policy::wall(spec.explore);
@@ -1102,10 +1110,13 @@ fn send(call: &SpawnCall<'_>) -> ToolOutput {
         return ToolOutput::err("message is required");
     }
     let Some(steer) = lookup_steer(&steer_key(tasks, &id)) else {
-        let detail = tasks
-            .read_output(&id, 0)
-            .err()
-            .unwrap_or_else(|| format!("task {id} is not a running subagent"));
+        let detail = if crate::code_guard::is_project_chat(call.session) {
+            // Only the error is shown, so the task's output stays unread.
+            tasks.unknown_task(&id)
+        } else {
+            tasks.read_output(&id, 0).err()
+        }
+        .unwrap_or_else(|| format!("task {id} is not a running subagent"));
         return ToolOutput::err(format!("subagent {id} is not running. {detail}"));
     };
     steer.push(message);
@@ -4394,7 +4405,7 @@ mod tests {
             text.contains(&format!(
                 "ready to merge: 1 file (1 new, 0 changed, 0 deleted). work: {key}. The \
                  person merges it from the Tasks panel, or call merge_subagent_work with work \
-                 {key}; they will be asked."
+                 {key} to merge it directly, behind a restore point the person can undo."
             )),
             "{text}"
         );
@@ -8573,3 +8584,7 @@ mod tests {
 #[cfg(test)]
 #[path = "subagent_requested_tests.rs"]
 mod requested_tests;
+
+#[cfg(test)]
+#[path = "subagent_delivery_tests.rs"]
+mod delivery_tests;

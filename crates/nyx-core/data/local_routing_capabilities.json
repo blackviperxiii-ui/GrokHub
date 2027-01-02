@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "thresholds": {"light": 40, "standard": 60, "heavy": 75, "extreme": 85, "tool_reliability": 75, "tie_points": 3},
+  "thresholds": {"light": 40, "standard": 60, "heavy": 75, "extreme": 85, "tool_reliability": 75, "tie_points": 3, "beyond_gap": 25},
   "profiles": {
     "qwen3-coder-next": {
       "family": "qwen3-coder",

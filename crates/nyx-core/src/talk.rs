@@ -70,6 +70,20 @@ pub enum TalkStyle {
     Draft,
     /// Hanging out: the personality sets the length, and there is no cap.
     Natural,
+    /// Project chat: a review of code.
+    CodeReview,
+    /// Project chat: finding out how code works or why it fails.
+    CodeInvestigate,
+    /// Project chat: a plan, with no code changed yet.
+    CodePlan,
+    /// Project chat: documentation.
+    CodeDocs,
+    /// Project chat: a commit or other git bookkeeping.
+    CodeCommit,
+    /// Project chat: web research, with no findings card owed.
+    CodeResearch,
+    /// Project chat: a fix that ends on evidence, with no findings card owed.
+    CodeFix,
 }
 
 impl TalkStyle {
@@ -98,7 +112,7 @@ impl TalkStyle {
 
     /// Whether a run in this style posts progress notes between phases.
     pub fn progress_notes(self) -> bool {
-        matches!(self, Self::Progress | Self::Findings)
+        matches!(self, Self::Progress | Self::Findings | Self::CodeFix)
     }
 
     /// The reply-length cap in words; a draft has none.
@@ -108,9 +122,15 @@ impl TalkStyle {
             Self::Concise => Some(CONCISE_REPLY_WORDS),
             Self::Progress => Some(WRAP_UP_WORDS),
             Self::Findings => Some(AFTER_CARD_WORDS),
-            Self::Summary => Some(SUMMARY_WORDS),
+            Self::Summary | Self::CodeResearch => Some(SUMMARY_WORDS),
+            Self::CodeCommit | Self::CodeFix => Some(WRAP_UP_WORDS),
             Self::Quiet => Some(QUIET_WORDS),
-            Self::Draft | Self::Natural => None,
+            Self::Draft
+            | Self::Natural
+            | Self::CodeReview
+            | Self::CodeInvestigate
+            | Self::CodePlan
+            | Self::CodeDocs => None,
         }
     }
 
@@ -124,6 +144,13 @@ impl TalkStyle {
             Self::Summary => ("summary with links", "under"),
             Self::Quiet => ("quiet", "under"),
             Self::Draft => ("draft", ""),
+            Self::CodeReview => ("code review", ""),
+            Self::CodeInvestigate => ("code investigation", ""),
+            Self::CodePlan => ("code plan", ""),
+            Self::CodeDocs => ("documentation", ""),
+            Self::CodeCommit => ("commit", "under"),
+            Self::CodeResearch => ("summary with links", "under"),
+            Self::CodeFix => ("code fix", "wrap-up under"),
             Self::Natural => return "natural, personality sets length".into(),
         };
         match self.reply_cap_words() {
@@ -167,6 +194,19 @@ impl TalkStyle {
             ),
             Self::Quiet => format!(
                 "background work. Say only what the person needs, under {QUIET_WORDS} words; leave suggestions as one-tap cards."
+            ),
+            Self::CodeReview => "a code review. Read the change and the code around it. List real problems, worst first, each with its file and line, what goes wrong and a suggested fix. Say plainly when you found none. Leave the code as it is unless asked to change it.".into(),
+            Self::CodeInvestigate => "a code investigation. Look through the code, and run checks when that answers the question. Give the answer first, then the files, functions and results that support it. Leave the code as it is unless asked to change it.".into(),
+            Self::CodePlan => "a plan for code. Read enough of the code to ground it, then give ordered steps that name the files to touch, the main risks and how to check the result. Leave the code as it is until asked to carry the plan out.".into(),
+            Self::CodeDocs => "documentation. Read the code the text describes, write it in the project's existing voice and format, then re-read what you wrote. End with a short note on what changed.".into(),
+            Self::CodeCommit => format!(
+                "a commit. Look at the working tree, do the git step asked for, and reply with the result, such as the commit hash or branch, under {WRAP_UP_WORDS} words."
+            ),
+            Self::CodeResearch => format!(
+                "research. End with a summary under {SUMMARY_WORDS} words and the links you used."
+            ),
+            Self::CodeFix => format!(
+                "a code fix. Find the cause, fix it and run the checks that cover it. End with what was wrong, what changed and how it was checked, under {WRAP_UP_WORDS} words."
             ),
             Self::Draft => "creative. Deliver the draft itself, then at most one line about it.".into(),
             Self::Natural => {
@@ -535,5 +575,34 @@ mod tests {
                 TalkStyle::Short.block()
             )
         );
+    }
+
+    #[test]
+    fn project_styles_ask_for_no_findings_card() {
+        assert_eq!(TalkStyle::CodeReview.label(), "code review, no length cap");
+        assert_eq!(
+            TalkStyle::CodeFix.label(),
+            "code fix, wrap-up under 120 words"
+        );
+        assert_eq!(
+            TalkStyle::CodeResearch.label(),
+            "summary with links, under 200 words"
+        );
+        assert!(TalkStyle::CodeFix.progress_notes());
+        for style in [
+            TalkStyle::CodeReview,
+            TalkStyle::CodeInvestigate,
+            TalkStyle::CodePlan,
+            TalkStyle::CodeDocs,
+            TalkStyle::CodeCommit,
+            TalkStyle::CodeResearch,
+            TalkStyle::CodeFix,
+        ] {
+            let block = style.block();
+            assert!(!block.contains("report_findings"), "{block}");
+            if let Some(cap) = style.reply_cap_words() {
+                assert!(block.contains(&format!("under {cap} words")), "{block}");
+            }
+        }
     }
 }
