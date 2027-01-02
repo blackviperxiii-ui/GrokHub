@@ -90,6 +90,7 @@ mod prompt;
 pub mod providers;
 mod reflect_pass;
 pub mod repair;
+mod repo_agents;
 pub mod repo_map;
 mod repo_rules;
 pub mod research;

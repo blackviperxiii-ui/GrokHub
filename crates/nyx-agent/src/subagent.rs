@@ -144,7 +144,11 @@ pub fn spawn_schema() -> Value {
                 "run_in_background": {"type": "boolean"},
                 "isolation": {"type": "string"},
                 "redo": {"type": "string"},
-                "work_order": crate::work_order::schema()
+                "work_order": if crate::tools::registry::bound_chat_only() {
+                    crate::work_order::schema()
+                } else {
+                    crate::work_order::code_schema()
+                }
             },
             "additionalProperties": false
         }
@@ -296,6 +300,7 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         order: None,
         ladder: None,
         resume: None,
+        extra: Extra::default(),
     };
     // The caller waits for this result and gets it as the tool's output.
     if crate::code_guard::is_project_chat(call.session) {
@@ -535,6 +540,7 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
         order: None,
         ladder: None,
         resume: None,
+        extra: Extra::default(),
     };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
@@ -639,6 +645,30 @@ struct Spec {
     redo: Option<String>,
     /// A typed brief. `prompt` is then its rendered text.
     order: Option<crate::work_order::WorkOrder>,
+    /// What the harness filled in for `order`.
+    filled: Option<crate::work_order::Filled>,
+    /// The repository's own agent this helper runs as.
+    agent: Option<crate::repo_agents::RepoAgent>,
+    /// The tasks this helper waits for.
+    depends_on: Vec<String>,
+}
+
+/// What a project chat adds to a helper's job.
+#[derive(Default)]
+struct Extra {
+    /// Helpers after this one may wait on how it ends.
+    tracked: bool,
+    filled: Option<crate::work_order::Filled>,
+    /// The files changed over every try, and the order with the checks that
+    /// ran on the last one.
+    changed: Mutex<Vec<String>>,
+    used: Mutex<Option<crate::work_order::WorkOrder>>,
+    after: crate::ledger::After,
+    /// Whether those tasks were still open when it was asked for.
+    waits: bool,
+    /// The description of a worktree helper whose tree opens after the wait.
+    later_tree: Option<String>,
+    tools: Vec<String>,
 }
 
 fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
@@ -660,7 +690,8 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             Usage::default(),
         );
     };
-    let spec = match parse_spec(call.workspace, call.arguments) {
+    let project = crate::code_guard::is_project_chat(call.session);
+    let spec = match parse_spec_in(call.workspace, call.arguments, project) {
         Ok(spec) => spec,
         Err(err) => return (ToolOutput::err(err), Usage::default()),
     };
@@ -690,15 +721,12 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             );
         }
     }
-    // In an orchestrated chat (boundary routing on) or a Chat with a project
-    // attached, a general helper needs a typed work order. With routing on it
-    // runs on the cheap lane.
+    // In an orchestrated chat (boundary routing on) a general helper needs a
+    // typed work order and runs on the cheap lane. A Chat with a project
+    // attached fills one in from a plain prompt.
     let general = !spec.explore && !spec.worktree && spec.persona.trim().is_empty();
     let orchestrated = crate::route::boundary::enabled(&crate::perm::app_config_dir());
-    if general
-        && spec.order.is_none()
-        && (orchestrated || crate::code_guard::is_project_chat(call.session))
-    {
+    if general && spec.order.is_none() && orchestrated {
         return (ToolOutput::err(order_refusal()), Usage::default());
     }
     let briefed = general && orchestrated;
@@ -712,8 +740,28 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     let requested = project_lead
         && (spec.review
             || crate::subagent_policy::asks_for_helper(&crate::harness::provenance::current_ask()));
+    let plan_row = spec
+        .filled
+        .and_then(|_| crate::ledger::plan_row(call.session, &spec.description));
+    let order_title = spec.order.as_ref().map_or("", |o| o.title.as_str());
+    let after = match crate::ledger::resolve(
+        &tasks,
+        call.session,
+        &spec.depends_on,
+        &[
+            spec.description.as_str(),
+            order_title,
+            plan_row.as_deref().unwrap_or(""),
+        ],
+        call.agent_id,
+    ) {
+        Ok(after) => after,
+        Err(err) => return (ToolOutput::err(err), Usage::default()),
+    };
+    let waits = crate::ledger::ready(&tasks, &after) != Ok(true);
+    let open_target = spec.filled.is_some_and(|filled| filled.target);
     // The harness decides: the model only proposed this helper.
-    let admitted = crate::subagent_policy::admit_with(
+    let admitted = crate::subagent_policy::admit_after(
         &crate::subagent_policy::Ask {
             session: root_session(call.session),
             explore: spec.explore,
@@ -722,7 +770,11 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             lead_model: call.model,
             objective: &spec.prompt,
             agent: false,
-            writes: spec.order.as_ref().map(|o| o.target.writes.as_slice()),
+            writes: spec
+                .order
+                .as_ref()
+                .filter(|_| !open_target)
+                .map(|o| o.target.writes.as_slice()),
             reads: spec
                 .order
                 .as_ref()
@@ -735,6 +787,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
                 .filter(|task| !task.is_empty()),
         },
         requested,
+        &after.tickets,
     );
     let mut ticket = match admitted {
         Ok(ticket) => ticket,
@@ -823,7 +876,10 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     // A worktree helper works in its own tree of the project. What it
     // changes there is sealed when it ends and kept until the person merges
     // or discards it.
-    let opened = if spec.worktree {
+    // One that waits for other helpers opens its tree after them.
+    let later_tree = (spec.worktree && waits && spec.redo.is_none())
+        .then(|| spec.description.trim().to_string());
+    let opened = if spec.worktree && later_tree.is_none() {
         let root = work::root();
         work::prune(&root);
         // A redo is given what the old work changed, as text after its task.
@@ -862,14 +918,31 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         None => (None, None),
     };
     // A work order gets its ledger row before its helper starts.
+    let mut row = None;
     if let Some(order) = &spec.order {
-        crate::ledger::dispatch(
+        row = crate::ledger::dispatch_on(
             call.session,
             &crate::ledger::Dispatch {
                 order,
                 worker: &id,
                 model: &child_model,
                 rung: rung.map(crate::subagent_policy::Rung::number),
+            },
+            plan_row.as_deref(),
+        );
+        if waits {
+            crate::ledger::set_state(call.session, &id, crate::ledger::State::Pending);
+        }
+    }
+    if project {
+        crate::ledger::remember(
+            &tasks,
+            crate::ledger::Start {
+                id: &id,
+                names: [&spec.description, order_title],
+                row,
+                ticket: ticket.number(),
+                after: &after,
             },
         );
     }
@@ -878,7 +951,10 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         title: title.clone(),
         done: false,
     });
-    let running = running_text(&id, opened.as_ref().map(|opened| &opened.work));
+    let mut running = running_text(&id, opened.as_ref().map(|opened| &opened.work));
+    if waits && !after.named.is_empty() {
+        running.push_str(&format!("\nwaits for: {}", after.named.join(", ")));
+    }
     let (workspace, job_work) = match opened {
         Some(opened) => (opened.workspace, Some((opened.work, opened.live))),
         None => (call.workspace.to_path_buf(), None),
@@ -899,7 +975,8 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         && spec.order.is_none()
         && !spec.explore
         && spec.persona.trim().is_empty()
-        && job_work.is_none())
+        && job_work.is_none()
+        && later_tree.is_none())
     .then(|| parent_request(call.session))
     .flatten()
     .filter(|req| req.model == call.model);
@@ -967,6 +1044,19 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         Some(l) if l.rung == crate::subagent_policy::Rung::Lead => Some(l.lead_class),
         _ => child_class(crate::route::live::current_class(), briefed),
     };
+    let mut max_turns = crate::subagent_policy::child_turns(call.max_turns, spec.explore);
+    if let Some(own) = spec.agent.as_ref().and_then(|agent| agent.max_turns) {
+        max_turns = max_turns.min(own);
+    }
+    let extra = Extra {
+        tracked: project,
+        filled: spec.filled,
+        after,
+        waits,
+        later_tree,
+        tools: spec.agent.map(|agent| agent.tools).unwrap_or_default(),
+        ..Extra::default()
+    };
     let job = ChildJob {
         client: Arc::clone(&client),
         permits: call
@@ -986,7 +1076,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         parent_session: call.session.to_string(),
         parent_workspace: call.workspace.to_path_buf(),
         fence: crate::tools::fence::capture(),
-        max_turns: crate::subagent_policy::child_turns(call.max_turns, spec.explore),
+        max_turns,
         context_length: call.context_length,
         cancel: child_cancel.clone(),
         steer,
@@ -1011,6 +1101,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         order: spec.order,
         ladder,
         resume,
+        extra,
     };
     if spec.background {
         thread::spawn(move || run_job(job, None));
@@ -1022,7 +1113,9 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     }
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
-    let deadline = std::time::Instant::now() + crate::subagent_policy::wall(spec.explore);
+    let wall = crate::subagent_policy::wall(spec.explore);
+    // A helper that waits for others starts its clock when it starts.
+    let deadline = std::time::Instant::now() + if waits { wall * 100 } else { wall };
     let (done, timed_out) = pump(
         &rx,
         call.on_event,
@@ -1195,6 +1288,7 @@ struct ChildJob {
     ladder: Option<Ladder>,
     /// The compacted messages of the finished task this helper continues.
     resume: Option<String>,
+    extra: Extra,
 }
 
 /// A work order's model ladder: the rung its helper is on, and what the
@@ -1360,6 +1454,8 @@ struct ChildDone {
 
 enum ChildNote {
     Event(LoopEvent),
+    /// The helper's wait for others is over: its time runs out at this.
+    Deadline(std::time::Instant),
     Finished(ChildDone),
 }
 
@@ -1377,11 +1473,113 @@ impl HaltCheck for HubHalt {
     }
 }
 
+/// Waits for the helpers `job` builds on, then opens its worktree when that
+/// waited too. `Some` is how the job ends when it never starts.
+fn wait_turn(job: &mut ChildJob, tx: &Option<Sender<ChildNote>>) -> Option<ChildDone> {
+    let ends = |stop: StopReason, cause: EndCause, text: String| ChildDone {
+        stop,
+        cause,
+        usage: Usage::default(),
+        said: text.clone(),
+        text,
+        looked_at: Vec::new(),
+        work: None,
+        findings: Vec::new(),
+        checked: None,
+    };
+    if job.extra.after == crate::ledger::After::default() {
+        return None;
+    }
+    loop {
+        if job.tasks.is_halted() {
+            return Some(ends(StopReason::Halted, EndCause::Cancelled, String::new()));
+        }
+        if job.cancel.is_cancelled() {
+            return Some(ends(
+                StopReason::Cancelled,
+                EndCause::Cancelled,
+                String::new(),
+            ));
+        }
+        match crate::ledger::ready(&job.tasks, &job.extra.after) {
+            Ok(true) => break,
+            Ok(false) => thread::sleep(Duration::from_millis(50)),
+            Err(why) => {
+                let text = format!("Cancelled before it started: {why}.");
+                return Some(ends(StopReason::Cancelled, EndCause::Cancelled, text));
+            }
+        }
+    }
+    if let Some(description) = job.extra.later_tree.take() {
+        let root = work::root();
+        work::prune(&root);
+        match work::open(
+            &root,
+            &job.parent_workspace,
+            &job.parent_session,
+            job.tasks.nonce(),
+            &job.agent_id,
+            &job.title,
+            &description,
+            None,
+        ) {
+            Ok(opened) => {
+                job.workspace = opened.workspace;
+                job.work = Some((opened.work, opened.live));
+            }
+            Err(err) => return Some(ends(StopReason::Error(err), EndCause::Error, String::new())),
+        }
+    }
+    if job.order.is_some() {
+        crate::ledger::set_state(
+            &job.parent_session,
+            &job.agent_id,
+            crate::ledger::State::InProgress,
+        );
+    }
+    if let (true, Some(tx)) = (job.extra.waits, tx) {
+        let explore = matches!(job.kind_name.as_str(), "explore" | "review");
+        let wall = crate::subagent_policy::wall(explore);
+        let _ = tx.send(ChildNote::Deadline(std::time::Instant::now() + wall));
+    }
+    None
+}
+
+/// How a finished helper stands for the ones that build on it.
+fn standing_of(job: &ChildJob, done: &ChildDone) -> crate::ledger::Standing {
+    use crate::ledger::Standing;
+    match status_kind(&done.stop, done.cause) {
+        "done" => {
+            let defects = job
+                .order
+                .as_ref()
+                .map(|order| order_defects(order, done))
+                .unwrap_or_default();
+            if defects.is_empty() {
+                Standing::Done
+            } else {
+                Standing::Failed("failed its checks".into())
+            }
+        }
+        "partial" => Standing::Failed("hit its limit before it finished".into()),
+        "stopped" => Standing::Failed("was cancelled".into()),
+        _ => Standing::Failed("failed".into()),
+    }
+}
+
 fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
     let _origin = crate::harness::OriginScope::enter(job.origin);
     let _trace = crate::tools::fence::enter(&job.fence);
     let _config = job.config.clone().map(crate::perm::ConfigGuard::set);
-    let _explore_tools = (job.kind_name == "explore").then(|| {
+    let unstarted = wait_turn(&mut job, &tx);
+    let never_ran = unstarted.is_some();
+    let own_tools = !job.extra.tools.is_empty();
+    if own_tools {
+        let mut tools = job.extra.tools.clone();
+        tools.push("todo_write".into());
+        crate::run::bind_narrower_tool_set(&job.conversation_id, &tools);
+    }
+    let _explore_tools = (job.kind_name == "explore" && !own_tools).then(|| {
         crate::run::bind_job_tool_set(
             job.conversation_id.as_str(),
             crate::tools::ToolSet::only(crate::subagent_policy::EXPLORE_TOOLS.iter().copied())
@@ -1395,13 +1593,31 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
     // Edits in the shared workspace can be rewound from the chat.
     let _steps = (!in_worktree && job.workspace == job.parent_workspace)
         .then(|| crate::file_checkpoint::share_steps(&job.conversation_id, &job.parent_session));
-    let done = run_child_retrying(&job, &tx);
-    // Acceptance / climb: the plan row shows checking until the verdict lands.
-    if job.order.is_some() {
-        crate::ledger::mark_checking(&job.parent_session, &job.agent_id);
+    let mut done = match unstarted {
+        Some(done) => done,
+        None => {
+            let done = run_child_retrying(&job, &tx);
+            // Acceptance / climb: the plan row shows checking until the verdict lands.
+            if job.order.is_some() {
+                crate::ledger::mark_checking(&job.parent_session, &job.agent_id);
+            }
+            // A work order that failed a check runs again one rung up.
+            climb(&mut job, done, &tx)
+        }
+    };
+    if own_tools {
+        crate::run::clear_job_tool_set(&job.conversation_id);
     }
-    // A work order that failed a check runs again one rung up.
-    let mut done = climb(&mut job, done, &tx);
+    let used = job
+        .extra
+        .used
+        .get_mut()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(used) = used {
+        crate::ledger::set_checks(&job.parent_session, &job.agent_id, &used);
+        job.order = Some(used);
+    }
     // The language servers the helper started end with it, before its
     // worktree is sealed or removed.
     crate::tools::lsp::shutdown_session(&job.conversation_id);
@@ -1495,7 +1711,9 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
             report_ok,
             done.checked.as_ref(),
         );
-        if in_worktree {
+        // A filled order named no files of its own, so later edits to the
+        // ones it changed are the next task's.
+        if in_worktree || job.extra.filled.is_some_and(|filled| filled.target) {
             row.writes.clear();
         }
         let block = crate::work_order::result_block(
@@ -1515,8 +1733,11 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
             crate::order_check::record(&job.parent_session, row);
         }
     }
+    if job.extra.tracked {
+        crate::ledger::ended(&job.tasks, &job.agent_id, standing_of(&job, &done));
+    }
     job.tasks.note_end(&job.agent_id, &done.usage);
-    if cancelled {
+    if cancelled && !(never_ran && job.background && !job.cancel.is_cancelled()) {
         let _ = job.tasks.append_output(&job.agent_id, &done.text);
         let _ = job.tasks.kill(&job.agent_id);
     } else {
@@ -1740,7 +1961,38 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
                 checked = None;
                 break;
             }
-            let now = crate::order_check::check(order, &ctx, &said, &mut out.usage);
+            let now = match job.extra.filled {
+                None => crate::order_check::check(order, &ctx, &said, &mut out.usage),
+                Some(filled) => {
+                    let changed = {
+                        let mut all = job.extra.changed.lock().unwrap_or_else(|e| e.into_inner());
+                        for path in &out.kept.modified_paths {
+                            if !all.contains(path) {
+                                all.push(path.clone());
+                            }
+                        }
+                        all.clone()
+                    };
+                    let may_run = |command: &str| may_check(job, command);
+                    let halted = || job.tasks.is_halted();
+                    let did = crate::work_order::Did {
+                        changed: &changed,
+                        ran: &out.kept.ran,
+                        may_run: &may_run,
+                        halted: &halted,
+                    };
+                    let (used, now) = crate::work_order::check_filled(
+                        order,
+                        filled,
+                        &ctx,
+                        &said,
+                        &did,
+                        &mut out.usage,
+                    );
+                    *job.extra.used.lock().unwrap_or_else(|e| e.into_inner()) = Some(used);
+                    now
+                }
+            };
             if now.passed()
                 || now.unchecked.is_some()
                 || tries >= max_tries
@@ -1785,6 +2037,28 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         findings: findings.into_inner(),
         checked,
     }
+}
+
+/// Whether a helper's own gate, rules and tools let the harness run
+/// `command` to check its work.
+fn may_check(job: &ChildJob, command: &str) -> bool {
+    const SHELL: &str = "run_terminal_command";
+    if job.gate.readonly_session
+        || (!job.extra.tools.is_empty() && !job.extra.tools.iter().any(|t| t == SHELL))
+    {
+        return false;
+    }
+    let args = json!({ "command": command }).to_string();
+    job.policy.as_ref().is_none_or(|policy| {
+        crate::perm::govern(
+            crate::gate::Decision::Run,
+            &job.gate,
+            SHELL,
+            &args,
+            &job.workspace,
+            policy,
+        ) == crate::gate::Decision::Run
+    })
 }
 
 /// Sends a helper's finished run on with `note`, from its own record, so a
@@ -1908,7 +2182,7 @@ fn pump_with_grace(
     parent_cancel: &CancelToken,
     halt: &dyn HaltCheck,
     child_cancel: &CancelToken,
-    deadline: std::time::Instant,
+    mut deadline: std::time::Instant,
     grace: Duration,
 ) -> (Option<ChildDone>, bool) {
     let mut timed_out = false;
@@ -1916,6 +2190,7 @@ fn pump_with_grace(
     loop {
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(ChildNote::Event(ev)) => on_event(ev),
+            Ok(ChildNote::Deadline(at)) => deadline = at,
             Ok(ChildNote::Finished(done)) => return (Some(done), timed_out),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return (None, timed_out),
@@ -1935,20 +2210,55 @@ fn pump_with_grace(
     }
 }
 
+#[cfg(test)]
 fn parse_spec(workspace: &Path, arguments: &str) -> Result<Spec, String> {
+    parse_spec_in(workspace, arguments, false)
+}
+
+/// Reads a spawn's arguments. In a `project` chat a plain prompt or a partial order is
+/// filled in, `depends_on` counts and the repository's agents can be named.
+fn parse_spec_in(workspace: &Path, arguments: &str, project: bool) -> Result<Spec, String> {
     let value = serde_json::from_str::<Value>(arguments)
         .map_err(|err| format!("arguments are not JSON: {err}"))?;
     if value.as_object().is_none() {
         return Err("arguments must be a JSON object".into());
     }
+    let mut prompt = text_field(&value, &["prompt"]);
+    let mut filled = None;
     let order = match value.get("work_order") {
         None | Some(Value::Null) => None,
+        Some(order) if project => {
+            let mut order = order.clone();
+            // `{"prompt": …, "work_order": {"depends_on": […]}}` is one task.
+            if !prompt.is_empty()
+                && crate::work_order::missing(&order).contains(&"goal")
+                && let Some(fields) = order.as_object_mut()
+                && fields
+                    .get("goal")
+                    .is_none_or(|goal| goal.is_null() || goal.is_string())
+            {
+                fields.insert("goal".into(), json!(std::mem::take(&mut prompt)));
+            }
+            let description = text_field(&value, &["description"]);
+            let (order, gaps) = crate::work_order::fill(workspace, &order, &description)?;
+            filled = (gaps != crate::work_order::Filled::default()).then_some(gaps);
+            Some(order)
+        }
         Some(order) => Some(crate::work_order::parse(order)?),
     };
-    let mut prompt = text_field(&value, &["prompt"]);
+    let mut depends_on = Vec::new();
+    if let Some(order) = order.as_ref().filter(|_| project) {
+        depends_on = order.depends_on.clone();
+        depends_on.retain(|name| !name.trim().is_empty());
+    }
     match (&order, prompt.is_empty()) {
         (Some(_), false) => return Err("send either prompt or work_order, not both".into()),
-        (Some(order), true) => prompt = order.render(),
+        (Some(order), true) => {
+            prompt = match filled {
+                Some(filled) => order.render_filled(filled),
+                None => order.render(),
+            }
+        }
         (None, true) => return Err("prompt or work_order is required".into()),
         (None, false) => {}
     }
@@ -1960,20 +2270,34 @@ fn parse_spec(workspace: &Path, arguments: &str) -> Result<Spec, String> {
     let ordered = order
         .as_ref()
         .and_then(|order| named(Some(&Value::String(order.isolation.clone()))));
+    let agent = (project && !kind_is_review(&value))
+        .then(|| {
+            let persona = text_field(&value, &["persona"]);
+            crate::repo_agents::find(workspace, &persona).or_else(|| {
+                (!kind_is_explore(&value))
+                    .then(|| crate::repo_agents::find(workspace, &named_kind(&value)))
+                    .flatten()
+            })
+        })
+        .flatten();
+    let own_tree = agent.as_ref().is_some_and(|a| a.worktree && !a.read_only());
     let isolation = match (named(value.get("isolation")), ordered) {
         (Some(top), Some(inner)) if top != inner => {
             return Err(format!(
                 "isolation `{top}` and work_order isolation `{inner}` disagree; send one"
             ))
         }
-        (top, inner) => top.or(inner).unwrap_or_else(|| "none".into()),
+        (top, inner) => top
+            .or(inner)
+            .unwrap_or_else(|| if own_tree { "worktree" } else { "none" }.into()),
     };
     let worktree = match isolation.as_str() {
         "" | "none" => false,
         "worktree" => true,
         other => return Err(format!("unknown isolation `{other}`")),
     };
-    let explore = kind_is_explore(&value);
+    let explore =
+        kind_is_explore(&value) || (!worktree && agent.as_ref().is_some_and(|a| a.read_only()));
     let review = kind_is_review(&value);
     if explore && worktree {
         return Err(
@@ -1992,7 +2316,9 @@ fn parse_spec(workspace: &Path, arguments: &str) -> Result<Spec, String> {
         return Err("redo needs isolation worktree: the work is redone in a new worktree".into());
     }
     let mut persona = text_field(&value, &["persona"]);
-    if let Some(body) = crate::plugins::persona_body(workspace, &persona) {
+    if let Some(agent) = &agent {
+        persona = agent.persona();
+    } else if let Some(body) = crate::plugins::persona_body(workspace, &persona) {
         persona = body;
     } else if !explore {
         let kind = named_kind(&value);
@@ -2007,6 +2333,15 @@ fn parse_spec(workspace: &Path, arguments: &str) -> Result<Spec, String> {
         persona = crate::review::REVIEW_PERSONA.to_string();
     }
     let mut description = text_field(&value, &["description"]);
+    let mut order = order;
+    let general = !explore && !worktree && (persona.trim().is_empty() || agent.is_some());
+    if project && order.is_none() && general {
+        let (made, gaps) =
+            crate::work_order::fill(workspace, &json!({ "goal": prompt }), &description)?;
+        prompt = made.render_filled(gaps);
+        order = Some(made);
+        filled = Some(gaps);
+    }
     if description.is_empty() {
         if let Some(order) = &order {
             description = order.title_line().to_string();
@@ -2022,6 +2357,9 @@ fn parse_spec(workspace: &Path, arguments: &str) -> Result<Spec, String> {
         worktree,
         redo,
         order,
+        filled,
+        agent,
+        depends_on,
     })
 }
 
@@ -3842,6 +4180,10 @@ mod tests {
         let log = Arc::clone(&firsts);
         let ordered = order_args("name-the-cause-9021");
         let client = fake(&sid, move |req, _cancel, n| {
+            if crate::judge::is_judge_request(req) {
+                let verdict = crate::judge::passing_verdict(req);
+                return Ok(text_turn(&verdict, Usage::default()));
+            }
             match (depth_of(&parent_id, &req.conversation_id), n) {
                 (0, 0) => one(
                     "bare",
@@ -3868,13 +4210,13 @@ mod tests {
         crate::code_guard::set_project_chat(&sid, false);
         assert_eq!(out.stop, StopReason::EndTurn);
         let outputs = joined_outputs(&history);
-        assert!(
-            outputs.contains("It is missing goal, acceptance, report.format, target."),
-            "{outputs}"
-        );
+        assert!(!outputs.contains("It is missing"), "{outputs}");
         let firsts = firsts.lock().unwrap().clone();
-        assert_eq!(firsts.len(), 1, "only the ordered helper ran");
-        let input = &firsts[0];
+        assert_eq!(firsts.len(), 2, "the plain and the ordered helper ran");
+        let plain: String = firsts[0].iter().map(crate::compact::message_text).collect();
+        assert!(plain.contains("Goal: find the bug"), "{plain}");
+        assert!(plain.contains("fmt-check-5512"), "{plain}");
+        let input = &firsts[1];
         assert!(!input
             .iter()
             .any(|item| crate::compact::message_text(item) == "go"));
@@ -3899,7 +4241,8 @@ mod tests {
         assert!(!told[0].contains("The chat already read"), "{}", told[0]);
         let block = outputs
             .lines()
-            .find_map(|line| line.strip_prefix("result block: "))
+            .filter_map(|line| line.strip_prefix("result block: "))
+            .next_back()
             .expect("the result ends with its block");
         let block: Value = serde_json::from_str(block).unwrap();
         assert_eq!(block["status"], "done");
@@ -8588,3 +8931,7 @@ mod requested_tests;
 #[cfg(test)]
 #[path = "subagent_delivery_tests.rs"]
 mod delivery_tests;
+
+#[cfg(test)]
+#[path = "subagent_delegate_tests.rs"]
+mod delegate_tests;

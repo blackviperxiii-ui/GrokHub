@@ -811,13 +811,16 @@ fn norm_paths(paths: &[String]) -> Vec<String> {
 }
 
 /// What the ask's writes mean next to the chat's running writers.
-fn clash(ask: &Ask<'_>, running: &[Running]) -> Clash {
+fn clash(ask: &Ask<'_>, running: &[Running], after: &[u64]) -> Clash {
     if ask.explore {
         return Clash::None;
     }
     let mine = ask.writes.map(norm_paths);
     let mut out = Clash::None;
-    for run in running.iter().filter(|run| run.writer) {
+    for run in running
+        .iter()
+        .filter(|run| run.writer && !after.contains(&run.number))
+    {
         match (&mine, &run.writes) {
             (Some(mine), Some(theirs)) => {
                 let shared = mine.iter().any(|a| theirs.iter().any(|b| overlaps(a, b)));
@@ -871,6 +874,11 @@ pub const BUNDLE_NOTE: &str = "Another running helper has this same target. Coup
      target go faster as one work order: next time, send them together.";
 
 impl Ticket {
+    /// This place's number, for a later ask that waits on it.
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
+
     /// A line for the model to read with the spawn's result.
     pub fn note(&self) -> Option<&'static str> {
         self.note
@@ -910,6 +918,16 @@ pub fn admit(ask: &Ask<'_>) -> Result<Ticket, String> {
 /// [`admit`] for an ask that may be [`Facts::requested`]. A refusal comes
 /// with its rule id.
 pub fn admit_with(ask: &Ask<'_>, requested: bool) -> Result<Ticket, (&'static str, String)> {
+    admit_after(ask, requested, &[])
+}
+
+/// [`admit_with`] for an ask that starts only once the helpers holding the
+/// tickets numbered `after` have ended, so their writes never clash with its.
+pub(crate) fn admit_after(
+    ask: &Ask<'_>,
+    requested: bool,
+    after: &[u64],
+) -> Result<Ticket, (&'static str, String)> {
     // A lead's turn is the host's own count, with a long turn's share.
     let latest = sized(ask.session);
     let sized = match crate::lead::lead_turn(ask.session) {
@@ -938,15 +956,22 @@ pub fn admit_with(ask: &Ask<'_>, requested: bool) -> Result<Ticket, (&'static st
         spawned_this_turn: chat.spawned,
         tokens_this_turn: chat.tokens,
         running_here: chat.running.len(),
-        writers_running: chat.running.iter().filter(|run| run.writer).count(),
-        clash: clash(ask, &chat.running),
+        writers_running: chat
+            .running
+            .iter()
+            .filter(|run| run.writer && !after.contains(&run.number))
+            .count(),
+        clash: clash(ask, &chat.running, after),
         running_in_app,
         duplicate_running: chat
             .running
             .iter()
             .any(|run| run.objective == objective_key(ask.objective)),
         same_target_running: target.is_some()
-            && chat.running.iter().any(|run| run.target == target),
+            && chat
+                .running
+                .iter()
+                .any(|run| run.target == target && !after.contains(&run.number)),
         warm: resume.is_some(),
         requested,
     };

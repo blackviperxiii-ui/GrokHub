@@ -107,11 +107,17 @@ pub struct Dispatch<'a> {
     pub rung: Option<u8>,
 }
 
-/// Write the order's row before its helper starts and return the row's id.
-/// The row is the one the order continues, else the plan's unfinished row
-/// with the order's title, else a new row. Running it again for the same
-/// helper changes nothing.
+/// [`dispatch_on`] with no row named.
+#[cfg(test)]
 pub fn dispatch(session: &str, d: &Dispatch<'_>) -> Option<String> {
+    dispatch_on(session, d, None)
+}
+
+/// Write the order's row before its helper starts and return the row's id.
+/// The row is the one the order continues, else the plan's free row `row`,
+/// else the plan's unfinished row with the order's title, else a new row.
+/// Running it again for the same helper changes nothing.
+pub(crate) fn dispatch_on(session: &str, d: &Dispatch<'_>, row: Option<&str>) -> Option<String> {
     if session.trim().is_empty() {
         return None;
     }
@@ -129,6 +135,10 @@ pub fn dispatch(session: &str, d: &Dispatch<'_>) -> Option<String> {
                             .position(|r| r.worker.as_deref() == Some(continues))
                     })
                     .flatten()
+            })
+            .or_else(|| {
+                let row = row?;
+                rows.iter().position(|r| r.id == row && r.worker.is_none())
             })
             .or_else(|| {
                 rows.iter().position(|r| {
@@ -245,6 +255,273 @@ pub fn land(session: &str, l: &Landing<'_>) {
     if let Some(step_id) = completed_id {
         crate::session_tools::record_helper_completion(session, &step_id, l.worker);
     }
+}
+
+/// The plan's unfinished row a helper's `description` names: by its id, as
+/// `"<id>: <task>"`, or by its text.
+pub(crate) fn plan_row(session: &str, description: &str) -> Option<String> {
+    let description = description.trim();
+    if description.is_empty() {
+        return None;
+    }
+    let rows = crate::session_tools::todos_for(session);
+    let open = || {
+        rows.iter()
+            .filter(|r| r.worker.is_none() && state_of(r).is_some_and(State::is_unfinished))
+    };
+    let named = description
+        .split_once(':')
+        .map_or(description, |(id, _)| id);
+    open()
+        .find(|r| !r.id.is_empty() && r.id == named.trim())
+        .or_else(|| open().find(|r| r.content.trim().eq_ignore_ascii_case(description)))
+        .map(|r| r.id.clone())
+}
+
+/// Moves a helper's row between waiting (`pending`) and running.
+pub(crate) fn set_state(session: &str, worker: &str, state: State) {
+    crate::session_tools::update_todos(session, |rows| {
+        rows.iter_mut()
+            .find(|r| r.worker.as_deref() == Some(worker))
+            .map(|r| r.status = state.as_str().to_string())
+            .is_some()
+    });
+}
+
+/// Records the checks that ran on a helper's work, when they were chosen
+/// after it started.
+pub(crate) fn set_checks(session: &str, worker: &str, order: &WorkOrder) {
+    let checks: Vec<String> = order.acceptance.iter().map(|c| c.line()).collect();
+    crate::session_tools::update_todos(session, |rows| {
+        rows.iter_mut()
+            .find(|r| r.worker.as_deref() == Some(worker))
+            .map(|r| {
+                r.verification
+                    .get_or_insert_with(Verification::default)
+                    .checks = checks
+            })
+            .is_some()
+    });
+}
+
+/// Where a task another one depends on stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Waiting,
+    Done,
+    /// It ended without finishing, and how.
+    Failed(String),
+}
+
+/// One helper of a project chat, as the helpers after it see it.
+struct Started {
+    hub: String,
+    id: String,
+    names: Vec<String>,
+    row: Option<String>,
+    ticket: u64,
+    after: Vec<String>,
+    ended: Option<Standing>,
+}
+
+/// Helpers remembered across chats.
+const STARTED_CAP: usize = 512;
+
+static STARTED: std::sync::Mutex<Vec<Started>> = std::sync::Mutex::new(Vec::new());
+
+fn started() -> std::sync::MutexGuard<'static, Vec<Started>> {
+    STARTED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a new helper waits for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct After {
+    /// The helpers it builds on, and the ones those built on.
+    pub ids: Vec<String>,
+    /// The ones it names itself.
+    pub named: Vec<String>,
+    /// Their places in the spawn policy.
+    pub tickets: Vec<u64>,
+    /// A task that already failed, and how.
+    pub failed: Option<String>,
+}
+
+/// A helper that started in a project chat.
+pub(crate) struct Start<'a> {
+    pub id: &'a str,
+    pub names: [&'a str; 2],
+    pub row: Option<String>,
+    pub ticket: u64,
+    pub after: &'a After,
+}
+
+pub(crate) fn remember(hub: &crate::tasks::TaskHub, s: Start<'_>) {
+    let mut all = started();
+    if all.len() >= STARTED_CAP {
+        let oldest = all.iter().position(|h| h.ended.is_some()).unwrap_or(0);
+        all.remove(oldest);
+    }
+    all.push(Started {
+        hub: hub.nonce().to_string(),
+        id: s.id.to_string(),
+        names: s
+            .names
+            .iter()
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect(),
+        row: s.row,
+        ticket: s.ticket,
+        after: s.after.ids.clone(),
+        ended: None,
+    });
+}
+
+/// Notes how helper `id` ended, before its result is handed over.
+pub(crate) fn ended(hub: &crate::tasks::TaskHub, id: &str, standing: Standing) {
+    if let Some(h) = started()
+        .iter_mut()
+        .rev()
+        .find(|h| h.hub == hub.nonce() && h.id == id)
+    {
+        h.ended = Some(standing);
+    }
+}
+
+fn standing(hub: &crate::tasks::TaskHub, h: &Started) -> Standing {
+    if let Some(ended) = &h.ended {
+        return ended.clone();
+    }
+    match hub.rows().into_iter().find(|r| r.id == h.id) {
+        Some(row) if row.state == crate::tasks::TaskState::Running => Standing::Waiting,
+        _ => Standing::Failed("stopped".into()),
+    }
+}
+
+fn not_done(name: &str, how: &str) -> String {
+    format!("it depends on {name}, which {how}")
+}
+
+/// Where the helpers in `after` stand now: `Err` names one that failed,
+/// `Ok(true)` means every one is done.
+pub(crate) fn ready(hub: &crate::tasks::TaskHub, after: &After) -> Result<bool, String> {
+    if let Some(why) = &after.failed {
+        return Err(why.clone());
+    }
+    let all = started();
+    let mut done = true;
+    for id in &after.named {
+        let Some(h) = all
+            .iter()
+            .rev()
+            .find(|h| h.hub == hub.nonce() && &h.id == id)
+        else {
+            return Err(not_done(id, "is gone"));
+        };
+        match standing(hub, h) {
+            Standing::Done => {}
+            Standing::Waiting => done = false,
+            Standing::Failed(how) => return Err(not_done(id, &how)),
+        }
+    }
+    Ok(done)
+}
+
+/// Resolves `depends_on` for a new helper of `session`: each entry is a
+/// helper's task id, a ledger row's id, or a helper's title. `own` are the
+/// new helper's names and `caller` the helper starting it.
+pub(crate) fn resolve(
+    hub: &crate::tasks::TaskHub,
+    session: &str,
+    depends_on: &[String],
+    own: &[&str],
+    caller: Option<&str>,
+) -> Result<After, String> {
+    let mut after = After::default();
+    let wanted: Vec<&str> = depends_on
+        .iter()
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Ok(after);
+    }
+    let rows = crate::session_tools::todos_for(session);
+    let all = started();
+    let here: Vec<&Started> = all.iter().filter(|h| h.hub == hub.nonce()).collect();
+    for name in wanted {
+        let is = |other: &str| !other.trim().is_empty() && other.trim().eq_ignore_ascii_case(name);
+        if own.iter().any(|o| is(o)) {
+            return Err(format!(
+                "depends_on names `{name}`, which is this task itself"
+            ));
+        }
+        let row = rows
+            .iter()
+            .rev()
+            .find(|r| r.id == name)
+            .or_else(|| {
+                rows.iter()
+                    .rev()
+                    .find(|r| r.worker.as_deref() == Some(name))
+            })
+            .or_else(|| rows.iter().rev().find(|r| is(&r.content)));
+        let helper = here
+            .iter()
+            .rev()
+            .find(|h| h.id == name)
+            .or_else(|| {
+                let row = row?;
+                here.iter()
+                    .rev()
+                    .find(|h| h.row.as_deref() == Some(&row.id))
+            })
+            .or_else(|| here.iter().rev().find(|h| h.names.iter().any(|n| is(n))));
+        let Some(h) = helper else {
+            let Some(row) = row else {
+                return Err(format!(
+                    "depends_on names `{name}`, and no helper or task here has that id or \
+                     title. Start that task first, then name its task id."
+                ));
+            };
+            let how = match state_of(row) {
+                Some(State::Completed) => continue,
+                Some(State::Failed) => "failed",
+                Some(State::Cancelled) => "was cancelled",
+                _ if row.worker.is_some() => "did not finish",
+                _ => {
+                    return Err(format!(
+                        "depends_on names `{name}`, which has not started. Start that task \
+                         first."
+                    ))
+                }
+            };
+            after.failed.get_or_insert_with(|| not_done(name, how));
+            continue;
+        };
+        let mut chain = h.after.clone();
+        chain.push(h.id.clone());
+        if caller.is_some_and(|c| chain.iter().any(|id| id == c)) {
+            return Err(format!(
+                "depends_on names `{name}`, the helper starting this one, which can't finish first"
+            ));
+        }
+        if let Standing::Failed(how) = standing(hub, h) {
+            after.failed.get_or_insert_with(|| not_done(name, &how));
+        }
+        if !after.named.contains(&h.id) {
+            after.named.push(h.id.clone());
+        }
+        for id in chain {
+            if !after.ids.contains(&id) {
+                after
+                    .tickets
+                    .extend(here.iter().filter(|o| o.id == id).map(|o| o.ticket));
+                after.ids.push(id);
+            }
+        }
+    }
+    Ok(after)
 }
 
 /// The note a turn carries when the last run stopped mid-turn and left

@@ -1,0 +1,1 @@
+- Helpers: in a project chat, a plain prompt now starts a helper whose work is checked with the project's tests or a reviewer. A helper can wait for other helpers with `depends_on`, and helpers defined in `.claude/agents` or `.nyxagent/agents` can be started by name.

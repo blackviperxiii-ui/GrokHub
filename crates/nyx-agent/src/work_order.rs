@@ -40,8 +40,9 @@ pub struct WorkOrder {
     pub size: Size,
     #[serde(default)]
     pub tier: Tier,
-    /// Task ids this order builds on. Carried for the orchestrator; the
-    /// harness does not wait on them.
+    /// Tasks this order builds on: helper task ids, ledger row ids or
+    /// titles. In a project chat its helper waits for them and is cancelled
+    /// when one fails ([`crate::ledger::resolve`]).
     #[serde(default)]
     pub depends_on: Vec<String>,
     /// The task id this order continues.
@@ -202,10 +203,20 @@ pub enum Tier {
 
 /// The `work_order` schema for the `spawn_subagent` tool.
 pub fn schema() -> Value {
+    schema_with("A self-contained brief; the helper sees only this and the project rules. Required: goal, acceptance (one check or more), report.format, target (writes or reads).")
+}
+
+/// [`schema`] outside normal Chat, where a project chat fills in what an
+/// order leaves out and waits on `depends_on`.
+pub(crate) fn code_schema() -> Value {
+    schema_with("A self-contained brief. Required: goal; in a project chat the rest is filled in. depends_on: task ids or titles to wait for.")
+}
+
+fn schema_with(description: &str) -> Value {
     let list = json!({"type": "array", "items": {"type": "string"}});
     json!({
         "type": "object",
-        "description": "A self-contained brief; the helper sees only this and the project rules. Required: goal, acceptance (one check or more), report.format, target (writes or reads).",
+        "description": description,
         "properties": {
             "title": {"type": "string"},
             "goal": {"type": "string"},
@@ -468,6 +479,10 @@ fn unfence(text: &str) -> &str {
     let body = rest.split_once('\n').map_or("", |(_, body)| body);
     body.trim_end().strip_suffix("```").unwrap_or(body).trim()
 }
+
+#[path = "work_order_fill.rs"]
+mod fill;
+pub(crate) use fill::{check_filled, fill, Did, Filled};
 
 #[cfg(test)]
 #[path = "work_order_tests.rs"]
