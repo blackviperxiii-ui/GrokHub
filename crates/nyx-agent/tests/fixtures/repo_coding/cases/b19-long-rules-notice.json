@@ -3,7 +3,7 @@
   "area": "hints",
   "finding": "B19",
   "fix": "F14",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "text",
   "generate": [
     {

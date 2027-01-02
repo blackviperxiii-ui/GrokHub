@@ -571,7 +571,7 @@ pub(super) fn execute_tool_batch(
             );
         }
         note_grounding_result(
-            eff_ws.as_path(),
+            (input.conversation_id, eff_ws.as_path()),
             &call.name,
             &call.arguments,
             refused,
@@ -1656,7 +1656,7 @@ enum ReadonlyBatchOutcome {
 }
 
 fn note_grounding_result(
-    workspace: &Path,
+    (session, workspace): (&str, &Path),
     name: &str,
     arguments: &str,
     refused: bool,
@@ -1691,6 +1691,7 @@ fn note_grounding_result(
             && !output
                 .text
                 .contains(crate::grounding::FAILED_READ_NUDGE.trim())
+            && crate::grounding::wants_path_hint(session, workspace, name, arguments)
         {
             output.text.push_str(crate::grounding::FAILED_READ_NUDGE);
         }
@@ -1872,7 +1873,7 @@ fn run_readonly_tool_batch(
             output.image_data_url.clone(),
         );
         note_grounding_result(
-            workspace,
+            (input.conversation_id, workspace),
             &call.name,
             &call.arguments,
             false,
