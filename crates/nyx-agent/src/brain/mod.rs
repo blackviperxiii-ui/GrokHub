@@ -12,6 +12,7 @@ pub mod playbook;
 pub mod playbook_draft;
 mod policy;
 
+pub(crate) use brief::project_style;
 #[cfg(test)]
 pub(crate) use brief::SYSTEM_DONE_TEXT;
 pub use brief::{

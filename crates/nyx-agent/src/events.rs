@@ -415,13 +415,18 @@ impl NativeEngine {
         // never turns a real ask into small talk. The model reads the ask as is.
         let unsure = brief.by == "default";
         // Brain 5: the row's talk column sets the turn's talk style.
-        crate::checkpoint::set_turn_style(
-            &self.conversation_id,
-            policy
-                .as_ref()
-                .filter(|_| !unsure)
-                .map(crate::brain::PolicyPick::style),
-        );
+        let row_style = policy
+            .as_ref()
+            .filter(|_| !unsure)
+            .map(crate::brain::PolicyPick::style);
+        // A review, plan, docs or commit ask in a project gets its own style
+        // and no build or research steps.
+        let (style, own_steps) = if on_evidence {
+            crate::brain::project_style(&input, &brief, row_style)
+        } else {
+            (row_style, false)
+        };
+        crate::checkpoint::set_turn_style(&self.conversation_id, style);
         // Brain 3: the Brief's intent, domain, mood and this computer's OS pick the playbook.
         // Ignore pasted goal text after "My goal there:" when choosing.
         let playbook_ask = crate::brain::ask_without_goal_appendix(text);
@@ -444,7 +449,7 @@ impl NativeEngine {
         let (books, _) = crate::brain::playbook::load(&dir);
         // Talk playbooks are fine without a checklist; skip execution books.
         let talks = playbook_brief.intent == crate::brain::Intent::Chat;
-        let picked = if unsure || (no_playbook_todos && !talks) {
+        let picked = if unsure || own_steps || (no_playbook_todos && !talks) {
             None
         } else {
             crate::brain::playbook::pick(

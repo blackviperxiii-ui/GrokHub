@@ -1,0 +1,1 @@
+- Coding: `code_explore` has a `search` mode that finds code by what it does, ranking matches in names, doc comments and paths.
