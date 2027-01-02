@@ -1,0 +1,1 @@
+- Print Lab: Strong and Quality chips keep their own settings, and Purpose recomputes only from chip originals.

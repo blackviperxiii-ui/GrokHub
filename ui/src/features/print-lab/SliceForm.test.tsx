@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { COMPANION_NAME } from "../../brand";
@@ -138,6 +138,98 @@ describe("priority chips and Purpose compose", () => {
     expect(screen.getByRole("button", { name: "Support" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByLabelText("Easy-removal supports")).not.toBeChecked();
     expect(screen.getByText("Supports stay off for Articulated")).toBeVisible();
+  });
+
+  it("lets Strong and Quality apply their own settings without rewriting Purpose", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicerInstalled: true });
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      processes: ["0.12mm Detail", "0.20mm Standard", "0.20mm Strength"],
+      filaments: [{ name: "Hyper PLA @K2 Plus-all", material: "PLA", brim: false }],
+      process: "0.20mm Standard",
+      filament: "Hyper PLA @K2 Plus-all",
+    });
+    const onSlice = vi.fn();
+    render(<SliceForm candidates={["part.stl"]} modelsKey={0} busy={false} onSlice={onSlice} />);
+    const slice = await screen.findByRole("button", { name: "Slice" });
+    const presets = screen.getByRole("group", { name: "Slice presets" });
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Standard");
+    await user.click(within(presets).getByRole("button", { name: "Strong" }));
+    expect(screen.getByLabelText("Purpose")).toHaveValue("standard");
+    await user.click(slice);
+    expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({
+      purpose: "standard",
+      process: "0.20mm Strength",
+      overrides: expect.objectContaining({ walls: 6, infill: 30 }),
+    }), expect.any(String));
+
+    onSlice.mockClear();
+    await user.click(within(presets).getByRole("button", { name: "Quality" }));
+    expect(screen.getByLabelText("Purpose")).toHaveValue("standard");
+    await user.click(slice);
+    expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({
+      purpose: "standard",
+      process: "0.12mm Detail",
+      overrides: expect.objectContaining({ outerWallSpeed: 80 }),
+    }), expect.any(String));
+  });
+
+  it("drops raised Speed floors when Purpose returns to Standard", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicerInstalled: true });
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      processes: ["0.12mm Detail", "0.20mm Standard", "0.24mm Draft"],
+      filaments: [{ name: "Hyper PLA @K2 Plus-all", material: "PLA", brim: false }],
+      process: "0.20mm Standard",
+      filament: "Hyper PLA @K2 Plus-all",
+    });
+    const onSlice = vi.fn();
+    render(<SliceForm candidates={["part.stl"]} modelsKey={0} busy={false} onSlice={onSlice} />);
+    const slice = await screen.findByRole("button", { name: "Slice" });
+    await user.click(screen.getByRole("button", { name: "Speed" }));
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Functional");
+    await user.click(slice);
+    expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({
+      purpose: "functional",
+      overrides: expect.objectContaining({ walls: 6, infill: 30 }),
+    }), expect.any(String));
+
+    onSlice.mockClear();
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Standard");
+    expect(screen.getByRole("button", { name: "Speed" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(slice);
+    expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({
+      purpose: "standard",
+      overrides: expect.objectContaining({ walls: 2, infill: 10 }),
+    }), expect.any(String));
+  });
+
+  it("keeps non-chip draft fields when Purpose recomputes chip keys", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicerInstalled: true });
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      processes: ["0.12mm Detail", "0.20mm Standard", "0.24mm Draft"],
+      filaments: [{ name: "Hyper PLA @K2 Plus-all", material: "PLA", brim: false }],
+      process: "0.20mm Standard",
+      filament: "Hyper PLA @K2 Plus-all",
+    });
+    render(<SliceForm candidates={["part.stl"]} modelsKey={0} busy={false} onSlice={vi.fn()} />);
+    const slice = await screen.findByRole("button", { name: "Slice" });
+    await user.click(screen.getByRole("button", { name: "Speed" }));
+    await user.click(screen.getByText("Advanced settings"));
+    const layer = screen.getByLabelText("Layer height (mm)");
+    await user.clear(layer);
+    await user.type(layer, "0.16");
+    const outer = screen.getByLabelText("Outer wall speed (mm/s)");
+    await user.clear(outer);
+    await user.type(outer, "999");
+    expect(slice).toBeDisabled();
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Functional");
+    expect(screen.getByLabelText("Layer height (mm)")).toHaveValue(0.16);
+    expect(screen.getByLabelText("Outer wall speed (mm/s)")).toHaveValue(999);
+    expect(screen.getByLabelText("Walls")).toHaveValue(6);
+    expect(screen.getByLabelText("Infill (%)")).toHaveValue(30);
+    expect(slice).toBeDisabled();
   });
 });
 

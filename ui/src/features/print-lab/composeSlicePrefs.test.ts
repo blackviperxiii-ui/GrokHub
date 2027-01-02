@@ -3,10 +3,12 @@ import {
   clampOverridesForPurpose,
   composeChipAndPurpose,
   defaultSupportsFor,
+  patchDraftWithChipOverrides,
   purposeConstraintNotes,
+  resolveChipOverrides,
   resolveSupports,
 } from "./composeSlicePrefs";
-import { applyPreset } from "./slotMapping";
+import { applyPreset, draftOf } from "./slotMapping";
 
 const PROCESSES = ["0.12mm Detail @K2", "0.20mm Standard @K2", "0.24mm Draft @K2", "0.20mm Strength @K2"];
 const STANDARD = "0.20mm Standard @K2";
@@ -88,6 +90,52 @@ describe("composeChipAndPurpose", () => {
     expect(withFunctional.overrides).toMatchObject({ walls: 6, infill: 30 });
     expect(withFunctional.supports).toBe(true);
     expect(withFunctional.notes).toContain("Strength stays at Functional floors");
+  });
+
+  it("leaving a stricter Purpose recomputes from chip originals", () => {
+    const chip = applyPreset("speed", PROCESSES, STANDARD);
+    expect(resolveChipOverrides(chip.overrides, "functional")).toMatchObject({ walls: 6, infill: 30 });
+    expect(resolveChipOverrides(chip.overrides, "standard")).toMatchObject({ walls: 2, infill: 10 });
+  });
+
+  it("Strong and Quality own their wall/infill/speed settings under Purpose floors", () => {
+    const strong = applyPreset("strong", PROCESSES, STANDARD);
+    expect(strong.overrides).toMatchObject({ walls: 6, infill: 30 });
+    expect(resolveChipOverrides(strong.overrides, "standard")).toMatchObject({ walls: 6, infill: 30 });
+    expect(resolveChipOverrides(strong.overrides, "articulated")).toMatchObject({ walls: 6, infill: 30 });
+
+    const quality = applyPreset("quality", PROCESSES, STANDARD);
+    expect(quality.overrides).toMatchObject({ outerWallSpeed: 80 });
+    expect(resolveChipOverrides(quality.overrides, "functional")).toMatchObject({ outerWallSpeed: 80 });
+  });
+
+  it("patches only chip keys and leaves manual, Auto-Tune, and invalid draft fields alone", () => {
+    const chip = applyPreset("speed", PROCESSES, STANDARD);
+    const draft = {
+      ...draftOf({ walls: 2, infill: 10, layerHeight: 0.16 }),
+      values: {
+        walls: "2",
+        infill: "10",
+        layerHeight: "0.16",
+        outerWallSpeed: "12x",
+      },
+    };
+    const raised = resolveChipOverrides(chip.overrides, "functional");
+    const patched = patchDraftWithChipOverrides(draft, chip.overrides, raised);
+    expect(patched.values).toEqual({
+      walls: "6",
+      infill: "30",
+      layerHeight: "0.16",
+      outerWallSpeed: "12x",
+    });
+    const restored = resolveChipOverrides(chip.overrides, "standard");
+    const back = patchDraftWithChipOverrides(patched, chip.overrides, restored);
+    expect(back.values).toEqual({
+      walls: "2",
+      infill: "10",
+      layerHeight: "0.16",
+      outerWallSpeed: "12x",
+    });
   });
 
   it("print-in-place keeps supports off when Support is selected", () => {

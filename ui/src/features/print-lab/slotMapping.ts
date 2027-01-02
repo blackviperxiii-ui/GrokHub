@@ -140,11 +140,23 @@ export function applyPreset(
   const plain: SlicePreset = { process: base, purpose: "standard", supports, overrides: {}, calibration: null };
   switch (id) {
     case "quality":
-      return { ...plain, process: nearest(processes, base, layer * 0.6, /\b(detail|optimal|fine|high quality)\b/i), purpose: "decorative" };
+      // Own slower walls; thinner layers come from the detail process.
+      return {
+        ...plain,
+        process: nearest(processes, base, layer * 0.6, /\b(detail|optimal|fine|high quality)\b/i),
+        purpose: "decorative",
+        overrides: { outerWallSpeed: 80 },
+      };
     case "speed":
       return { ...plain, process: nearest(processes, base, layer * 1.2, /\b(draft|speed|fast)\b/i), overrides: { walls: 2, infill: 10 } };
     case "strong":
-      return { ...plain, process: nearest(processes, base, layer, /strength/i), purpose: "functional" };
+      // Own walls/infill so Strong still applies when Purpose stays independent.
+      return {
+        ...plain,
+        process: nearest(processes, base, layer, /strength/i),
+        purpose: "functional",
+        overrides: { walls: 6, infill: 30 },
+      };
     case "support":
       return { ...plain, supports: opts?.pip ? false : true, overrides: { supportStyle: "tree" } };
     case "calibration":

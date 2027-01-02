@@ -16,7 +16,9 @@ import {
   applyPreset, assignSlots, calibratesByDefault, cfsSlot, chooseSlot, draftOf, filamentColor, isSoft, materialOf, nozzleOf,
   OVERRIDE_FIELDS, PRESETS, readOverrides, SLOT_SYSTEMS, slotNames, turnsCalibrationOff, type OverrideDraft, type OverrideKey, type PresetId, type SlotSystem,
 } from "./slotMapping";
-import { clampOverridesForPurpose, purposeConstraintNotes } from "./composeSlicePrefs";
+import {
+  patchDraftWithChipOverrides, purposeConstraintNotes, resolveChipOverrides,
+} from "./composeSlicePrefs";
 import { isPip } from "./pipDetect";
 import type { ModelPose } from "./ViewportScene";
 import { isSendable } from "./sendable";
@@ -589,7 +591,7 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   function pick(id: PresetId) {
     const next = applyPreset(id, options.processes, options.process ?? "", { pip: detectedPip });
     // Priority chip and Purpose stay independent: chip never rewrites Purpose.
-    const overrides = clampOverridesForPurpose(next.overrides, purpose);
+    const overrides = resolveChipOverrides(next.overrides, purpose);
     setPreset(id);
     setProcess(next.process);
     // Null follows Purpose / PIP defaults so Articulated and print-in-place stay off.
@@ -602,18 +604,14 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   }
 
   function changePurpose(next: Purpose) {
-    // Purpose never clears the pressed priority chip; it only raises floors on
-    // whatever overrides are already in the form.
+    // Purpose never clears the pressed chip. Recompute only from the chip's
+    // original keys so leaving a stricter Purpose drops raised floors.
     setPurpose(next);
-    const { overrides: fromDraft } = readOverrides(draft, nozzle);
-    const current: SliceOverrides = {
-      ...presetSettings,
-      ...fromDraft,
-      ...(draft.supportStyle ? { supportStyle: draft.supportStyle } : {}),
-    };
-    const overrides = clampOverridesForPurpose(current, next);
+    if (preset === null) return;
+    const chip = applyPreset(preset, options.processes, options.process ?? "", { pip: detectedPip });
+    const overrides = resolveChipOverrides(chip.overrides, next);
     setPresetSettings(overrides);
-    setDraft(draftOf(overrides));
+    setDraft((shown) => patchDraftWithChipOverrides(shown, chip.overrides, overrides));
   }
 
   const profile = (
