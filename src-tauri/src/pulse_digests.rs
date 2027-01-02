@@ -4,9 +4,9 @@
 //! helper offers.
 //!
 //! Every builder lives in `nyx_core`; this module is the shell's glue.
-//! It runs from the feed clock (one call in `pulse_feed::tick`), behind the
-//! scheduler lease: while the cabin's lease is fresh the shell writes
-//! nothing, and each digest reads the same state file the cabin writes, so
+//! It runs from the feed clock (one call in `pulse_feed::tick`), with or
+//! without a model client, behind the scheduler lease: while the cabin's
+//! lease is fresh the shell writes nothing, and each digest reads the same state file the cabin writes, so
 //! a slot the cabin already filled is skipped here. Settings are the
 //! cabin's own `app.json` keys, read and patched through
 //! `nyx_core::app_json`, so both apps share one set of switches.
@@ -163,6 +163,13 @@ fn post(ctx: &Ctx, card: UpdateCard) -> bool {
 /// same source (or source prefix) goes away first, then the new one lands.
 fn post_digest(ctx: &Ctx, card: UpdateCard, prefix: Option<&str>, exact: Option<&str>) -> bool {
     crate::pulse::post_digest(&ctx.config_dir, card, prefix, exact).unwrap_or(false)
+}
+
+/// Whether a scheduled pass may run now: outside quiet hours, on the clock
+/// the digests use, and with no other app holding the lease.
+pub fn ready(config_dir: &Path, now: u64) -> bool {
+    shell_may_fire(read_lease(config_dir).as_ref(), std::process::id(), now)
+        && !build_ctx(config_dir, now).quiet
 }
 
 /// One feed-clock pass over every digest and offer. Returns how many cards

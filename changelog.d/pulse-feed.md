@@ -1,0 +1,3 @@
+- Pulse: daily and weekly digests and offers now arrive without a Grok sign-in, checked every 15 minutes outside quiet hours.
+- Pulse: the best post stays first on Today, topics you like can reach the explore slots, and reloading the feed keeps the same order for the day.
+- Pulse: a card again tells you when a damaged data file was set aside and where the copy is kept.
