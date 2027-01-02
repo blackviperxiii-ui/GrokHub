@@ -30,17 +30,6 @@ export const CHAT_LANE_SIZES = [
   { width: 7680, height: 4320, tag: "7680x4320" },
 ];
 
-export const CHAT_LANE_VIEWS = [
-  { id: "chat", label: "Chat", logSelector: ".chat-frame > .chat .log", columnSelector: ".chat-frame > .chat" },
-  {
-    id: "chat-objectives",
-    label: "Chat",
-    settings: { chatObjectives: true },
-    logSelector: ".chat-frame > .chat .log",
-    columnSelector: ".chat-frame > .chat",
-  },
-];
-
 const LONG_PROSE =
   "The fan curve on this machine ramps late, so the GPU sits at the top of its thermal range before the fans react. " +
   "Raise the first two points of the curve by about ten percent, keep the idle floor where it is, and leave the top end alone. " +
@@ -75,6 +64,27 @@ export const LONG_TRANSCRIPT = {
     { role: "assistant", text: LONG_PROSE.repeat(2).trim() },
   ],
 };
+
+const QUOTED_TRANSCRIPT = {
+  ...LONG_TRANSCRIPT,
+  lines: LONG_TRANSCRIPT.lines.map((line, i) =>
+    i === 5
+      ? { ...line, replyTo: { id: "lane-quoted", role: "assistant", text: LONG_PROSE.slice(0, 280) } }
+      : line,
+  ),
+};
+
+export const CHAT_LANE_VIEWS = [
+  { id: "chat", label: "Chat", logSelector: ".chat-frame > .chat .log", columnSelector: ".chat-frame > .chat" },
+  {
+    id: "chat-objectives",
+    label: "Chat",
+    settings: { chatObjectives: true },
+    transcript: QUOTED_TRANSCRIPT,
+    logSelector: ".chat-frame > .chat .log",
+    columnSelector: ".chat-frame > .chat",
+  },
+];
 
 // Short enough to stay on screen. The ids give each message its toolbar, and
 // the thought gives the reply the widest one ("Copy with thoughts").
@@ -213,6 +223,54 @@ export function measureChatLane({ logSelector, columnSelector }) {
   out.logScrollWidth = log.scrollWidth;
   out.logClientWidth = log.clientWidth;
 
+  const overflowOffenders = () => {
+    const edge = log.getBoundingClientRect().left + log.clientLeft + log.clientWidth;
+    const past = (right) => right > edge + 1;
+    const nameOf = (el) => el.tagName.toLowerCase() + Array.from(el.classList, (c) => `.${c}`).join("");
+    const found = [];
+    const report = (name, right) => found.push({ name, overPx: Math.round(right - edge) });
+    const reach = (el) => {
+      const r = el.getBoundingClientRect();
+      return el instanceof HTMLElement && el.clientWidth > 0 ? r.left + el.clientLeft + el.scrollWidth : r.right;
+    };
+    const pseudoCulprit = (el, right) => {
+      for (const pseudo of ["::before", "::after"]) {
+        if (getComputedStyle(el, pseudo).content === "none") continue;
+        const off = document.createElement("style");
+        off.textContent = `[data-lane-probe]${pseudo} { content: none !important; }`;
+        el.setAttribute("data-lane-probe", "");
+        document.head.appendChild(off);
+        const without = reach(el);
+        off.remove();
+        el.removeAttribute("data-lane-probe");
+        if (without < right) return pseudo;
+      }
+      return null;
+    };
+    const visit = (el) => {
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.position === "fixed") return;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && past(r.right)) {
+        report(nameOf(el), r.right);
+        return;
+      }
+      if (style.overflowX !== "visible") return;
+      const before = found.length;
+      for (const child of el.children) visit(child);
+      if (found.length > before) return;
+      const right = reach(el);
+      if (past(right)) report(nameOf(el) + (pseudoCulprit(el, right) ?? " (overflowing content)"), right);
+    };
+    for (const child of log.children) visit(child);
+    const widestByName = new Map();
+    for (const o of found) {
+      if (o.overPx > (widestByName.get(o.name)?.overPx ?? 0)) widestByName.set(o.name, o);
+    }
+    return Array.from(widestByName.values()).sort((a, b) => b.overPx - a.overPx);
+  };
+  out.logOverflowOffenders = log.scrollWidth > log.clientWidth + 1 ? overflowOffenders() : [];
+
   const chPx = (el) => {
     const probe = document.createElement("span");
     probe.textContent = "0";
@@ -319,7 +377,9 @@ export function judgeChatLane(view, size, m) {
   }
   if (m.scrollWidth > m.innerWidth + 1) bad("horizontal-overflow", `scrollWidth ${m.scrollWidth} > innerWidth ${m.innerWidth}`);
   if (m.logScrollWidth > m.logClientWidth + 1) {
-    bad("thread-horizontal-overflow", `log scrollWidth ${m.logScrollWidth} > clientWidth ${m.logClientWidth}`);
+    const offenders = m.logOverflowOffenders.slice(0, 5).map((o) => `${o.name} (+${o.overPx}px)`);
+    const named = offenders.length > 0 ? offenders.join(", ") : "no single descendant found";
+    bad("thread-horizontal-overflow", `log scrollWidth ${m.logScrollWidth} > clientWidth ${m.logClientWidth}; past the right edge: ${named}`);
   }
   if (m.logFill < 0.8) {
     bad("chat-lane-fill", `log content ${m.logContentWidth.toFixed(1)}px is ${(m.logFill * 100).toFixed(1)}% of column ${m.columnWidth}px (< 80%)`);
@@ -356,7 +416,7 @@ export async function runChatLaneChecks({ origin, browser, sizes = CHAT_LANE_SIZ
   const rows = [];
   const violations = [];
   for (const view of views) {
-    const { ctx, page, pageErrors } = await openLanePage(browser, origin, { width: sizes[0].width, height: sizes[0].height }, view.settings);
+    const { ctx, page, pageErrors } = await openLanePage(browser, origin, { width: sizes[0].width, height: sizes[0].height }, view.settings, view.transcript);
     try {
       await openNavView(page, view.label);
       for (const size of sizes) {
