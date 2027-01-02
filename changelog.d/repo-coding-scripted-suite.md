@@ -1,0 +1,1 @@
+- Evals: a scripted suite checks how the coding harness behaves in a project chat.

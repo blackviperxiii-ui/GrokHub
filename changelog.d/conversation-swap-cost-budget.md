@@ -1,0 +1,1 @@
+- Router: the local-first policy that picks a local model per conversation and limits time spent swapping models is in place, ahead of being switched on.

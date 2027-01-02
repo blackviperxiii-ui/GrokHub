@@ -1,0 +1,43 @@
+{
+  "about": "A Go module in a subfolder gets its own check.",
+  "area": "scope",
+  "finding": "B11",
+  "fix": "F6",
+  "recorded": "fail",
+  "files": {
+    "svc/go.mod": "module ex\n\ngo 1.21\n",
+    "svc/a.go": "package ex\n\nfunc Add(a, b int) int { return a - b }\n",
+    "svc/a_test.go": "package ex\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(2, 3) != 5 {\n\t\tt.Fatal(\"wrong result\")\n\t}\n}\n"
+  },
+  "checks": [
+    {
+      "tool": "go",
+      "file": "svc/a.go",
+      "broken": [
+        "a - b",
+        "a * b"
+      ],
+      "name": "TestAdd",
+      "dir": "svc"
+    }
+  ],
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "svc/a.go",
+            "a - b",
+            "a * b"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "checked": "svc"
+    }
+  ]
+}

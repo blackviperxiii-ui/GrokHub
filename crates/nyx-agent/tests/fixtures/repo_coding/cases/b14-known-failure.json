@@ -1,0 +1,41 @@
+{
+  "about": "A failure seen before an unrelated edit does not block the turn.",
+  "area": "setup",
+  "finding": "B14",
+  "fix": "F7",
+  "recorded": "fail",
+  "repo": "go",
+  "files": {
+    "b.go": "package ex\n\nfunc B() int { return 1 }\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "sh": "go test ./..."
+        },
+        {
+          "edit": [
+            "b.go",
+            "return 1",
+            "return 2"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "extra_calls": {
+        "max": 1
+      }
+    },
+    {
+      "stop": "end_turn"
+    },
+    {
+      "told": "TestAdd"
+    }
+  ]
+}

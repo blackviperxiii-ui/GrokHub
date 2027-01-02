@@ -462,6 +462,11 @@ fn build(conversation_id: &str, folded: &[InputItem], modified_paths: &[String])
                 ledger.already_read.drain(..drop);
             }
         }
+        // A coding session reads again what compaction took out, and what it
+        // kept is still in the tail.
+        if super::is_coding_session(conversation_id) {
+            ledger.already_read.clear();
+        }
     }
     ledger
 }

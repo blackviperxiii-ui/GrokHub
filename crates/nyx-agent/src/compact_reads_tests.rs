@@ -83,7 +83,11 @@ impl ModelClient for Script {
         if crate::judge::is_judge_request(req) {
             return Ok(reply(&crate::judge::passing_verdict(req)));
         }
-        let mut turn = if req.conversation_id != self.id
+        let summary = req.input.last().is_some_and(|item| {
+            crate::compact::message_text(item).contains(crate::compact::LIKE_CHAT_NOTE)
+        });
+        let mut turn = if summary
+            || req.conversation_id != self.id
             || req.tools.is_empty()
             || req.text_format.is_some()
         {
@@ -197,6 +201,13 @@ impl Chat {
         step: impl FnMut(&ResponsesRequest) -> TurnOutput + Send + 'static,
     ) {
         self.model.steps.lock().unwrap().push_back(Box::new(step));
+    }
+
+    pub(crate) fn on_side(
+        &self,
+        side: impl FnMut(&ResponsesRequest) -> TurnOutput + Send + 'static,
+    ) {
+        *self.model.side.lock().unwrap() = Box::new(side);
     }
 
     /// One user turn; the stop reason it ended with.
