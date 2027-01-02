@@ -1,9 +1,17 @@
 import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { steerTask, stopTask, type TodoWire } from "../../api";
 import { RailProvider } from "../rail/RailContext";
-import { latchRailCompact, RailTodoPlan, TodoPlan, workOrderPhase } from "./TodoPlan";
+import { ChatPlanContext, type ChatPlanContextValue } from "./chatPlanContext";
+import {
+  ChatPlanSummary,
+  latchRailCompact,
+  RailTodoPlan,
+  TodoPlan,
+  workOrderPhase,
+} from "./TodoPlan";
 
 vi.mock("../../api", () => ({
   sessionToggleTodo: vi.fn(),
@@ -405,5 +413,337 @@ describe("TodoPlan", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Open Objectives" }));
     expect(onOpenObjectives).toHaveBeenCalledTimes(2);
+  });
+});
+
+const SAVE_ERROR = "Couldn't save. Try again.";
+const UNSENT = "This helper stopped before your instructions were sent.";
+const DONE: TodoWire[] = TODOS.map((t) => ({ ...t, status: "completed" }));
+
+/** Working helpers, with the given 1-based helpers moved to `status`. */
+function ended(status: string, ...helpers: number[]): TodoWire[] {
+  return orders("working").map((t, i) => (helpers.includes(i + 1) ? { ...t, status } : t));
+}
+
+function typeSteer(helper: number, text: string) {
+  fireEvent.click(screen.getByRole("button", { name: `Steer Work order ${helper}` }));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: text } });
+}
+
+function plan(todos: TodoWire[], conversationId = "c1") {
+  return <TodoPlan todos={todos} surface="rail" conversationId={conversationId} />;
+}
+
+function stubClipboard(writeText: (text: string) => Promise<void>) {
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+}
+
+/** Mirrors how Chat hosts the rail plan: the live plan and its summary are separate components. */
+function chatHost(todos: TodoWire[], over: Partial<ChatPlanContextValue> = {}) {
+  const value: ChatPlanContextValue = {
+    conversationId: "c1",
+    todos,
+    loading: false,
+    planVisible: true,
+    planDismissed: false,
+    planInSummary: false,
+    remote: false,
+    running: true,
+    linked: false,
+    ...over,
+  };
+  return (
+    <ChatPlanContext.Provider value={value}>
+      <RailProvider className="chat-side" bounds={{ width: 320, height: 800 }}>
+        {value.planVisible && value.planInSummary && (
+          <section aria-label="Summary host">
+            <ChatPlanSummary
+              label="Plan stopped · 0/3"
+              expanded={false}
+              onExpandedChange={() => {}}
+              todos={value.todos}
+              conversationId={value.conversationId}
+              surface="rail"
+              markError={value.markDoneError}
+            />
+          </section>
+        )}
+        {value.planVisible && !value.planInSummary && (
+          <RailTodoPlan todos={value.todos} conversationId={value.conversationId} onMarkDone={() => {}} />
+        )}
+      </RailProvider>
+    </ChatPlanContext.Provider>
+  );
+}
+
+describe("TodoPlan Mark done error", () => {
+  it("shows the error under the header of a collapsed and an expanded plan until a retry", () => {
+    const view = (error: string | null) => (
+      <TodoPlan todos={DONE} surface="inline" onMarkDone={() => {}} markDoneError={error} />
+    );
+    const { rerender } = render(view(null));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    rerender(view(SAVE_ERROR));
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe("Couldn't save. Try again.");
+    expect(alert.previousElementSibling).toContainElement(screen.getByRole("button", { name: "Show steps" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Show steps" }));
+    expect(screen.getByRole("checkbox", { name: "Inspect codebase" })).toBeVisible();
+    expect(screen.getAllByRole("alert").map((a) => a.textContent)).toEqual(["Couldn't save. Try again."]);
+
+    rerender(view(null));
+    expect(screen.queryByRole("alert")).toBeNull();
+    rerender(view(""));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows the error once in a summary, moving it into the full plan when expanded", () => {
+    const view = (expanded: boolean) => (
+      <ChatPlanSummary
+        label="✓ Plan done · 3/3"
+        expanded={expanded}
+        onExpandedChange={() => {}}
+        todos={DONE}
+        surface="pill"
+        markError={SAVE_ERROR}
+      />
+    );
+    const { rerender } = render(view(false));
+    expect(screen.getAllByRole("alert").map((a) => a.textContent)).toEqual(["Couldn't save. Try again."]);
+    expect(screen.queryByTestId("todo-plan")).toBeNull();
+
+    rerender(view(true));
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(within(screen.getByTestId("todo-plan")).getByRole("alert").textContent).toBe(
+      "Couldn't save. Try again.",
+    );
+  });
+
+  it("shows the error once through a plan that renders its own summary", () => {
+    render(
+      <TodoPlan
+        todos={DONE}
+        surface="rail"
+        planState="completed"
+        summaryLabel="✓ Plan done · 3/3"
+        markDoneError={SAVE_ERROR}
+      />,
+    );
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "✓ Plan done · 3/3" }));
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(within(screen.getByTestId("todo-plan")).getByRole("alert").textContent).toBe(
+      "Couldn't save. Try again.",
+    );
+  });
+
+  it("shows Chat's error in the rail plan for the same chat only", () => {
+    const { rerender } = render(chatHost(DONE, { markDoneError: SAVE_ERROR }));
+    expect(within(screen.getByTestId("todo-plan")).getByRole("alert").textContent).toBe(
+      "Couldn't save. Try again.",
+    );
+    rerender(
+      <ChatPlanContext.Provider
+        value={{
+          conversationId: "c2",
+          todos: DONE,
+          loading: false,
+          planVisible: true,
+          planDismissed: false,
+          planInSummary: false,
+          remote: false,
+          running: false,
+          linked: false,
+          markDoneError: SAVE_ERROR,
+        }}
+      >
+        {rail(DONE)}
+      </ChatPlanContext.Provider>,
+    );
+    expect(screen.getByTestId("todo-plan")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("TodoPlan unsent Steer instructions", () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+    Reflect.deleteProperty(navigator, "clipboard");
+  });
+
+  it.each(["completed", "cancelled", "failed"])("keeps the exact draft when the helper is %s", (status) => {
+    const { rerender } = render(plan(orders("working")));
+    typeSteer(1, "  use the  cache ");
+    rerender(plan(ended(status, 1)));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByText(UNSENT)).toBeVisible();
+    expect(screen.getByText("use the cache").textContent).toBe("  use the  cache ");
+    expect(steerTask).not.toHaveBeenCalled();
+  });
+
+  it("copies the kept text and confirms on the button", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    stubClipboard(writeText);
+    const { rerender } = render(plan(orders("working")));
+    typeSteer(1, "use the cache");
+    rerender(plan(ended("completed", 1)));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    });
+    expect(writeText.mock.calls).toEqual([["use the cache"]]);
+    expect(screen.getByRole("button", { name: "Copied" })).toBeVisible();
+  });
+
+  it("keeps the text and says so when copying fails", async () => {
+    stubClipboard(() => Promise.reject(new Error("denied")));
+    const { rerender } = render(plan(orders("working")));
+    typeSteer(1, "use the cache");
+    rerender(plan(ended("completed", 1)));
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    expect(await screen.findByText("Couldn't copy. Select the text to copy it.")).toBeVisible();
+    expect(screen.getByText("use the cache")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeVisible();
+  });
+
+  it("leaves focus alone and lets the keyboard reach Copy and Dismiss", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(plan(orders("working")));
+    typeSteer(1, "use the cache");
+    const other = screen.getByRole("button", { name: "Stop Work order 2" });
+    other.focus();
+    rerender(plan(ended("completed", 1)));
+    expect(other).toHaveFocus();
+
+    const copy = screen.getByRole("button", { name: "Copy" });
+    for (let i = 0; i < 12 && document.activeElement !== copy; i += 1) await user.tab();
+    expect(copy).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Dismiss" })).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(screen.queryByText(UNSENT)).toBeNull();
+  });
+
+  function twoKept() {
+    const view = render(plan(orders("working")));
+    typeSteer(1, "first draft");
+    view.rerender(plan(ended("completed", 1)));
+    typeSteer(2, "second draft");
+    expect(screen.getByText("first draft")).toBeVisible();
+    view.rerender(plan(ended("completed", 1, 2)));
+    return view;
+  }
+
+  it("dismisses only the chosen message", () => {
+    twoKept();
+    const first = screen.getByRole("group", { name: /first draft/ });
+    fireEvent.click(within(first).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText("first draft")).toBeNull();
+    expect(screen.getByText("second draft")).toBeVisible();
+    expect(screen.getAllByText(UNSENT)).toHaveLength(1);
+  });
+
+  it("drops every kept message when the chat changes", () => {
+    const { rerender } = twoKept();
+    rerender(plan(ended("completed", 1, 2), "c2"));
+    expect(screen.queryByText(UNSENT)).toBeNull();
+    rerender(plan(ended("completed", 1, 2), "c1"));
+    expect(screen.queryByText(UNSENT)).toBeNull();
+  });
+
+  it("drops an open draft when the chat changes, even if that helper is not running there", () => {
+    const { rerender } = render(plan(orders("working")));
+    typeSteer(1, "for the first chat");
+    rerender(plan(orders("done"), "c2"));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByText(UNSENT)).toBeNull();
+    expect(screen.queryByText("for the first chat")).toBeNull();
+  });
+
+  it("shows nothing for a blank or cancelled draft", () => {
+    const { rerender } = render(plan(orders("working")));
+    typeSteer(1, "   ");
+    rerender(plan(ended("completed", 1)));
+    typeSteer(2, "cancelled draft");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    typeSteer(3, "escaped draft");
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Escape" });
+    rerender(plan(orders("done")));
+    expect(screen.getByText("3/3")).toBeVisible();
+    expect(screen.queryByText(UNSENT)).toBeNull();
+  });
+
+  it("shows nothing for instructions that were sent", async () => {
+    vi.mocked(steerTask).mockResolvedValueOnce({} as never);
+    const { rerender } = render(plan(orders("working")));
+    typeSteer(1, "sent draft");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+    expect(steerTask).toHaveBeenCalledWith("c1", "s1", "sent draft");
+    rerender(plan(orders("done")));
+    expect(screen.queryByText(UNSENT)).toBeNull();
+  });
+
+  it.each([
+    ["succeeds", 0],
+    ["fails", 1],
+  ])("waits for an in-flight send that %s after the helper ends", async (outcome, kept) => {
+    let settle!: () => void;
+    vi.mocked(steerTask).mockReturnValueOnce(
+      new Promise((resolve, reject) => {
+        settle = () => (outcome === "succeeds" ? resolve({} as never) : reject(new Error("gone")));
+      }),
+    );
+    const { rerender } = render(plan(orders("working")));
+    typeSteer(1, "late draft");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    rerender(plan(ended("completed", 1)));
+    expect(screen.queryByText(UNSENT)).toBeNull();
+    typeSteer(2, "next draft");
+    await act(async () => settle());
+    expect(screen.queryAllByText("late draft")).toHaveLength(kept);
+    expect(screen.getByRole("textbox")).toHaveValue("next draft");
+  });
+
+  it("keeps the draft visible when the plan turns into its own summary", () => {
+    const view = (todos: TodoWire[], state: "active" | "completed") => (
+      <TodoPlan
+        todos={todos}
+        surface="rail"
+        conversationId="c1"
+        planState={state}
+        summaryLabel={state === "completed" ? "✓ Plan done · 3/3" : undefined}
+      />
+    );
+    const { rerender } = render(view(orders("working"), "active"));
+    typeSteer(1, "use the cache");
+    rerender(view(orders("done"), "completed"));
+    expect(within(screen.getByTestId("todo-plan-summary")).getByText("use the cache")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "✓ Plan done · 3/3" }));
+    expect(screen.getAllByText("use the cache")).toHaveLength(1);
+  });
+
+  it("carries the draft across Chat's swap from the live plan to the summary", () => {
+    const { rerender } = render(chatHost(orders("working")));
+    typeSteer(1, "use the cache");
+    rerender(chatHost(orders("working"), { planInSummary: true }));
+    expect(within(screen.getByTestId("todo-plan-summary")).getByText("use the cache")).toBeVisible();
+
+    // Mark done hides the plan while saving and restores it on failure.
+    rerender(chatHost([], { planVisible: false, planDismissed: true }));
+    rerender(chatHost(orders("working"), { planInSummary: true, markDoneError: SAVE_ERROR }));
+    expect(screen.getByText("use the cache")).toBeVisible();
+  });
+
+  it("forgets kept text when Chat moves to a chat without a plan", () => {
+    const { rerender } = render(chatHost(orders("working")));
+    typeSteer(1, "use the cache");
+    rerender(chatHost(ended("completed", 1)));
+    expect(screen.getByText("use the cache")).toBeVisible();
+    rerender(chatHost([], { conversationId: "c2", planVisible: false }));
+    rerender(chatHost(ended("completed", 1)));
+    expect(screen.queryByText(UNSENT)).toBeNull();
   });
 });
