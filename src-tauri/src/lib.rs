@@ -141,6 +141,7 @@ pub mod memory;
 mod mission;
 pub mod model_library;
 pub mod model_wait;
+pub mod mod_keys;
 pub mod mods;
 pub mod mods_agent;
 pub mod mods_art;
@@ -6792,6 +6793,9 @@ pub fn run() {
             commands::games::mods_not_for_me,
             commands::games::mods_hide_game,
             mods_art::mods_icon,
+            mod_keys::mods_keys,
+            mod_keys::mods_save_key,
+            mod_keys::mods_forget_key,
             mods_install::mods_files,
             mods_install::mods_requested,
             mods_install::mods_drop_request,
