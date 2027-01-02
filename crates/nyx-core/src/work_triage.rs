@@ -200,13 +200,19 @@ pub struct QueueGate {
     pub bg_live: usize,
     /// Why the game guard says wait (a game or an anti-cheat is running).
     pub game: Option<String>,
+    /// Halt still holds background work.
+    pub halted: bool,
     /// The agent can take a run (signed in, a model chosen).
     pub agent_ready: bool,
 }
 
-/// Why the queue waits, or `None` when the next card may start. The game guard
-/// comes first: a queued run never starts while a protected game runs.
+/// Why the queue waits, or `None` when the next card may start. Halt and the
+/// game guard come first: a queued run never starts under Halt or while a
+/// protected game runs.
 pub fn queue_wait(g: &QueueGate) -> Option<String> {
+    if g.halted {
+        return Some("Waits while Halt is on.".into());
+    }
     if let Some(why) = g.game.as_ref() {
         return Some(why.clone());
     }
@@ -677,6 +683,14 @@ mod tests {
     #[test]
     fn the_queue_waits_for_a_game_the_chat_another_queued_run_and_room() {
         assert_eq!(queue_wait(&clear_gate()), None);
+        let halted = QueueGate {
+            halted: true,
+            ..clear_gate()
+        };
+        assert_eq!(
+            queue_wait(&halted).as_deref(),
+            Some("Waits while Halt is on.")
+        );
         let game = QueueGate {
             game: Some("A protected game is running.".into()),
             ..clear_gate()

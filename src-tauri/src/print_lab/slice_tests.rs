@@ -131,6 +131,90 @@ fn the_picker_lists_every_bundled_printer_and_starts_on_the_k2_plus() {
 }
 
 #[test]
+fn the_page_reads_whether_a_printer_has_a_cfs() {
+    let lab = Lab::new("has-cfs");
+    let sent = |machine| serde_json::to_value(options(&lab.0, machine).unwrap()).unwrap();
+    assert_eq!(sent(K2)["hasCfs"], json!(true));
+    assert_eq!(
+        sent("Creality Ender-3 V2 0.4 nozzle")["hasCfs"],
+        json!(false)
+    );
+}
+
+/// Save "Shop printer", a Moonraker printer whose `/info` reports `code`.
+fn save_printer(lab: &Lab, code: &'static str) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let mut header = String::new();
+            while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                header.clear();
+            }
+            let body = match line.split(' ').nth(1).unwrap_or("") {
+                "/info" => json!({"model": code, "mac": "AA:BB:CC:00:11:22"}),
+                "/server/info" => json!({"result": {"klippy_state": "ready"}}),
+                path if path.starts_with("/printer/objects/query") => json!({"result": {
+                    "status": {"webhooks": {"state": "ready"},
+                        "print_stats": {"state": "standby", "filename": ""}}}}),
+                _ => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+            }
+            .to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let mut fleet = nyx_core::creality::Fleet::default();
+    fleet.put(
+        serde_json::from_value(json!({"name": "Shop printer", "link": {"lan": {
+            "ip": "127.0.0.1",
+            "ports": {"web": port, "moonraker": port, "stock": 1, "halot": 1, "octoprint": 1},
+        }}}))
+        .unwrap(),
+    );
+    fleet.save(&lab.0).unwrap();
+}
+
+#[test]
+fn the_code_a_printer_reports_shows_as_its_catalog_model() {
+    let lab = Lab::new("model-code");
+    save_printer(&lab, "F012");
+    let view = crate::print_lab::telemetry_view(&lab.0, "Shop printer").unwrap();
+    assert_eq!(view.model.as_deref(), Some("Creality K2 Pro"));
+    assert_eq!(
+        catalog(&lab.0).unwrap().default_machine,
+        "Creality K2 Pro 0.4 nozzle"
+    );
+
+    let lab = Lab::new("model-unknown");
+    save_printer(&lab, "F999");
+    let view = crate::print_lab::telemetry_view(&lab.0, "Shop printer").unwrap();
+    assert_eq!(view.model.as_deref(), Some("F999"));
+}
+
+#[test]
+fn the_first_catalog_asks_a_saved_printer_for_its_model() {
+    let lab = Lab::new("model-first");
+    save_printer(&lab, "F012");
+    assert_eq!(
+        opening_catalog(&lab.0).unwrap().default_machine,
+        "Creality K2 Pro 0.4 nozzle"
+    );
+}
+
+#[test]
 fn a_slice_that_cannot_run_is_refused_before_it_starts() {
     let lab = Lab::new("refused");
     let refuse = |change: &dyn Fn(&mut Value), why: &str| {

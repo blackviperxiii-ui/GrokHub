@@ -66,6 +66,7 @@ pub use preflight::{
 pub use preflight::{
     HalotAction, HalotConfirmation, HalotDraft, HalotFile, HalotOutcome, HALOT_OVERWRITE_WARNING,
 };
+pub(crate) use router::coded_model;
 pub use router::{is_k2_plus, probe, Bucket, Fingerprint, ProbeError};
 pub use stock::format_error;
 pub use telemetry::{

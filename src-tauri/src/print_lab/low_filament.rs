@@ -211,6 +211,7 @@ mod tests {
             }],
             bytes: None,
             manual_pa: false,
+            printer_model: None,
         };
         let request = SendPrepareRequest {
             file: "part.gcode".into(),

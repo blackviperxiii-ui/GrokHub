@@ -8,7 +8,8 @@ import { PAGE_ERROR_MESSAGE } from "./features/page-boundary/ErrorCard";
 import settingsCss from "./features/settings/Settings.css?raw";
 import settingsSource from "./Settings.tsx?raw";
 import stylesCss from "./styles.css?raw";
-import { searchSettings } from "./features/settings/settingsSearchIndex";
+import { availableSettingsEntries, searchSettings } from "./features/settings/settingsSearchIndex";
+import * as attachApi from "./browserAttachApi";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn<() => Promise<Shape>>(),
@@ -497,6 +498,23 @@ describe("Settings", () => {
     await screen.findByText(GENERAL_EMPTY);
     expect(screen.queryByText(haltKeysNote())).toBeNull();
     expect(api.getHaltKeys).not.toHaveBeenCalled();
+  });
+
+  it("a computer without desktop control keeps the browser setting only", async () => {
+    const spy = vi.spyOn(attachApi, "getBrowserAttach").mockResolvedValue({
+      endpoint: "http://127.0.0.1:9222",
+      origins: [],
+      active: false,
+      problem: null,
+    });
+    const caps = { ...BASICS, desktopControl: false, desktopApp: true };
+    render(<Settings caps={caps} />);
+    expect(await screen.findByRole("group", { name: "Your browser" })).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: /control the desktop/ })).toBeNull();
+    const ids = availableSettingsEntries(caps).map((entry) => entry.id);
+    expect(ids).toContain("general-browser-attach");
+    expect(ids).not.toContain("general-desktop-control");
+    spy.mockRestore();
   });
 
   it("General has no Save button, and Save key is not a call to action", async () => {

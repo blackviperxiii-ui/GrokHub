@@ -41,6 +41,15 @@ mod imp {
                     .to_string()
             })
         });
+        let problem = problem.or_else(|| {
+            (on && display.is_none()).then(|| match bot_desktop::shared_error() {
+                Some(why) => format!(
+                    "Bot Desktop isn't running: {why}. Desktop steps wait until it starts or you turn it off."
+                ),
+                None => "Bot Desktop isn't running. It starts again with the next desktop step."
+                    .to_string(),
+            })
+        });
         BotDesktopView {
             supported: true,
             on,
@@ -49,18 +58,34 @@ mod imp {
         }
     }
 
-    /// Starts or stops the screen. An error says why it couldn't start.
+    /// Starts or stops the screen. An error says why it couldn't start, and
+    /// the screen is then off, as the switch will be.
     pub fn apply(config_dir: &Path, on: bool) -> Result<(), String> {
         if on {
-            bot_desktop::start_shared(&dir(config_dir)).map(|_| ())
+            bot_desktop::start_shared(&dir(config_dir))
+                .map(|_| ())
+                .inspect_err(|_| {
+                    bot_desktop::stop_shared();
+                })
         } else {
             bot_desktop::stop_shared();
             Ok(())
         }
     }
 
+    /// Brings back the screen the saved switch has on. It is wanted before
+    /// this returns, so no desktop step reaches the user's screen meanwhile,
+    /// and it stays wanted when the start fails.
+    pub fn resume(config_dir: &Path) {
+        let dir = dir(config_dir);
+        bot_desktop::want_shared(&dir);
+        std::thread::spawn(move || {
+            let _ = bot_desktop::wanted_shared();
+        });
+    }
+
     pub fn stop() {
-        bot_desktop::stop_shared();
+        bot_desktop::close_shared();
     }
 
     /// The screen as it is now, scaled for the preview.
@@ -92,6 +117,8 @@ mod imp {
         }
     }
 
+    pub fn resume(_config_dir: &Path) {}
+
     pub fn stop() {}
 
     pub fn frame() -> Option<String> {
@@ -99,7 +126,7 @@ mod imp {
     }
 }
 
-pub use imp::{apply, frame, stop, view};
+pub use imp::{apply, frame, resume, stop, view};
 
 /// How wide the preview is drawn.
 pub const PREVIEW_WIDTH: u32 = 640;
@@ -155,6 +182,47 @@ mod tests {
             dir(Path::new("/home/user/.config/app")),
             Path::new("/home/user/.config/app/bot-desktop")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_screen_that_failed_at_launch_says_why_and_stays_private() {
+        use nyx_agent::DesktopOps;
+        let config =
+            std::env::temp_dir().join(format!("grokhub-bot-screen-down-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&config);
+        std::fs::create_dir_all(&config).unwrap();
+        // A file where the folder goes: the screen can't start.
+        std::fs::write(dir(&config), "").unwrap();
+
+        resume(&config);
+        assert!(nyx_desktop::bot_desktop::wanted_shared().is_err());
+        let down = view(true, None);
+        assert!(down.on);
+        assert_eq!(down.display, None);
+        let problem = down.problem.expect("a problem");
+        let want = if nyx_desktop::bot_desktop::Server::installed().is_some() {
+            "Bot Desktop isn't running: Bot Desktop folder"
+        } else {
+            "Needs Xvnc"
+        };
+        assert!(problem.starts_with(want), "{problem}");
+        let step =
+            nyx_desktop::AppDesktop::new().call("move", &serde_json::json!({"x": 5, "y": 5}));
+        assert!(step.failed);
+        assert!(
+            step.text.contains("Bot Desktop isn't running"),
+            "{}",
+            step.text
+        );
+
+        // The switch itself falls back to off when the screen can't start.
+        assert!(apply(&config, true).is_err());
+        assert_eq!(
+            nyx_desktop::bot_desktop::wanted_shared().map(|d| d.is_some()),
+            Ok(false)
+        );
+        let _ = std::fs::remove_dir_all(&config);
     }
 
     #[cfg(target_os = "linux")]

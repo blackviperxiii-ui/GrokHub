@@ -2872,10 +2872,10 @@ mod tests {
         let done = reflect_with(&dir, Some("shell-scratch-a-b"), || None).unwrap();
         assert_eq!(done.status, "Scratch — no reflect");
         assert!(done.diff.is_empty());
-        // The notes backend (an app.json with no memory_backend) and a
+        // The notes backend (memory_backend "legacy") and a
         // scratch last chat: Reflect still reads every other chat, and the
         // fact shows on Personal.
-        std::fs::write(dir.join("app.json"), "{}").unwrap();
+        std::fs::write(dir.join("app.json"), r#"{"memory_backend":"legacy"}"#).unwrap();
         said("shell-scratch-c-d", "I live on Mars");
         said("shell-b", "I play after the kids are in bed");
         let mut saved = crate::settings::load(&dir);

@@ -788,3 +788,160 @@ fn a_resume_of_a_browser_session_does_not_screenshot() {
     );
     assert_eq!(shots(&calls), Vec::<String>::new());
 }
+
+const HOLDER_ENV: &str = "NYX_TEST_RUN_HOLDER";
+
+/// The other process of the next test: resumes card `a-1` and holds it.
+#[test]
+fn holds_a_run_for_the_parent_test() {
+    let Some(dir) = std::env::var_os(HOLDER_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let _held = prepare(&dir, "a-1", "grok-4.7", ALWAYS, false, &intact_s1, 0, NOW).expect("a-1");
+    std::fs::write(dir.join("held"), "").expect("held");
+    std::thread::sleep(std::time::Duration::from_secs(120));
+}
+
+#[test]
+fn a_run_another_process_holds_is_left_alone_until_that_process_dies() {
+    let dir = temp_dir("other-pid");
+    let job = automation(&dir);
+    let mut c = interrupted("a-1", WorkKind::Automation, PermissionMode::Ask);
+    c.automation = Some(job.clone());
+    seed(&dir, vec![c]);
+    let mut child = nyx_core::proc_util::command(std::env::current_exe().expect("exe"))
+        .args([
+            "run_resume::tests::holds_a_run_for_the_parent_test",
+            "--exact",
+        ])
+        .env(HOLDER_ENV, &dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let held = (0..1500).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        dir.join("held").exists()
+    });
+    assert!(held, "the other process never started its run");
+
+    assert_eq!(
+        crate::automations::interrupt_board_orphans(&dir),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        crate::automations::interrupt_dead_runs(&dir),
+        Vec::<String>::new()
+    );
+    assert_eq!(card(&dir, "a-1").status, BoardStatus::InProgress);
+    assert!(auto_picks(&dir, NOW).is_empty());
+    assert_eq!(
+        Running::claim_in(&dir, &job).err().as_deref(),
+        Some("That automation is already running.")
+    );
+
+    child.kill().expect("kill");
+    child.wait().expect("reap");
+    // Windows may free a dead process's lock a moment late.
+    let mut cut = Vec::new();
+    for _ in 0..100 {
+        cut = crate::automations::interrupt_dead_runs(&dir);
+        if !cut.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(cut, ["a-1"]);
+    let c = card(&dir, "a-1");
+    assert_eq!(c.status, BoardStatus::Blocked);
+    assert_eq!(
+        c.run_state.interrupted.map(|i| i.cause),
+        Some(InterruptCause::Restart)
+    );
+    assert_eq!(auto_picks(&dir, NOW).len(), 1);
+
+    // While that job runs elsewhere, the card waits with its try unspent.
+    let elsewhere = nyx_core::scheduler_lease::RunLock::take(&dir, &job).expect("free");
+    assert!(auto_picks(&dir, NOW).is_empty());
+    drop(elsewhere);
+    assert_eq!(auto_picks(&dir, NOW).len(), 1);
+}
+
+fn halt(dir: &Path, at: u64) {
+    std::fs::write(
+        dir.join(nyx_core::desktop_mcp::HALT_STAMP_FILE),
+        at.to_string(),
+    )
+    .expect("stamp");
+}
+
+#[cfg(desktop)]
+#[test]
+fn nothing_auto_resumes_under_halt() {
+    let dir = temp_dir("halt-hold");
+    seed(
+        &dir,
+        vec![interrupted(
+            "b-1",
+            WorkKind::Background,
+            PermissionMode::Ask,
+        )],
+    );
+    halt(&dir, NOW);
+    assert!(auto_picks(&dir, NOW + 5_000).is_empty());
+    crate::night::note_send(&dir, NOW + 6_000);
+    assert_eq!(auto_picks(&dir, NOW + 10_000).len(), 1);
+}
+
+/// Presses Halt from another process, then waits to be stopped.
+struct HaltedElsewhere(PathBuf);
+
+impl ModelClient for HaltedElsewhere {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        cancel: &CancelToken,
+        _sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<TurnOutput, ClientError> {
+        halt(&self.0, nyx_core::now_ms());
+        for _ in 0..1000 {
+            if cancel.is_cancelled() {
+                return Err(ClientError::Cancelled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(TurnOutput {
+            text: "Never stopped.".into(),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+#[test]
+fn a_halt_from_another_process_stops_an_automation_run() {
+    let (dir, workspace) = (temp_dir("halt-cfg"), temp_dir("halt-ws"));
+    let id = automation(&dir);
+    let job = crate::automations::load(&dir).expect("load").remove(0);
+    assert_eq!(job.id, id);
+    let done = crate::automations::execute(
+        &dir,
+        &job,
+        Arc::new(HaltedElsewhere(dir.clone())),
+        "grok-4.7",
+        workspace,
+        RunGate::BACKGROUND,
+    );
+    assert!(done.stopped(), "{done:?}");
+    crate::automations::settle_run(&dir, &id, &done).expect("settle");
+    let row = crate::automations::load(&dir).expect("load").remove(0);
+    assert_eq!(row.health.outcome, nyx_core::AutoOutcome::Stopped);
+    let c = wr::read_board_file(&wr::board_path(&dir))
+        .expect("board")
+        .remove(0);
+    assert_eq!(c.status, BoardStatus::Blocked);
+    assert_eq!(c.run_state.interrupted, None);
+    assert_eq!(
+        c.checkpoint.map(|cp| cp.blocker).as_deref(),
+        Some(wr::STOPPED_BLOCKER)
+    );
+}

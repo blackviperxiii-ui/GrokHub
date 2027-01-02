@@ -224,6 +224,65 @@ pub fn attach_chip_label(kind: AttachKind, name: &str) -> String {
     format!("{word} {name}")
 }
 
+/// The chip label ([`attach_chip_label`]) of the file one
+/// [`attach_send_line`] names, or `None` for any other line.
+pub fn attach_chip_of_line(line: &str) -> Option<String> {
+    let line = line.trim();
+    if let Some(name) = line.strip_prefix("from reference ") {
+        return (attach_kind(name) == AttachKind::Image)
+            .then(|| attach_chip_label(AttachKind::Image, name));
+    }
+    let (head, tail) = line.split_once(" is on this computer at ")?;
+    let model = tail
+        .rsplit_once(" It is ")
+        .filter(|(_, size)| {
+            size.strip_suffix(" bytes.")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map_or(tail, |(before, _)| before);
+    [
+        (AttachKind::Video, "Video ", tail, ". Look at it."),
+        (AttachKind::Doc, "Document ", tail, ". Read it."),
+        (
+            AttachKind::Model,
+            "3D model ",
+            model,
+            ". Use the 3D tools on it, not read_file.",
+        ),
+        (
+            AttachKind::Text,
+            "File ",
+            tail,
+            ". Read it yourself. Do not ask for the contents to be pasted.",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(kind, word, tail, end)| {
+        let name = head.strip_prefix(word).filter(|name| !name.is_empty())?;
+        tail.strip_suffix(end).filter(|path| !path.is_empty())?;
+        Some(attach_chip_label(kind, name))
+    })
+}
+
+/// A sent message split into the words typed and the chip labels of the
+/// files attached after them. `is_image` knows the lines that stand for a
+/// picture itself; those are dropped too.
+pub fn split_attached(text: &str, is_image: impl Fn(&str) -> bool) -> (&str, Vec<String>) {
+    let mut rest = text.trim_end();
+    let mut chips = Vec::new();
+    while !rest.is_empty() {
+        let (before, line) = rest.rsplit_once('\n').unwrap_or(("", rest));
+        if let Some(chip) = attach_chip_of_line(line) {
+            chips.push(chip);
+        } else if !is_image(line.trim()) {
+            break;
+        }
+        rest = before;
+    }
+    chips.reverse();
+    (rest.trim_end(), chips)
+}
+
 pub fn append_composer(existing: &str, incoming: &str) -> String {
     let incoming = incoming.trim_end();
     if incoming.is_empty() {
@@ -787,5 +846,40 @@ mod tests {
             q.items()[2].status,
             PendingItemStatus::Valid(PendingFileRole::Document)
         );
+    }
+
+    #[test]
+    fn sent_attachment_lines_split_from_the_typed_words() {
+        let sent = [
+            "what is this",
+            &attach_send_line(AttachKind::Image, "a.PNG", "/tmp/a.PNG"),
+            &attach_send_line(AttachKind::Video, "b.mp4", "/tmp/b.mp4"),
+            &attach_send_line(AttachKind::Doc, "c.pdf", "/tmp/c.pdf"),
+            &format!(
+                "{} It is 12 bytes.",
+                attach_send_line(AttachKind::Model, "d.stl", "/tmp/d.stl")
+            ),
+            &attach_send_line(AttachKind::Text, "e.md", "/tmp/e.md"),
+            "[image]",
+        ]
+        .join("\n");
+        let (words, chips) = split_attached(&sent, |line| line == "[image]");
+        assert_eq!(words, "what is this");
+        assert_eq!(
+            chips,
+            [
+                "Picture a.PNG",
+                "Video b.mp4",
+                "Document c.pdf",
+                "3D model d.stl",
+                "File e.md"
+            ]
+        );
+        for typed in [
+            "from reference material",
+            "File x is on this computer at home.",
+        ] {
+            assert_eq!(split_attached(typed, |_| false), (typed, Vec::new()));
+        }
     }
 }

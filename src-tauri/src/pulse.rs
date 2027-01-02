@@ -1714,14 +1714,15 @@ pub struct Seed {
 }
 
 /// A card's own chat: the same conversation every time it is opened, so
-/// "check into it" means this card. Ids are folder names, so only letters,
+/// "check into it" means this card. It carries History's prefix, so it lists,
+/// reopens and deletes like any chat. Ids are folder names, so only letters,
 /// digits, `-` and `_` stay, 64 at most.
 pub fn card_chat_id(id: &str) -> String {
     let clean: String = id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    let mut out = format!("pulse-{clean}");
+    let mut out = format!("{}pulse-{clean}", crate::history::PREFIX);
     out.truncate(64);
     out
 }
@@ -1752,7 +1753,7 @@ pub fn discuss(config_dir: &Path, id: &str, now_ms: u64) -> Result<Seed, String>
         nyx_core::pulse_writer::discuss_seed(&card)
     };
     Ok(Seed {
-        conversation_id: card_chat_id(&card.id),
+        conversation_id: crate::history::live_pulse_chat(config_dir, &card_chat_id(&card.id)),
         text,
         carry,
     })
@@ -1786,7 +1787,7 @@ pub fn offer(config_dir: &Path, id: &str, index: usize, now_ms: u64) -> Result<S
     }
     engaged(config_dir, &card, now_ms)?;
     Ok(Seed {
-        conversation_id: card_chat_id(&card.id),
+        conversation_id: crate::history::live_pulse_chat(config_dir, &card_chat_id(&card.id)),
         text: prompt,
         carry: card_context(&card),
     })
@@ -2177,7 +2178,7 @@ mod tests {
 
         // Discuss and the fixes open the card's own chat, carrying its report.
         let seed = discuss(&d.config, "crash-1", NOW).expect("discuss");
-        assert_eq!(seed.conversation_id, "pulse-crash-1");
+        assert_eq!(seed.conversation_id, "shell-pulse-crash-1");
         assert_eq!(seed.text, DISCUSS_ASK);
         let carry = seed.carry.expect("carry");
         assert!(
@@ -2185,14 +2186,14 @@ mod tests {
             "{carry}"
         );
         let fix = offer(&d.config, "crash-1", 1, NOW).expect("offer");
-        assert_eq!(fix.conversation_id, "pulse-crash-1");
+        assert_eq!(fix.conversation_id, "shell-pulse-crash-1");
         assert_eq!(fix.text, "Restart the bluetooth service.");
         assert_eq!(fix.carry.as_deref(), Some(carry.as_str()));
         assert_eq!(
             offer(&d.config, "crash-1", 2, NOW).map(|s| s.text),
             Err("That fix is gone from the card. The page now shows what is left.".to_string())
         );
-        assert_eq!(card_chat_id("a/b:c"), "pulse-abc");
+        assert_eq!(card_chat_id("a/b:c"), "shell-pulse-abc");
         assert_eq!(card_chat_id(&"x".repeat(80)).len(), 64);
     }
 
@@ -2972,7 +2973,7 @@ mod tests {
         let page = act(&d.config, "post-1", Act::Love, &day(), NOW).expect("love");
         assert!(page.feed[0].loved);
         let seed = discuss(&d.config, "post-1", NOW + 1).expect("discuss");
-        assert_eq!(seed.conversation_id, "pulse-post-1");
+        assert_eq!(seed.conversation_id, "shell-pulse-post-1");
         assert_eq!(seed.carry, None);
         assert_eq!(
             seed.text,

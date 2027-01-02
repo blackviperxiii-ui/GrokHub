@@ -78,6 +78,13 @@ fn catalog(config: &Path) -> Result<SlicerCatalog, String> {
     })
 }
 
+/// The catalog the Slicer tab opens with. The tab keeps the printer it is
+/// given, so a saved printer's model has to be known first.
+fn opening_catalog(config: &Path) -> Result<SlicerCatalog, String> {
+    nyx_core::print3d::profiles::learn_models(config);
+    catalog(config)
+}
+
 #[derive(Debug, Serialize)]
 pub struct FilamentOption {
     name: String,
@@ -89,6 +96,7 @@ pub struct FilamentOption {
 /// The presets that fit one printer and nozzle. `process` and `filament` are
 /// where the pickers start; `None` when the vendor's default doesn't fit.
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SlicerOptions {
     processes: Vec<String>,
     filaments: Vec<FilamentOption>,
@@ -632,7 +640,7 @@ pub(crate) async fn print_lab_slicer_catalog(
 ) -> Result<SlicerCatalog, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    off_main(move || catalog(&dir)).await?
+    off_main(move || opening_catalog(&dir)).await?
 }
 
 #[tauri::command]

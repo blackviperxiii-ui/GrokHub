@@ -1,0 +1,3 @@
+- Updates: quitting soon after an update no longer counts as a failed start, so a working update isn't rolled back.
+- Updates: rollback and Go back now work on macOS, and Go back shuts the app down cleanly first.
+- Updates: an update waiting for a print installs within about a minute of the print ending, without extra release checks. Switching channels cancels it, and it never installs a different release.
