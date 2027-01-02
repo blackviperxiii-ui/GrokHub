@@ -67,6 +67,8 @@ describe("Claude (your plan)", () => {
     await userEvent.click(await screen.findByRole("button", ALLOW_FOR_CHATS));
     const ask = screen.getByRole("group", { name: "Allow chats on your Claude plan" });
     expect(ask).toHaveTextContent(CLAUDE_ALLOW);
+    expect(ask).toHaveTextContent("deletes are backed up first, your deny rules apply");
+    expect(ask).not.toHaveTextContent("asks you in the chat");
     expect(api.setClaudePlanAllowed).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: "Allow" }));
     expect(api.setClaudePlanAllowed).toHaveBeenCalledWith(true);

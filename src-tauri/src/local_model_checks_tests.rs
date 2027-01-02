@@ -372,3 +372,71 @@ fn a_finished_check_sets_the_settings_note_itself() {
     assert_eq!(note(), "");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Hugging Face's API as the live fetcher treats its JSON: `page` refuses it
+/// and `source` serves it. `None` is a failed request.
+struct JsonApi(Option<String>);
+
+impl pulse_feed::Net for JsonApi {
+    fn source(&self, req: &ps::SourceReq, _: Option<&ps::CacheEntry>) -> ps::Fetched {
+        match &self.0 {
+            Some(body) if req.url == lm::releases_url("huihui-ai") && req.topic.is_none() => {
+                ps::Fetched::Body {
+                    body: body.clone(),
+                    etag: None,
+                    last_modified: None,
+                }
+            }
+            _ => ps::Fetched::Failed("HTTP 503".into()),
+        }
+    }
+
+    fn page(&self, _: &str) -> Result<String, String> {
+        Err("not a web page".into())
+    }
+
+    fn image(&self, _: &str) -> Result<Vec<u8>, pulse_feed::FetchErr> {
+        Err(pulse_feed::FetchErr::Gone("HTTP 404".into()))
+    }
+}
+
+#[test]
+fn a_new_release_posts_from_hugging_faces_json() {
+    let dir = turned_on("json");
+    let posted = RefCell::new(Vec::new());
+    let post = |card: nyx_core::UpdateCard| {
+        posted.borrow_mut().push(card.title);
+        Ok(true)
+    };
+    let check = |week: u64, api: JsonApi| {
+        let mut get = |url: &str| get_with(&api, url);
+        check_if_due(
+            &dir,
+            NOW + week * lm::CHECK_EVERY_MS,
+            &gaming_pc,
+            &mut get,
+            &post,
+        )
+    };
+    assert_eq!(
+        check(0, JsonApi(Some(RELEASES.into()))).as_deref(),
+        Some("Checked. 1 new for this PC.")
+    );
+    let newer = r#"[{"id":"huihui-ai/Huihui-Phi-4-14B-abliterated-GGUF"}]"#;
+    assert_eq!(
+        check(1, JsonApi(Some(newer.into()))).as_deref(),
+        Some("Checked. 1 new for this PC.")
+    );
+    assert_eq!(
+        *posted.borrow(),
+        vec![
+            "Gemma 4 26B-A4B fits this PC".to_string(),
+            "New on Hugging Face: Huihui-Phi-4-14B-abliterated-GGUF".to_string()
+        ]
+    );
+    assert_eq!(
+        get_with(&JsonApi(None), &lm::releases_url("huihui-ai")),
+        Err("HTTP 503".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

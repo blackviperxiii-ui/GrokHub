@@ -1,0 +1,4 @@
+- The goal you pin with `/goal` now reaches the model in your chats, and `/goal clear` removes it from the next message on.
+- `/context` now measures what the chat still holds against the model's real window, so the number drops after `/compact`.
+- `/learn` now accepts a file or folder anywhere on your computer, including paths that start with `~`.
+- `/inhabit` is retired and points you to `/sync`.

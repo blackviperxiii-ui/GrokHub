@@ -20,6 +20,7 @@
 //! (`models/ask_bank.json`) holds embeddings, kinds, lanes, rungs, outcomes
 //! and times only, never a word of any turn, capped at [`BANK_CAP`].
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -185,6 +186,52 @@ fn top<T: Ord + Copy>(w: &BTreeMap<T, f64>, total: f64) -> Option<(T, f64)> {
         .map(|(k, x)| (*k, if total > 0.0 { x / total } else { 0.0 }))
 }
 
+/// How sure the neighbours were about a turn, in thousandths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Confidence {
+    /// Weighted vote share of the top lane.
+    pub raw: u16,
+    /// The same after calibration, once there is one.
+    pub calibrated: Option<u16>,
+}
+
+impl Confidence {
+    pub fn share(thousandths: u16) -> f64 {
+        f64::from(thousandths) / 1_000.0
+    }
+}
+
+thread_local! {
+    static CAPTURED: Cell<Option<Confidence>> = const { Cell::new(None) };
+}
+
+/// The confidence of each chat's newest turn, for its later calls.
+static CAPTURED_TURNS: Mutex<BTreeMap<String, (u64, Option<Confidence>)>> =
+    Mutex::new(BTreeMap::new());
+
+/// What the last [`blend_at`] or [`blend_turn`] on this thread captured.
+/// `None` when kNN didn't run or found no neighbour.
+pub fn take_confidence() -> Option<Confidence> {
+    CAPTURED.with(Cell::take)
+}
+
+fn lane_votes<'a>(near: &[(f32, &'a Entry)]) -> BTreeMap<&'a str, f64> {
+    let mut lanes: BTreeMap<&str, f64> = BTreeMap::new();
+    for (s, e) in near {
+        *lanes.entry(e.lane).or_default() += *s as f64;
+    }
+    lanes
+}
+
+fn confidence_of(near: &[(f32, &Entry)]) -> Option<Confidence> {
+    let total: f64 = near.iter().map(|(s, _)| *s as f64).sum();
+    let (_, share) = top(&lane_votes(near), total)?;
+    share.is_finite().then(|| Confidence {
+        raw: (share.clamp(0.0, 1.0) * 1_000.0).round() as u16,
+        calibrated: None,
+    })
+}
+
 /// The rule read blended with its neighbours in `bank` (`v` is the turn's
 /// embedding). Pure. Pass `now_ms` via [`blend_at`] so neighbour votes decay.
 pub fn blend<'a>(
@@ -206,6 +253,7 @@ pub fn blend_at<'a>(
 ) -> AskRead {
     let stakes = read.stakes != Stakes::None;
     let near = neighbours_at(v, bank, stakes, now_ms);
+    CAPTURED.with(|c| c.set(confidence_of(&near)));
     if near.len() < MIN_CLOSE {
         read.rules.push(Verdict::Thin.id().into());
         return read;
@@ -213,10 +261,7 @@ pub fn blend_at<'a>(
     let total: f64 = near.iter().map(|(s, _)| *s as f64).sum();
     let mut lane_moved = false;
     if !stakes && read.confidence < LANE_TRUST {
-        let mut lanes: BTreeMap<&str, f64> = BTreeMap::new();
-        for (s, e) in &near {
-            *lanes.entry(e.lane).or_default() += *s as f64;
-        }
+        let lanes = lane_votes(&near);
         if let Some((lane, share)) = top(&lanes, total)
             && share >= AGREE
             && lane != read.lane()
@@ -709,6 +754,7 @@ pub fn blend_turn(
     read: AskRead,
     now_ms: u64,
 ) -> AskRead {
+    CAPTURED.with(|c| c.set(None));
     let Some(model) = crate::memory_embed::embedder() else {
         return read;
     };
@@ -717,7 +763,12 @@ pub fn blend_turn(
         let prev = {
             let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
             match pending.get(key) {
-                Some(p) if p.turn == turn => return p.read.clone(),
+                Some(p) if p.turn == turn => {
+                    let kept = CAPTURED_TURNS.lock().unwrap_or_else(|e| e.into_inner());
+                    let same = kept.get(key).filter(|(t, _)| *t == turn);
+                    CAPTURED.with(|c| c.set(same.and_then(|(_, conf)| *conf)));
+                    return p.read.clone();
+                }
                 Some(_) => pending.remove(key),
                 None => None,
             }
@@ -765,6 +816,12 @@ pub fn blend_turn(
         blend_at(read, &v, seed.iter().chain(grown.iter()), cx, now_ms)
     });
     if !key.is_empty() {
+        let mut kept = CAPTURED_TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() >= PENDING_CAP && !kept.contains_key(key) {
+            kept.clear();
+        }
+        kept.insert(key.to_string(), (turn, CAPTURED.with(Cell::get)));
+        drop(kept);
         if nyx_core::learn::events::started() {
             let ep_hash = nyx_core::learn::events::hash_subject("ep", key);
             let did = format!("knn:{ep_hash}:{turn}");

@@ -166,6 +166,9 @@ pub struct ToolOutput {
     pub error_kind: Option<ToolErrorKind>,
     /// One-line recovery hint for the model; `None` when no kind was set.
     pub recovery_hint: Option<String>,
+    /// The `preference` tool stored the user's answer. Its other successes
+    /// store nothing.
+    pub preference_saved: bool,
 }
 
 impl ToolOutput {
@@ -177,6 +180,7 @@ impl ToolOutput {
             mcp_app: None,
             error_kind: None,
             recovery_hint: None,
+            preference_saved: false,
         }
     }
 
@@ -188,6 +192,7 @@ impl ToolOutput {
             mcp_app: None,
             error_kind: None,
             recovery_hint: None,
+            preference_saved: false,
         }
     }
 
@@ -203,6 +208,7 @@ impl ToolOutput {
             mcp_app: None,
             error_kind: Some(kind),
             recovery_hint: Some(hint),
+            preference_saved: false,
         }
     }
 
@@ -433,6 +439,9 @@ pub fn dispatch_for_job(
         if !set.allows(name) {
             return ToolOutput::err(set::tool_set_refusal(name));
         }
+    }
+    if let Some(why) = ctx.session.and_then(|s| coding::refusal(s, name)) {
+        return ToolOutput::err(why);
     }
     if let Some(session) = ctx.session {
         workspace_tools::note_use(&crate::perm::config_dir(), session, name);

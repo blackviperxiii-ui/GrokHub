@@ -139,6 +139,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-agent/src/route/local_image.rs", 1, "picture guard against its own loopback llama-server"),
     ("crates/nyx-agent/src/route/local_spec.rs", 2, "speed test and refusal check against the loopback sidecar"),
     ("crates/nyx-agent/src/route/local_bench.rs", 1, "first-load speed bench against the loopback llama-server sidecar"),
+    ("crates/nyx-agent/src/route/local_ladder/records.rs", 1, "calibration probes against a loopback llama-server: refuses other hosts, offline::check_url + loopback_only_resolve, no redirects (on-device)"),
     ("crates/nyx-agent/src/route/hybrid/summary.rs", 1, "hybrid summary worker: loopback-only chat/completions to the local llama-server"),
     // The app's own desktop, CDP, hub and LAN features.
     ("crates/nyx-hub/src/doctor.rs", 1, "--doctor reads its own hub's /v1/health on 127.0.0.1 only"),

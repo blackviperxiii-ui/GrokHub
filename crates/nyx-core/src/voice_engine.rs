@@ -5,7 +5,8 @@
 //! between clips and a game keeps its memory.
 //!
 //! The archive keeps its own `bin/` and `lib/` layout: the Linux binary finds
-//! its libraries through `$ORIGIN/../lib`, the Windows one beside it in `bin/`.
+//! its libraries through `$ORIGIN/../lib`, the Mac one through
+//! `@loader_path/../lib`, the Windows one beside it in `bin/`.
 
 use std::path::{Path, PathBuf};
 
@@ -37,6 +38,20 @@ pub const SHERPA: Tool = Tool {
             url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-v2.0.1-win-x64-shared-MT-Release.tar.bz2",
             size: 26_664_192,
             sha256: "dc703575a68594435f53dec93df775ff4913af851a196c0537163f21d8d2364e",
+            format: "tar.bz2",
+        },
+        Build {
+            key: "macos-aarch64",
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-v2.0.1-osx-arm64-shared.tar.bz2",
+            size: 20_348_241,
+            sha256: "5e874d3c9b3d6b8c71f7c09e3a9fb9ae846c3009129d302b398d1f7aedb69f84",
+            format: "tar.bz2",
+        },
+        Build {
+            key: "macos-x86_64",
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-v2.0.1-osx-x64-shared.tar.bz2",
+            size: 22_897_549,
+            sha256: "100315fbb174de2d7fec92b67d28c4128499daf3a6f47b4da6350252680d178f",
             format: "tar.bz2",
         },
     ],
@@ -392,7 +407,7 @@ mod tests {
     use crate::runtime_download as rd;
 
     #[test]
-    fn linux_and_windows_x64_pin_the_release_build_and_other_platforms_have_none() {
+    fn linux_windows_and_macos_pin_the_release_build_and_other_platforms_have_none() {
         let lin = asset_for("linux-x86_64").unwrap();
         assert_eq!(
             lin.url,
@@ -409,7 +424,17 @@ mod tests {
             .unwrap()
             .url
             .ends_with("win-x64-shared-MT-Release.tar.bz2"));
-        assert!(asset_for("macos-aarch64").is_none());
+        let arm = asset_for("macos-aarch64").unwrap();
+        assert!(arm
+            .url
+            .ends_with("sherpa-onnx-v2.0.1-osx-arm64-shared.tar.bz2"));
+        assert_eq!(arm.size, 20_348_241);
+        let intel = asset_for("macos-x86_64").unwrap();
+        assert!(intel
+            .url
+            .ends_with("sherpa-onnx-v2.0.1-osx-x64-shared.tar.bz2"));
+        assert_eq!(intel.size, 22_897_549);
+        assert!(asset_for("linux-aarch64").is_none());
         assert!(offline_path(Path::new("/c"))
             .starts_with(rd::bin_dir(Path::new("/c")).join("sherpa-onnx/bin")));
     }

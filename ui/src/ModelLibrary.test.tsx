@@ -1102,3 +1102,119 @@ describe("ModelLibrary", () => {
     await screen.findByRole("button", { name: "Download Gemma 4 E4B" });
   });
 });
+
+describe("ModelLibrary removal and repair", () => {
+  beforeEach(() => {
+    for (const fn of Object.values(api)) fn.mockReset();
+    api.onModelLibraryEvent.mockImplementation(async (cb) => {
+      events.push(cb);
+      return () => undefined;
+    });
+    api.onHfDownloadEvent.mockImplementation(async (cb) => {
+      hfEvents.push(cb);
+      return () => undefined;
+    });
+    events.length = 0;
+    hfEvents.length = 0;
+  });
+
+  const only = (rows: LibraryView["tabs"][number]["rows"]) =>
+    library({ tabs: [{ label: "Chat", rows, empty: null, all: null }] });
+
+  it("removes the model in use after confirming, and tells the page", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    api.removeLibraryModel.mockResolvedValue(library());
+    const onChanged = vi.fn();
+    render(<ModelLibrary onChanged={onChanged} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Remove Gemma 4 E2B" }));
+    expect(api.removeLibraryModel).not.toHaveBeenCalled();
+    const confirm = screen.getByRole("group", {
+      name: "Remove Gemma 4 E2B? 3.2 GB. It's in use, so it stops first and Local AI goes back to Auto. You can download it again.",
+    });
+    await userEvent.click(within(confirm).getByRole("button", { name: "Remove" }));
+    expect(api.removeLibraryModel).toHaveBeenCalledWith("e2b");
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers Resume and Remove for a model missing only its engine", async () => {
+    api.getModelLibrary.mockResolvedValue(
+      only([
+        {
+          id: "zimg",
+          name: "Z-Image Turbo",
+          line: "Z-Image Turbo · 6.2 GB",
+          useCase: "Image gen",
+          about: "Only the engine it runs on is missing.",
+          bucket: "tooSlow",
+          state: "resume",
+          needsEngine: true,
+        },
+      ]),
+    );
+    api.downloadModels.mockResolvedValue(library());
+    render(<ModelLibrary />);
+    expect(await screen.findByRole("button", { name: "Remove Z-Image Turbo" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "Resume Z-Image Turbo" }));
+    expect(api.downloadModels).toHaveBeenCalledWith(["zimg"]);
+  });
+
+  it("cancels a Hugging Face download beside its progress and lists the result", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    api.searchHfGguf.mockResolvedValue([
+      { repo: "acme/M-GGUF", downloads: 3, likes: 0, updated: "2026-01-01", gated: false },
+    ]);
+    api.listHfGgufFiles.mockResolvedValue([
+      { label: "Q4", paths: ["M-Q4.gguf"], size: "4 GB", fit: "Fits this PC", fitKind: "yes" },
+    ]);
+    api.cancelModelDownloads.mockResolvedValue(undefined);
+    let finish: (said: string) => void = () => undefined;
+    api.downloadHfGguf.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const onChanged = vi.fn();
+    render(<ModelLibrary onChanged={onChanged} />);
+    await userEvent.click(await screen.findByText("Advanced: more models from Hugging Face"));
+    await userEvent.type(screen.getByLabelText("Search Hugging Face for models"), "m");
+    await userEvent.click(screen.getByRole("button", { name: "Search" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Show files" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Download Q4" }));
+    const browse = within(screen.getByLabelText("Search Hugging Face"));
+    // While it waits in the queue, Cancel would stop another download.
+    expect(browse.queryByRole("button", { name: "Cancel" })).toBeNull();
+    act(() =>
+      events[0]({
+        ...idle,
+        running: true,
+        job: { id: "hf:M-Q4.gguf", line: "Downloading M-Q4.gguf: 1 GB of 4 GB", pct: 25 },
+      }),
+    );
+    expect(browse.getByRole("progressbar", { name: "Hugging Face download progress" })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
+    await userEvent.click(browse.getByRole("button", { name: "Cancel" }));
+    expect(api.cancelModelDownloads).toHaveBeenCalledTimes(1);
+    await act(async () => finish("Cancelled the M-Q4.gguf download."));
+    expect(browse.getByText("Cancelled the M-Q4.gguf download.")).toBeInTheDocument();
+    expect(browse.queryByRole("button", { name: "Cancel" })).toBeNull();
+    act(() => events[0](idle));
+
+    await userEvent.click(browse.getByRole("button", { name: "Download Q4" }));
+    api.getModelLibrary.mockResolvedValue(
+      only([
+        {
+          id: "hf:M-Q4.gguf",
+          name: "M-Q4.gguf",
+          line: "M-Q4.gguf · 4 GB",
+          useCase: "Other download",
+          about: "A model outside the catalog, in the models folder.",
+          state: "downloaded",
+        },
+      ]),
+    );
+    await act(async () => finish("Downloaded M-Q4.gguf into Auto."));
+    expect(await screen.findByRole("button", { name: "Remove M-Q4.gguf" })).toBeEnabled();
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+});

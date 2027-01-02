@@ -36,6 +36,11 @@ const STEP = Math.PI / 2;
 
 const ZERO: ModelPose = { rx: 0, ry: 0, rz: 0 };
 
+/** Whether the pose turns or resizes the model. Moving it changes no cut. */
+function reshaped(pose: ModelPose): boolean {
+  return pose.rx !== 0 || pose.ry !== 0 || pose.rz !== 0 || (pose.scale?.some((s) => s !== 1) ?? false);
+}
+
 function fitNote(verdict: FitVerdict, volume: BuildVolume, moved: boolean): string {
   const printer = volume.model;
   const [x, y, z] = volume.size;
@@ -96,7 +101,10 @@ function splitFolder(name: string): string {
   return `print-lab/splits/${stem}`;
 }
 
-function splitSummary(name: string, outcome: SplitOutcome): string {
+function splitSummary(name: string, volume: BuildVolume, outcome: SplitOutcome): string {
+  if (outcome.route === "already_fits") {
+    return `This model already fits the ${volume.model}, so nothing was split.`;
+  }
   const count = outcome.parts.length;
   const parts = count === 1 ? "1 part" : `${count} parts`;
   const pins =
@@ -116,7 +124,7 @@ function PickedModel({
 }: {
   model: string;
   split: SplitState;
-  onSplit: () => void;
+  onSplit: (volume: BuildVolume, matrix?: number[]) => void;
   actions: Ref<PlateActions>;
   models: ModelFile[];
   setup: PlateSetup | null;
@@ -249,7 +257,13 @@ function PickedModel({
     );
     return () => setPrintLabGeometry(model, null);
   }, [model, fit, pose]);
-  const showSplit = model !== "" && (fit?.verdict === "too-big" || fit?.verdict === "outside");
+  // The splitter measures only STL and 3MF files.
+  const splittable = load.kind === "ready" && (load.format === "stl" || load.format === "3mf");
+  const showSplit = model !== "" && splittable && (fit?.verdict === "too-big" || fit?.verdict === "outside");
+  function startSplit() {
+    if (load.kind === "ready" && reshaped(pose)) onSplit(volume, load.scene.bedMatrix(load.object, pose, volume));
+    else onSplit(volume);
+  }
   const canSliceSkipped = load.kind === "skipped" && Boolean(onSlice && model && sliceable({ name: model, format: load.format }));
 
   return (
@@ -298,7 +312,7 @@ function PickedModel({
         )}
         {showSplit && (
           <p>
-            <button type="button" onClick={onSplit} disabled={disabled || split.kind === "busy" || plateBusy}>
+            <button type="button" onClick={startSplit} disabled={disabled || split.kind === "busy" || plateBusy}>
               {split.kind === "busy" ? "Splitting…" : `Split for ${volume.model}`}
             </button>
           </p>
@@ -307,7 +321,7 @@ function PickedModel({
         {split.kind === "failed" && (
           <p role="alert">
             {split.text}{" "}
-            <button type="button" onClick={onSplit} disabled={disabled}>
+            <button type="button" onClick={startSplit} disabled={disabled}>
               Retry
             </button>
           </p>
@@ -460,7 +474,7 @@ export function Viewport({
     actions.current?.turn(axis);
   };
 
-  async function splitForK2Plus() {
+  async function splitModel(volume: BuildVolume, matrix?: number[]) {
     if (!picked || busy) return;
     const model = picked;
     setSplit({ kind: "busy", model, progress: null });
@@ -468,8 +482,9 @@ export function Viewport({
       setSplit((now) => (now.kind === "busy" && now.model === model ? { ...now, progress } : now));
     });
     try {
-      const outcome = await printLabSplit(model);
-      setSplit({ kind: "done", model, text: splitSummary(model, outcome) });
+      const outcome = await (matrix ? printLabSplit(model, volume.size, matrix) : printLabSplit(model, volume.size));
+      setSplit({ kind: "done", model, text: splitSummary(model, volume, outcome) });
+      if (outcome.route === "already_fits") return;
       changedModels();
       await refreshModels();
       onSplitDone?.();
@@ -729,7 +744,7 @@ export function Viewport({
         key={`${modelsKey}:${previewRevision}:${picked}`}
         model={picked}
         split={splitHere}
-        onSplit={() => void splitForK2Plus()}
+        onSplit={(volume, matrix) => void splitModel(volume, matrix)}
         actions={actions}
         models={models}
         setup={setup}

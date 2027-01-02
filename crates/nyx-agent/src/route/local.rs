@@ -1348,6 +1348,16 @@ pub fn discovered_model_meta(
 /// Discovered and user-added GGUFs that have no catalog chat row: not
 /// blocked, not a helper (drafter / mmproj), and not already listed.
 fn uncatalogued_local_models(config_dir: &std::path::Path) -> Vec<ModelMeta> {
+    uncatalogued_files(config_dir)
+        .into_iter()
+        .filter_map(|f| discovered_model_meta(&f.path, f.sha256.as_deref(), f.bytes))
+        .collect()
+}
+
+/// The files behind [`uncatalogued_local_models`].
+pub(super) fn uncatalogued_files(
+    config_dir: &std::path::Path,
+) -> Vec<nyx_core::local_discover::FoundModel> {
     use std::collections::BTreeSet;
 
     let home = match nyx_core::paths::user_home() {
@@ -1399,9 +1409,7 @@ fn uncatalogued_local_models(config_dir: &std::path::Path) -> Vec<ModelMeta> {
         if super::local_swap::catalog_for(&f.path).is_some_and(|m| m.is_chat()) {
             continue;
         }
-        if let Some(meta) = discovered_model_meta(&f.path, f.sha256.as_deref(), f.bytes) {
-            out.push(meta);
-        }
+        out.push(f);
     }
     out
 }
@@ -1576,6 +1584,10 @@ pub(crate) fn runtime_for(
         return Some(rt);
     }
     let busy = ensure_production_runtime_for(requested_model, allow_loaded_reuse)?;
+    #[cfg(test)]
+    if let Some(make) = super::local_sidecar::replay::runtime() {
+        return Some(make(busy));
+    }
     super::local_http::from_global_sidecar(busy).map(super::local_pair::orchestrator)
 }
 
@@ -1594,6 +1606,10 @@ pub fn warm_runtime() -> Option<Arc<dyn LocalRuntime>> {
         return None;
     }
     super::local_sidecar::global_endpoint()?;
+    #[cfg(test)]
+    if let Some(make) = super::local_sidecar::replay::runtime() {
+        return Some(make(super::local_sidecar::busy()));
+    }
     super::local_http::from_global_sidecar(super::local_sidecar::busy())
         .map(super::local_pair::orchestrator)
 }
@@ -1609,6 +1625,10 @@ pub fn idle_background_runtime() -> Option<Arc<dyn LocalRuntime>> {
         return rt.warmed().then_some(rt);
     }
     let busy = super::local_sidecar::try_hybrid_background(|_| true)?;
+    #[cfg(test)]
+    if let Some(make) = super::local_sidecar::replay::runtime() {
+        return Some(make(busy));
+    }
     super::local_http::from_global_sidecar(busy).map(super::local_pair::orchestrator)
 }
 
@@ -2141,10 +2161,10 @@ pub(super) fn serve_request_streaming(
         .context_tokens()
         .unwrap_or_else(|| launched_ctx.map_or(4_096, |c| c.min(4_096)));
     super::local_health::log("n_ctx", Some(&n_ctx.to_string()));
-    // Order 27: a local coding turn keeps only code tools and a lean prompt
-    // before the window fit (frontier / Hangout chat-only never reach here).
-    // Project chats also keep MCP connectors (Notion Command Center).
-    // Order 0.109: a Command Center ask puts Notion MCP tools first.
+    // Order 27: a local coding turn takes a lean prompt before the window
+    // fit (frontier / Hangout chat-only never reach here). It starts from
+    // code tools and can load the rest; where nothing can be loaded it keeps
+    // only code tools, plus MCP connectors in project chats.
     let harness_id = if helper {
         String::new()
     } else {
@@ -2155,11 +2175,46 @@ pub(super) fn serve_request_streaming(
     // The cached network state, never a probe: an offline turn spends no
     // window on web or connector tools it can't reach.
     let offline = crate::tools::coding::offline();
+    // A chat's own coding step may run in the cheap lane helpers use.
+    let open_coding = coding
+        && crate::tools::coding::opens(&req.conversation_id, &req.model)
+        && disclosure::can_disclose(&req.conversation_id, &req.tools);
+    disclosure::note_open_coding(&req.conversation_id, open_coding);
     if coding {
         if crate::slim_profile::should_apply(live_tier()) {
-            crate::slim_profile::filter_tools(&mut req.tools, &req.conversation_id, &text);
-            super::hybrid::apply_session_step_scope(&req.conversation_id, &mut req.tools);
-            prefix::slim(&harness_id, &mut req.input, &text, live_tier());
+            if !open_coding {
+                crate::slim_profile::filter_tools(&mut req.tools, &req.conversation_id, &text);
+                super::hybrid::apply_session_step_scope(&req.conversation_id, &mut req.tools);
+            }
+            let chat = if open_coding {
+                req.conversation_id.as_str()
+            } else {
+                harness_id.as_str()
+            };
+            let profile = crate::slim_profile::session_profile(
+                chat,
+                if crate::local_harness::catalog_ability(&req.model).is_some() {
+                    &req.model
+                } else {
+                    live_tier()
+                },
+                n_ctx,
+                true,
+            );
+            let tools = &req.tools;
+            let examples = || {
+                let present: Vec<String> = if open_coding {
+                    disclosure::starting_tools(chat, tools)
+                } else {
+                    tools
+                        .iter()
+                        .filter_map(|t| t["name"].as_str().map(str::to_string))
+                        .collect()
+                };
+                let present: Vec<&str> = present.iter().map(String::as_str).collect();
+                crate::slim_profile::tool_examples(&present)
+            };
+            prefix::slim(chat, &mut req.input, &text, profile, &examples);
         } else {
             let keep_mcp = crate::code_guard::is_set(&req.conversation_id);
             crate::tools::coding::filter_tools_keeping_mcp(&mut req.tools, keep_mcp);
@@ -2176,7 +2231,12 @@ pub(super) fn serve_request_streaming(
     // even on a small window, and the device is told it can draw.
     let can_draw = super::local_image::can_draw_here();
     let ask = crate::brain::is_picture_ask(&text);
-    let keep = super::local_image::ready_on_device(&mut req, can_draw, ask);
+    // A coding turn that asks for no picture leaves the picture tool loadable.
+    let keep = if open_coding && !ask {
+        &[][..]
+    } else {
+        super::local_image::ready_on_device(&mut req, can_draw, ask)
+    };
     prefix::settle(&mut req.input);
     prefix::stamp(
         &mut req.input,
@@ -2198,6 +2258,15 @@ pub(super) fn serve_request_streaming(
         Some(Ok(out)) => Ok(super::local_image::with_picture_call(out, &text)),
         Some(Err(e)) if cancel.is_cancelled() => Err(e),
         _ => {
+            if open_coding && harness_id.is_empty() {
+                let id = req.conversation_id.clone();
+                let plan = disclosure::plan(&id, &req.model, &text, machine, n_ctx, true);
+                let new_turn = matches!(
+                    req.input.last(),
+                    Some(crate::client::InputItem::Message { role, .. }) if role == "user"
+                );
+                disclosure::disclose_for(&mut req, &text, plan, keep, new_turn);
+            }
             if !harness_id.is_empty() {
                 let model_name = super::local_sidecar::model_name(&crate::perm::app_config_dir());
                 crate::local_harness::with_session(&harness_id, |s| {
@@ -2209,11 +2278,21 @@ pub(super) fn serve_request_streaming(
                         m,
                     )
                 });
-                if coding {
+                if coding && !open_coding {
                     disclosure::steady(&harness_id, &mut req.tools);
-                } else if !disclosure::disclose(&mut req, &text, machine, keep, own == Own::NewTurn)
-                {
-                    disclosure::release(&harness_id);
+                } else {
+                    let plan = disclosure::plan(
+                        &harness_id,
+                        &req.model,
+                        &text,
+                        machine,
+                        n_ctx,
+                        open_coding,
+                    );
+                    let new_turn = own == Own::NewTurn;
+                    if !disclosure::disclose_for(&mut req, &text, plan, keep, new_turn) {
+                        disclosure::release(&harness_id);
+                    }
                 }
                 if machine.hashline() && !prefer_sr {
                     hashline::describe(&mut req.tools);
@@ -2221,6 +2300,9 @@ pub(super) fn serve_request_streaming(
             }
             let (mut fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep, coding, offline);
             prefix::settle_fit(&mut fitted.input);
+            if open_coding && harness_id.is_empty() {
+                disclosure::hold_dropped(&req.conversation_id, &req.tools, &fitted.tools);
+            }
             if !harness_id.is_empty() {
                 disclosure::hold_dropped(&harness_id, &req.tools, &fitted.tools);
                 window::note(&harness_id, machine, n_ctx, &fitted);
@@ -2229,6 +2311,7 @@ pub(super) fn serve_request_streaming(
         }
     };
     note_task_reply(kind, &out, cancel);
+    super::local_ladder::records::note_turn(&out, cancel.is_cancelled());
     if own == Own::NewTurn || own == Own::Step {
         if let (Ok(o), false) = (&out, cancel.is_cancelled()) {
             super::light_start::note_reply(

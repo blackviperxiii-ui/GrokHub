@@ -508,7 +508,6 @@ fn version_boost(id: &str) -> u8 {
 /// rows may lower an axis (e.g. flagship code vs a coding specialist).
 pub fn apply_seed(id: &str, caps: &mut Caps) -> bool {
     let lower = id.to_ascii_lowercase();
-    let stem = nyx_core::model_registry::model_id_stem(id).to_ascii_lowercase();
     let mut hit = false;
     let set = |slot: &mut u8, to: u8, hit: &mut bool| {
         if *slot != to {
@@ -552,20 +551,22 @@ pub fn apply_seed(id: &str, caps: &mut Caps) -> bool {
         return hit;
     }
 
-    // Lines with no profile yet: depth over raw code. Newer minor wins.
-    if stem == "grok-4.8" || stem.starts_with("grok-4.8-") {
-        set(&mut caps.reasoning, 98, &mut hit);
-        set(&mut caps.code, 81, &mut hit);
-        set(&mut caps.long_context, 88, &mut hit);
-        set(&mut caps.tools, 91, &mut hit);
-        return hit;
-    }
-    // Dated 4.20 reasoning: solid mid / balanced workhorse.
-    if stem.contains("4.20") && lower.contains("reasoning") && !lower.contains("non-reasoning") {
-        set(&mut caps.reasoning, 74, &mut hit);
-        set(&mut caps.code, 68, &mut hit);
-        set(&mut caps.speed, 68, &mut hit);
-        raise(&mut caps.cost_efficiency, 78, &mut hit);
+    // Models whose profile has no `lane` (data/local_routing_capabilities.json).
+    if let Some(seed) = nyx_core::model_registry::builtin::fallback_seed(id) {
+        for (slot, to) in [
+            (&mut caps.reasoning, seed.reasoning),
+            (&mut caps.code, seed.code),
+            (&mut caps.long_context, seed.long_context),
+            (&mut caps.tools, seed.tools),
+            (&mut caps.speed, seed.speed),
+        ] {
+            if let Some(to) = to {
+                set(slot, to, &mut hit);
+            }
+        }
+        if let Some(floor) = seed.cost_efficiency_floor {
+            raise(&mut caps.cost_efficiency, floor, &mut hit);
+        }
         return hit;
     }
 
@@ -643,6 +644,45 @@ mod tests {
         })
         .caps;
         assert_eq!((c.reasoning, c.tools, c.vision), (97, 15, 0));
+    }
+
+    #[test]
+    fn fallback_seeds_come_from_data_and_unknown_models_use_their_listing() {
+        let seeded = |id: &str| {
+            let mut c = derive_caps(&meta_priced(id, 80_000, true));
+            let hit = apply_seed(id, &mut c);
+            (hit, c)
+        };
+        for id in ["grok-4.8", "grok-4.8-0101", "grok-4.8-latest"] {
+            let (hit, c) = seeded(id);
+            assert!(hit, "{id}");
+            assert_eq!(
+                (c.reasoning, c.code, c.long_context, c.tools),
+                (98, 81, 88, 91)
+            );
+        }
+        for id in ["grok-4.20-0309-reasoning", "grok-4.20-reasoning"] {
+            let (hit, c) = seeded(id);
+            assert!(hit, "{id}");
+            assert_eq!(
+                (c.reasoning, c.code, c.speed, c.cost_efficiency),
+                (74, 68, 68, 78)
+            );
+        }
+
+        let mut meta = meta_priced("acme-4.20-reasoning", 80_000, true);
+        meta.context_length = Some(1_000_000);
+        let listed = derive_caps(&meta);
+        let mut c = listed;
+        assert!(!apply_seed(&meta.id, &mut c));
+        assert_eq!(c, listed);
+        assert_eq!((c.tools, c.vision, c.long_context), (82, 80, 95));
+
+        let _o = nyx_core::local_facts::routing::Override::set(Some(
+            r#"{"schema":1,"cloud":{"acme-one":{"seed":{"code":97}}}}"#,
+        ));
+        assert_eq!(seeded("acme-one").1.code, 97);
+        assert!(!seeded("grok-4.8").0);
     }
 
     #[test]

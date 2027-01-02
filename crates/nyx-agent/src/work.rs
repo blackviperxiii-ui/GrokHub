@@ -1606,6 +1606,13 @@ fn pointer_target(bytes: &[u8], prefix: &str, from: &Path) -> Option<PathBuf> {
 /// git expects it. Refused: a `.git` moved aside and replaced by a pointer
 /// into the project, and a `core.worktree` that names another folder.
 fn project_of(workspace: &Path) -> Result<Project, String> {
+    project_in(workspace, false)
+}
+
+/// [`project_of`]; with `submodules`, a submodule's layout is accepted too:
+/// its git folder is kept by the outer repository and names this folder in
+/// `core.worktree`.
+fn project_in(workspace: &Path, submodules: bool) -> Result<Project, String> {
     let ask = |args: &[&str]| {
         let mut cmd = project_git(workspace);
         cmd.args(args);
@@ -1661,9 +1668,20 @@ fn project_of(workspace: &Path) -> Result<Project, String> {
         let back = read_small(&git_dir.join("gitdir"), POINTER_MAX)
             .and_then(|bytes| pointer_target(&bytes, "", &git_dir))
             .and_then(|back| std::fs::canonicalize(back).ok());
+        let submodule = || {
+            submodules
+                && git_real == common_real
+                && ask(&["config", "--local", "--get", "core.worktree"])
+                    .ok()
+                    .filter(|out| out.code == Some(0))
+                    .and_then(|out| pointer_target(&out.stdout, "", &git_dir))
+                    .and_then(|back| std::fs::canonicalize(back).ok())
+                    .is_some_and(|back| back == top_real)
+        };
         there.as_ref() == Some(&git_real)
             && !git_real.starts_with(&top_real)
-            && back.is_some_and(|back| std::fs::canonicalize(&dot).is_ok_and(|dot| dot == back))
+            && (back.is_some_and(|back| std::fs::canonicalize(&dot).is_ok_and(|dot| dot == back))
+                || submodule())
     };
     let common_ok = is_dir(&common)
         && (!common_real.starts_with(&top_real) || (is_dir(&dot) && real(&dot)? == common_real));
@@ -1747,7 +1765,7 @@ fn settled_in(root: &Path, session: &str, folder: &Path) -> Result<(), String> {
             plain(&err)
         )
     };
-    let project = project_of(folder).map_err(|err| match err.as_str() {
+    let project = project_in(folder, true).map_err(|err| match err.as_str() {
         NOT_A_REPO => "This folder is not a git repository.".to_string(),
         NO_COMMITS => "This repository has no commits.".to_string(),
         _ => unread(err),

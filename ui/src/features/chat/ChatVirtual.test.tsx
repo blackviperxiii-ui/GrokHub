@@ -54,6 +54,7 @@ vi.mock("../../Markdown", async (importOriginal) => {
 });
 
 import { Chat } from "../../Chat";
+import { revealInLog } from "./revealInLog";
 
 type ResizeCb = (entries: ResizeObserverEntry[]) => void;
 
@@ -241,6 +242,35 @@ describe("Chat message list virtualization", () => {
       for (const cb of resizeCallbacks) cb([]);
     });
     expect(log.scrollTop).toBe(120400);
+  });
+
+  it("stops following the end to reveal an element above the view", async () => {
+    api.getStartChat.mockResolvedValue({ id: "chat-virtual-reveal", title: "reveal chat", lines: buildTranscriptLines(2000) });
+    render(<Chat onOpenSettings={() => {}} active />);
+    const target = await screen.findByText(/Assistant reply #1999/);
+    const log = screen.getByRole("log");
+    clientHeightOverride = 500;
+    scrollHeightOverride = 120000;
+    const grow = () => act(() => { for (const cb of resizeCallbacks) cb([]); });
+    grow();
+    expect(log.scrollTop).toBe(119500);
+
+    target.scrollIntoView = vi.fn();
+    target.getBoundingClientRect = () => new DOMRect(0, 100, 300, 30);
+    act(() => revealInLog(target, { block: "nearest", behavior: "smooth" }));
+    expect(target.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "nearest", behavior: "smooth" });
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+
+    target.getBoundingClientRect = () => new DOMRect(0, -300, 300, 30);
+    act(() => revealInLog(target, { block: "nearest", behavior: "smooth" }));
+    log.scrollTop = 119495;
+    fireEvent.scroll(log);
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+    log.scrollTop = 119200;
+    fireEvent.scroll(log);
+    scrollHeightOverride = 120400;
+    grow();
+    expect(log.scrollTop).toBe(119200);
   });
 
   it("reveals off-screen matches via Find-in-chat, preserves Copy before and after, and renders steered messages without a Steered badge", async () => {

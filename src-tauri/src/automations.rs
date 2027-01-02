@@ -752,9 +752,7 @@ fn claim_now(
     if !nyx_core::mesh_collections::local_device_may_run_automation(config_dir, id) {
         return Err(Ok(RunResult {
             text: String::new(),
-            error:
-                "That automation runs on another device. Use Run on this device to take ownership."
-                    .into(),
+            error: "That automation runs on another device.".into(),
             stop: "error".into(),
             delivery: nyx_core::Delivery::NoDestination,
         }));

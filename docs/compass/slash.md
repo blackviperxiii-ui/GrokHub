@@ -22,7 +22,7 @@
 ## What depends on it
 - The composer picker (`filter_slash_hits` merges cabin rows with Grok extras from `grok_command_hits`), `/recall` and AMR, and `/workflow` forwarding.
 ## Non-obvious
-- `/learn` belongs to the cabin: a Grok extra with the same verb must not become an insert-only chip.
+- `/learn` belongs to the cabin: a Grok extra with the same verb must not become an insert-only chip. `/inhabit` is retired in `src-tauri/src/slash.rs`: it is off the menu and points at `/sync`. The goal `/goal` pins rides in each desktop chat turn's context (`set_goal` in `crates/nyx-agent/src/prefix_cache.rs`). `/context` counts the live context against the last routed model's window (`context_fill` in `crates/nyx-agent/src/session.rs`). `/learn <path>` reads any path typed on the desktop and stays in the workspace for a paired browser.
 - `/workflow pause|resume|stop` with no target is `WorkflowUsage` and is not forwarded; any other first word is a launch name.
 - `/btw` keeps persist id `ask`; `/bg` with no task lists the background runs and what they found.
 - Slash results are stored with `SLASH_RESULT_PREFIX` so they stay on the pane. `message_origin` reads that tag (never the text) and makes them `ChatKind::Result`, which keeps one bubble as it ages and never folds into a thought (GL-05).

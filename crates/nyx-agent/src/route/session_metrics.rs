@@ -83,6 +83,9 @@ pub struct ChatMetrics {
     /// How many switches recorded a load_ms (for mean load ms).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub load_ms_n: u32,
+    /// User turns recorded so far.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turns: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,14 +301,30 @@ static WRITE: Mutex<()> = Mutex::new(());
 
 /// Fold one finished call into the file. Never fails the call.
 pub fn note_call(config_dir: &Path, chat: &str, facts: &CallFacts<'_>, now_ms: u64) {
+    note_turn_call(config_dir, chat, facts, false, now_ms);
+}
+
+/// [`note_call`], counting a new user turn in the same write when
+/// `new_turn`. Returns how many user turns the chat has had.
+pub fn note_turn_call(
+    config_dir: &Path,
+    chat: &str,
+    facts: &CallFacts<'_>,
+    new_turn: bool,
+    now_ms: u64,
+) -> u32 {
     if chat.is_empty() {
-        return;
+        return 0;
     }
     let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = load(config_dir);
     m.note(chat, facts, now_ms);
+    let c = m.chat_mut(chat);
+    c.turns = c.turns.saturating_add(u32::from(new_turn));
+    let turns = c.turns;
     m.schema = SESSION_METRICS_SCHEMA;
     let _ = write_json(&metrics_path(config_dir), &m);
+    turns
 }
 
 /// Fold one local tool call into the file. Never fails the call.

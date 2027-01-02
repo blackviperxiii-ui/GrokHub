@@ -1,0 +1,1 @@
+- Local AI: models that run on the CPU or partly on the GPU get a longer context when this computer reads prompts fast enough, each known model family starts with its recommended settings, models you added can read pictures with the projector file beside them, and a draft model that passes a tool check keeps running during tool use.

@@ -24,8 +24,27 @@ pub struct DeviceTarget<'a> {
 
 impl DeviceTarget<'_> {
     /// Ledger / mirror file stem. Colons (Matter ids) become underscores.
+    /// Ids the ledger can't hold (over 64 characters, for one) keep a readable
+    /// prefix and end in a hash. The result maps to itself, because undo
+    /// rebuilds the target from the ledger id.
     pub fn safe_id(entity_id: &str) -> Result<String, String> {
-        entry_id(&entity_id.replace(':', "_"))
+        let id = entity_id.trim().replace(':', "_");
+        let refused = match entry_id(&id) {
+            Ok(id) => return Ok(id),
+            Err(e) => e,
+        };
+        if id.is_empty() {
+            return Err(refused);
+        }
+        let hash = nyx_core::skill::sha256_hex_bytes(id.as_bytes());
+        let prefix: String = id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .skip_while(|c| *c == '.')
+            .take(47)
+            .collect();
+        entry_id(&format!("{prefix}-{}", &hash[..16]))
+            .or_else(|_| entry_id(&format!("device-{}", &hash[..16])))
     }
 
     pub fn mirror_path(config_dir: &Path, entity_id: &str) -> Result<PathBuf, String> {
@@ -232,6 +251,34 @@ fn refuse_if_scene_members_blocked(members: &[Vec<u8>], depth: usize) -> Result<
     Ok(())
 }
 
+const HVAC_MODES: [&str; 7] = [
+    "off",
+    "heat",
+    "cool",
+    "heat_cool",
+    "auto",
+    "dry",
+    "fan_only",
+];
+
+/// An attribute that is present and not null.
+fn attr<'a>(attrs: &'a Value, key: &str) -> Option<&'a Value> {
+    attrs.get(key).filter(|v| !v.is_null())
+}
+
+/// The one color setting a light was using. Home Assistant fills in
+/// `rgb_color` in every mode and refuses more than one color key.
+fn restore_color(attrs: &Value) -> Option<(&'static str, &Value)> {
+    let key = match attr(attrs, "color_mode").and_then(Value::as_str) {
+        Some("color_temp") => "color_temp_kelvin",
+        Some("onoff" | "brightness" | "white" | "unknown") => return None,
+        Some(_) => "rgb_color",
+        None if attr(attrs, "color_temp_kelvin").is_some() => "color_temp_kelvin",
+        None => "rgb_color",
+    };
+    attr(attrs, key).map(|v| (key, v))
+}
+
 fn restore_snapshot(bytes: &[u8]) -> Result<(), String> {
     restore_snapshot_at(bytes, 0)
 }
@@ -264,11 +311,8 @@ fn restore_snapshot_at(bytes: &[u8], depth: usize) -> Result<(), String> {
                     let pct = ((b as f64) * 100.0 / 255.0).round() as u64;
                     data.insert("brightness_pct".into(), json!(pct.min(100)));
                 }
-                if let Some(rgb) = attrs.get("rgb_color") {
-                    data.insert("rgb_color".into(), rgb.clone());
-                }
-                if let Some(k) = attrs.get("color_temp_kelvin") {
-                    data.insert("color_temp_kelvin".into(), k.clone());
+                if let Some((key, value)) = restore_color(&attrs) {
+                    data.insert(key.into(), value.clone());
                 }
                 let data_ref = if data.is_empty() { None } else { Some(&data) };
                 host.call_service(domain, "turn_on", Some(entity_id), data_ref)?;
@@ -296,14 +340,34 @@ fn restore_snapshot_at(bytes: &[u8], depth: usize) -> Result<(), String> {
         }
         "climate" => {
             let mut data = Map::new();
-            if let Some(t) = attrs.get("temperature") {
+            if let Some(t) = attr(&attrs, "temperature") {
                 data.insert("temperature".into(), t.clone());
+            } else if let (Some(low), Some(high)) = (
+                attr(&attrs, "target_temp_low"),
+                attr(&attrs, "target_temp_high"),
+            ) {
+                data.insert("target_temp_low".into(), low.clone());
+                data.insert("target_temp_high".into(), high.clone());
             }
-            if let Some(m) = attrs.get("hvac_mode") {
-                data.insert("hvac_mode".into(), m.clone());
+            // `set_temperature` refuses a call without a target.
+            let service = if data.is_empty() {
+                "set_hvac_mode"
+            } else {
+                "set_temperature"
+            };
+            // Home Assistant keeps the HVAC mode in `state`.
+            let mode = attr(&attrs, "hvac_mode")
+                .and_then(Value::as_str)
+                .unwrap_or(state);
+            if HVAC_MODES.contains(&mode) {
+                data.insert("hvac_mode".into(), json!(mode));
             }
-            let data_ref = if data.is_empty() { None } else { Some(&data) };
-            host.call_service("climate", "set_temperature", Some(entity_id), data_ref)?;
+            if data.is_empty() {
+                return Err(format!(
+                    "Don't know how to restore {entity_id} to state {state:?}."
+                ));
+            }
+            host.call_service("climate", service, Some(entity_id), Some(&data))?;
         }
         "scene" => {
             // Scene undo is a snapshot of members; restore each member.

@@ -5,7 +5,8 @@
 //!   start a second OTBR and explain why (e.g. Apple TV / Google Nest Hub).
 //! - Linux: upstream `otbr-agent.service` systemd unit with
 //!   `spinel+hdlc+uart://<dev>?uart-baudrate=460800` in `/etc/default/otbr-agent`.
-//!   One OS privilege prompt (`pkexec`) if not yet installed; starts automatically.
+//!   Started through one OS privilege prompt (`pkexec`). When the unit is
+//!   missing, the panel links to the upstream setup guide.
 //! - macOS: same offer through upstream LaunchDaemon (`org.openthread.otbr-agent`)
 //!   when ready.
 //! - Windows: explain why Windows cannot run a border router (no native port;
@@ -19,11 +20,9 @@ use std::time::Duration;
 #[cfg(not(test))]
 use nyx_core::home_lan;
 use nyx_core::home_lan::LanScan;
-#[cfg(target_os = "linux")]
-use nyx_core::thread_otbr::OTBR_SYSTEMD_UNIT;
 use nyx_core::thread_otbr::{
-    self, DongleSuggestion, OtbrDecision, ProbeOutcome, RcpCandidate, TargetOs, OTBR_DEFAULTS_PATH,
-    OTBR_LAUNCHD_LABEL, OTBR_LAUNCHD_PLIST_PATH,
+    self, DongleSuggestion, OTBR_DEFAULTS_PATH, OTBR_LAUNCHD_LABEL, OTBR_LAUNCHD_PLIST_PATH,
+    OTBR_SYSTEMD_UNIT, OtbrDecision, ProbeOutcome, RcpCandidate, TargetOs,
 };
 use serde::Serialize;
 
@@ -51,6 +50,7 @@ pub struct OtbrView {
     pub rcp_candidates: Vec<RcpCandidateView>,
     pub dongle_suggestions: Vec<DongleSuggestion>,
     pub defaults_preview: Option<String>,
+    pub guide_url: Option<String>,
     pub unit_installed: bool,
     pub unit_active: bool,
 }
@@ -125,8 +125,6 @@ pub fn macos_launchd_ready() -> bool {
     #[cfg(target_os = "macos")]
     {
         Path::new(OTBR_LAUNCHD_PLIST_PATH).is_file()
-            || Path::new("/opt/homebrew/sbin/otbr-agent").is_file()
-            || Path::new("/usr/local/sbin/otbr-agent").is_file()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -158,6 +156,10 @@ pub fn view_from_parts(
         infra_if,
     );
 
+    let guide_url = match &decision {
+        OtbrDecision::InstallGuide { guide_url, .. } => Some(guide_url.clone()),
+        _ => None,
+    };
     let (action, message, options, dongle_suggestions, defaults_preview) = match decision {
         OtbrDecision::ExistingBorderRouter { reason, .. } => (
             "existing_border_router".to_string(),
@@ -166,18 +168,19 @@ pub fn view_from_parts(
             Vec::new(),
             None,
         ),
-        OtbrDecision::LinuxInstallAndStart {
+        OtbrDecision::InstallGuide { summary, .. } => (
+            "install_guide".to_string(),
+            summary,
+            Vec::new(),
+            Vec::new(),
+            None,
+        ),
+        OtbrDecision::LinuxStart {
             defaults_content,
-            unit_installed: installed,
             summary,
             ..
         } => (
-            if installed {
-                "start_unit"
-            } else {
-                "install_and_start"
-            }
-            .to_string(),
+            "start_unit".to_string(),
             summary,
             Vec::new(),
             Vec::new(),
@@ -225,6 +228,7 @@ pub fn view_from_parts(
         rcp_candidates: probed,
         dongle_suggestions,
         defaults_preview,
+        guide_url,
         unit_installed,
         unit_active,
     }
@@ -303,13 +307,23 @@ pub fn enable(
         macos_launchd_ready(),
         &iface,
     );
+    start_decided(decision, device_path, &iface, run_privileged)?;
+    Ok(view(config_dir))
+}
 
+/// Carry out `decision`. `run` gets the privileged script and its stdin.
+fn start_decided(
+    decision: OtbrDecision,
+    device_path: Option<&str>,
+    iface: &str,
+    run: impl FnOnce(&str, &str) -> Result<(), String>,
+) -> Result<(), String> {
     match decision {
         OtbrDecision::ExistingBorderRouter { reason, .. } => Err(reason),
-        OtbrDecision::WindowsUnsupported { .. } => Ok(view(config_dir)),
-        OtbrDecision::LinuxInstallAndStart {
+        OtbrDecision::InstallGuide { summary, .. } => Err(summary),
+        OtbrDecision::WindowsUnsupported { .. } => Ok(()),
+        OtbrDecision::LinuxStart {
             device_path: detected_port,
-            unit_installed,
             ..
         } => {
             let port = device_path
@@ -319,19 +333,16 @@ pub fn enable(
             if !thread_otbr::valid_device_path(port) {
                 return Err("Invalid Thread radio device path.".into());
             }
-            run_linux_otbr(port, &iface, unit_installed)?;
-            Ok(view(config_dir))
+            let defaults = thread_otbr::try_generate_defaults_file(port, iface)?;
+            let script = format!(
+                "tee {OTBR_DEFAULTS_PATH} >/dev/null && systemctl enable --now {OTBR_SYSTEMD_UNIT}"
+            );
+            run(&script, &defaults)
         }
         OtbrDecision::MacOsLaunchDaemon {
             device_path: detected_port,
-            launchd_ready,
             ..
         } => {
-            if !launchd_ready {
-                return Err(
-                    "Upstream otbr-agent LaunchDaemon is not installed on this Mac yet.".into(),
-                );
-            }
             let port = device_path
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -339,8 +350,7 @@ pub fn enable(
             if !thread_otbr::valid_device_path(port) {
                 return Err("Invalid Thread radio device path.".into());
             }
-            run_macos_otbr(port, &iface)?;
-            Ok(view(config_dir))
+            run_macos_otbr(port, iface)
         }
         OtbrDecision::SuggestDongle { message, .. } => Err(message),
         OtbrDecision::NoAction => Err("No Thread USB adapter plugged in.".into()),
@@ -405,20 +415,11 @@ fn wait_cmd_within(
 }
 
 #[cfg(target_os = "linux")]
-fn run_linux_otbr(port: &str, iface: &str, unit_installed: bool) -> Result<(), String> {
+fn run_privileged(script: &str, defaults: &str) -> Result<(), String> {
     use std::io::Write as _;
     use std::process::Stdio;
-    let defaults = thread_otbr::try_generate_defaults_file(port, iface)?;
-    let script = if unit_installed {
-        format!("tee {OTBR_DEFAULTS_PATH} >/dev/null && systemctl enable --now {OTBR_SYSTEMD_UNIT}")
-    } else {
-        format!(
-            "if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y otbr-agent; fi && \
-             tee {OTBR_DEFAULTS_PATH} >/dev/null && systemctl enable --now {OTBR_SYSTEMD_UNIT}"
-        )
-    };
     let mut child = nyx_core::proc_util::command("pkexec")
-        .args(["sh", "-c", &script])
+        .args(["sh", "-c", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -433,8 +434,7 @@ fn run_linux_otbr(port: &str, iface: &str, unit_installed: bool) -> Result<(), S
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_linux_otbr(_port: &str, _iface: &str, _unit_installed: bool) -> Result<(), String> {
-    let _ = OTBR_DEFAULTS_PATH;
+fn run_privileged(_script: &str, _defaults: &str) -> Result<(), String> {
     Err("Linux systemd OTBR setup runs only on Linux.".into())
 }
 
@@ -543,12 +543,13 @@ mod tests {
             &LanScan::default(),
             &sample_rcp(),
             false,
-            false,
+            true,
             false,
             false,
             "eth0",
         );
-        assert_eq!(v.action, "install_and_start");
+        assert_eq!(v.action, "start_unit");
+        assert_eq!(v.guide_url, None);
         assert!(v
             .defaults_preview
             .as_deref()
@@ -570,6 +571,74 @@ mod tests {
         assert_eq!(
             enable(&dir, None, Some("eth0")),
             Err("No Thread USB adapter plugged in.".to_string())
+        );
+    }
+
+    fn linux_decision(unit_installed: bool) -> OtbrDecision {
+        thread_otbr::decide_otbr(
+            TargetOs::Linux,
+            &LanScan::default(),
+            &sample_rcp(),
+            false,
+            unit_installed,
+            false,
+            "eth0",
+        )
+    }
+
+    #[test]
+    fn missing_unit_links_the_guide_and_never_asks_for_privileges() {
+        let v = view_from_parts(
+            TargetOs::Linux,
+            &LanScan::default(),
+            &sample_rcp(),
+            false,
+            false,
+            false,
+            false,
+            "eth0",
+        );
+        assert_eq!(v.action, "install_guide");
+        assert_eq!(
+            v.guide_url.as_deref(),
+            Some("https://openthread.io/guides/border-router/build-native")
+        );
+        assert_eq!(v.defaults_preview, None);
+
+        let err = start_decided(linux_decision(false), None, "eth0", |script, _| {
+            panic!("ran {script}")
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "Detected Home Assistant Connect ZBT-1 at /dev/ttyACM0, but otbr-agent.service is not installed on this PC. Install OpenThread Border Router first."
+        );
+    }
+
+    #[test]
+    fn installed_unit_gets_its_defaults_and_starts() {
+        let mut ran = Vec::new();
+        start_decided(
+            linux_decision(true),
+            Some("/dev/ttyACM1"),
+            "eth0",
+            |script, stdin| {
+                ran.push((script.to_string(), stdin.to_string()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(ran.len(), 1);
+        assert_eq!(
+            ran[0].0,
+            "tee /etc/default/otbr-agent >/dev/null && systemctl enable --now otbr-agent.service"
+        );
+        assert!(
+            ran[0]
+                .1
+                .contains("spinel+hdlc+uart:///dev/ttyACM1?uart-baudrate=460800"),
+            "{}",
+            ran[0].1
         );
     }
 }

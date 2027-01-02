@@ -946,6 +946,8 @@ export function initScript(theme = "ops-dark") {
   return `(() => {
     const fix = ${payload};
     const emptyList = [];
+    let customChips = [];
+    let cooldown = { enabled: false, thresholdC: null };
     const emptyObj = {};
     function boardWatchFixture() {
       let mode = "before";
@@ -1683,6 +1685,33 @@ export function initScript(theme = "ops-dark") {
           return fix.printLab.halotPrinters;
         case "halot_status":
           return fix.printLab.halotStatus;
+        // The plate queue answers with a snapshot, never a bare list.
+        case "print_lab_queue_list":
+          return { cooldown, queues: [] };
+        case "print_lab_queue_observe":
+          return {
+            printer: args.printer,
+            phase: "empty",
+            statusLine: "Queue is empty. Add sliced plates to line up your next print.",
+            nextItemId: null,
+            offline: args.sample?.reachable === false,
+            bedTempC: args.sample?.bedTempC ?? null,
+            awaitingCooldown: false,
+            bedCooled: false,
+            cooledAtTempC: null,
+            approvingItemId: null,
+            items: [],
+          };
+        case "print_lab_queue_set_cooldown_prefs":
+          cooldown = args.prefs;
+          return cooldown;
+        case "print_lab_queue_get_cooldown_prefs":
+          return cooldown;
+        case "set_custom_chips":
+          customChips = args.chips;
+          return customChips;
+        case "get_custom_chips":
+          return customChips;
         case "print_lab_trash":
           return emptyList;
         case "get_home_slot": {

@@ -9,7 +9,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nyx_core::local_facts::routing::{self, ExecutionProfile, ThinkMode};
 use nyx_core::local_profile::{Backend, Gpu, GpuVendor};
+use nyx_core::local_starter::estimate;
 
 use super::local_autoconfig::GovState;
 
@@ -85,6 +87,14 @@ pub fn help_text(binary: &Path) -> Arc<str> {
     text
 }
 
+/// Tests only: `binary --help` answers `text` without running it.
+#[cfg(test)]
+pub(crate) fn seed_help_for_test(binary: &Path, text: &str) {
+    if let (Some(k), Ok(mut c)) = (binary_stamp(binary), help_cache().lock()) {
+        c.insert(k, text.into());
+    }
+}
+
 /// The options `binary` accepts (see [`parse_options`]).
 pub fn engine_options(binary: &Path) -> BTreeSet<String> {
     parse_options(&help_text(binary))
@@ -113,6 +123,13 @@ pub struct RunFlags {
     pub slots: Slots,
     /// The auto-tune arm this launch runs, when it is tuned.
     pub tune: Option<Box<super::local_tune::Tag>>,
+    /// The model family's own settings ([`family_flags`]).
+    pub family: Vec<(&'static str, Option<String>)>,
+    /// This launch's drafter passed the tool check
+    /// ([`super::local_spec::tools_verified`]), so tool turns keep it.
+    pub draft_tools: bool,
+    /// Measured prefill grew this launch's context past the usual caps.
+    pub grown: bool,
 }
 
 /// `-np`, unified KV and prompt-cache reuse. Every field is `None` when the
@@ -199,7 +216,7 @@ pub fn shared(options: &BTreeSet<String>, backend: Backend, on_gpu: bool) -> Run
         low_priority: true,
         numa: None,
         slots: Slots::default(),
-        tune: None,
+        ..RunFlags::default()
     }
 }
 
@@ -245,6 +262,10 @@ impl RunFlags {
                 "--slot-prompt-similarity".to_string(),
                 SAME_CHAT.to_string(),
             ]);
+        }
+        for (flag, value) in &self.family {
+            a.push((*flag).to_string());
+            a.extend(value.clone());
         }
         a
     }
@@ -653,6 +674,108 @@ pub fn lower_priority(pid: u32) {
 
 #[path = "local_flags_devices.rs"]
 pub(crate) mod devices;
+
+/// A family's output budget from which its launch aims past the usual context.
+const LONG_OUTPUT: u32 = 65_536;
+
+type FamilyCache =
+    Mutex<BTreeMap<(PathBuf, u64, std::time::SystemTime), Option<Arc<ExecutionProfile>>>>;
+
+/// The execution profile of the known family `model` belongs to: its
+/// catalog row's, else the one its GGUF header names. `None` for a family
+/// the routing facts don't cover, which keeps the engine's defaults.
+pub fn family_profile(model: &Path) -> Option<Arc<ExecutionProfile>> {
+    static CACHE: FamilyCache = Mutex::new(BTreeMap::new());
+    let facts = routing::current();
+    if let Some(m) = super::local_autoconfig::catalog_model_for(model) {
+        let key = facts.model(m.id)?.profile.as_deref()?;
+        return facts.profile(key).cloned().map(Arc::new);
+    }
+    let key = binary_stamp(model)?;
+    if let Some(hit) = CACHE.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return hit;
+    }
+    let found = estimate::read_header(model).ok().and_then(|h| {
+        facts.profile(facts.arch(&h.arch)?.profile_for(&h.header_name())?)?;
+        let name = model.file_stem()?.to_string_lossy();
+        Some(Arc::new(
+            estimate::estimate(&name, &name, &h, None).execution,
+        ))
+    });
+    if let Ok(mut c) = CACHE.lock() {
+        c.insert(key, found.clone());
+    }
+    found
+}
+
+/// Whether the family writes long enough replies to want more context.
+pub fn long_output(p: &ExecutionProfile) -> bool {
+    p.output_tokens >= LONG_OUTPUT
+}
+
+/// Launch flags from a family's profile, each only when `options` lists it:
+/// the sampling of the mode it starts in, kept reasoning across tool steps,
+/// a thinking budget where the family needs one, and a cap on picture
+/// tokens where pictures take a varying number. Per-request values still win.
+pub fn family_flags(
+    p: &ExecutionProfile,
+    options: &BTreeSet<String>,
+    ctx: u32,
+    coding: bool,
+    sees: bool,
+) -> Vec<(&'static str, Option<String>)> {
+    let mut out = Vec::new();
+    let mut put = |flag: &'static str, value: Option<String>| {
+        if options.contains(flag) {
+            out.push((flag, value));
+        }
+    };
+    let t = &p.thinking;
+    let thinks = match t.mode {
+        ThinkMode::None => false,
+        ThinkMode::Switch => t.default_on,
+        ThinkMode::Always | ThinkMode::Levels => true,
+    };
+    let s = &p.sampling;
+    let thinking = s.thinking_code.filter(|_| coding).or(s.thinking);
+    let sample = if thinks {
+        thinking.or(s.non_thinking)
+    } else {
+        s.non_thinking.or(thinking)
+    }
+    .unwrap_or_default();
+    let num = |v: Option<f32>| v.map(|v| v.to_string());
+    for (flag, value) in [
+        ("--temp", num(sample.temperature)),
+        ("--top-p", num(sample.top_p)),
+        ("--top-k", sample.top_k.map(|k| k.to_string())),
+        ("--min-p", num(sample.min_p)),
+        ("--repeat-penalty", num(sample.repeat_penalty)),
+        ("--presence-penalty", num(sample.presence_penalty)),
+    ] {
+        if value.is_some() {
+            put(flag, value);
+        }
+    }
+    if let Some(keep) = &t.keep_thinking {
+        let kwargs = serde_json::json!({ keep.kwarg.as_str(): keep.value });
+        put("--chat-template-kwargs", Some(kwargs.to_string()));
+    }
+    let family = p.family.as_str();
+    if t.keep_thinking.is_some() || (t.thinks() && matches!(family, "qwen3" | "qwen3.5")) {
+        put("--reasoning-preserve", None);
+    }
+    // Hermes can think through its whole reply; half of it stays for the answer.
+    if family == "hermes4" && t.thinks() {
+        let budget = (ctx / 4).min(p.output_tokens / 2).max(512);
+        put("--reasoning-budget", Some(budget.to_string()));
+    }
+    if sees && matches!(family, "qwen3-vl" | "qwen3.5" | "qwen4") {
+        let most = super::local_fit::LOCAL_IMAGE_TOKENS;
+        put("--image-max-tokens", Some(most.to_string()));
+    }
+    out
+}
 
 #[cfg(test)]
 #[path = "local_flags_tests.rs"]

@@ -80,13 +80,16 @@ pub(crate) fn has_job_tool_set(session: &str) -> bool {
     }
 }
 
-/// Job allowlist, or the lean coding set for a local coding turn.
+/// Job allowlist, or the fixed coding set for a local coding turn that
+/// can't load tools. Other local coding turns run under the session's own
+/// gate, as an online turn does.
 pub(super) fn turn_tool_set(session: &str, model: &str) -> Option<ToolSet> {
     if let Some(set) = bound_job_tool_set(session) {
         return Some(set);
     }
     let brief = crate::checkpoint::turn_brief(session);
-    if tools::coding::wants(session, model, brief.as_ref()) {
+    if tools::coding::wants(session, model, brief.as_ref()) && !tools::coding::opens(session, model)
+    {
         return Some(tools::coding::tool_set_for_session(session));
     }
     None

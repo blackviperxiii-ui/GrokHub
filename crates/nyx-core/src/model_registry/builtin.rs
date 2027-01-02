@@ -12,10 +12,13 @@
 //!
 //! Prices are USD cents per 100M tokens ($1 per 1M is 10_000).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::Deserialize;
+
+use crate::local_facts::routing;
 
 use super::record::{model_id_stem, CapabilityScores, DataPolicy, ModelCard, Prices};
 
@@ -479,6 +482,69 @@ pub fn lane_for(id: &str) -> Option<Lane> {
         .max_by_key(|p| p.key.len())
         .and_then(|p| p.lane.clone())
 }
+
+/// Fallback lane scores for an id whose profile has no `lane`.
+pub fn fallback_seed(id: &str) -> Option<routing::CloudSeed> {
+    if lane_for(id).is_some() {
+        return None;
+    }
+    routing::current().cloud(id)?.seed
+}
+
+/// Whether `id` runs several agents at once: its profile's roles decide
+/// when it has any, else the routing facts' flag.
+pub fn is_multi_agent(id: &str) -> bool {
+    let facts = routing::current();
+    let rows = current();
+    let stamp = (rows.as_ptr() as usize, std::ptr::from_ref(facts) as usize);
+    let mut cache = MULTI_AGENT.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = match cache.as_mut() {
+        Some(c) if c.stamp == stamp => c,
+        _ => cache.insert(MultiAgentCache {
+            stamp,
+            rows,
+            seen: HashMap::new(),
+        }),
+    };
+    if let Some(&hit) = cache.seen.get(id) {
+        return hit;
+    }
+    let roles = (!catalog_excluded(id))
+        .then(|| find_in(&cache.rows, id))
+        .flatten()
+        .and_then(|p| p.roles.as_deref());
+    let hit = match roles {
+        Some(roles) => facts.multi_agent_role(roles),
+        None => facts.cloud(id).is_some_and(|c| c.multi_agent),
+    };
+    if cache.seen.len() >= 4_096 {
+        cache.seen.clear();
+    }
+    cache.seen.insert(id.to_string(), hit);
+    hit
+}
+
+/// The words that ask for multi-agent model `id` by name.
+pub fn multi_agent_name(id: &str) -> String {
+    if let Some(name) = routing::current()
+        .cloud(id)
+        .and_then(|c| c.named_by.clone())
+    {
+        return name;
+    }
+    let id = id.trim();
+    model_id_stem(id.rsplit('/').next().unwrap_or(id))
+}
+
+/// [`is_multi_agent`] answers for one set of profiles and facts. Holding
+/// the rows keeps their address from being reused.
+struct MultiAgentCache {
+    stamp: (usize, usize),
+    rows: Current,
+    seen: HashMap<String, bool>,
+}
+
+static MULTI_AGENT: Mutex<Option<MultiAgentCache>> = Mutex::new(None);
 
 impl Profile {
     /// Is this field pinned (does it beat a listing)?

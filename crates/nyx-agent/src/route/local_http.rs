@@ -197,6 +197,132 @@ impl HttpLocalRuntime {
         super::local_repeat::sample_model(&self.model, loaded.as_deref()).into_owned()
     }
 
+    /// The execution profile of the model this server runs.
+    fn profile(
+        &self,
+        req: &ResponsesRequest,
+        caps: &lp::Caps,
+    ) -> Option<Arc<nyx_core::local_facts::routing::ExecutionProfile>> {
+        use super::local_repeat::profile_for;
+        if let Some(path) = caps.model_path.as_deref() {
+            // The server named its file, so the requested id can't overrule it.
+            return profile_for(path).or_else(|| profile_for(&self.model));
+        }
+        let loaded = self
+            .busy
+            .is_some()
+            .then(super::local_sidecar::loaded)
+            .flatten();
+        match loaded {
+            Some(l) => profile_for(&l.model.to_string_lossy()),
+            None => profile_for(&self.model).or_else(|| profile_for(&req.model)),
+        }
+    }
+
+    /// Sampling, effort and reply room for one request.
+    fn execution(&self, req: &ResponsesRequest, caps: &lp::Caps) -> Execution {
+        use super::local_effort::{self as effort, Room, Thinking};
+        use super::local_repeat::family_sampling;
+        use nyx_core::local_facts::routing::{Domain, Level};
+
+        let whole = super::local::whole_call();
+        let asked = req.effort.as_deref();
+        let task = if whole {
+            effort::Task {
+                level: Level::Standard,
+                domain: Domain::Chat,
+            }
+        } else {
+            effort::task_for(req)
+        };
+        let named = if whole {
+            asked.map(str::to_string)
+        } else {
+            effort::named_effort(req)
+        };
+        let chosen = effort::effort_for(task.level, asked, named.as_deref());
+        let profile = self.profile(req, caps);
+        let from_caps = Thinking {
+            levels: caps.reasoning_levels.clone(),
+            switch: caps.thinking_switch,
+        };
+        let template = caps.template.as_deref().filter(|t| !t.trim().is_empty());
+        let seen = if self.thinking != Thinking::default() {
+            Some(&self.thinking)
+        } else if template.is_some() || from_caps != Thinking::default() {
+            Some(&from_caps)
+        } else {
+            None
+        };
+        let control = effort::control(chosen, profile.as_deref(), seen, template);
+        let sampling = profile
+            .as_deref()
+            .and_then(|p| family_sampling(p, control.thinks, task.domain));
+        let retry_sampling = profile
+            .as_deref()
+            .filter(|_| control.thinks && caps.thinking_switch.is_some())
+            .and_then(|p| family_sampling(p, false, task.domain));
+
+        let window = caps
+            .n_ctx
+            .or_else(|| {
+                props_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(self.base_url.clone(), self.model.clone()))
+                    .and_then(|(n, _)| *n)
+            })
+            .or_else(|| {
+                self.busy
+                    .is_some()
+                    .then(super::local_sidecar::loaded)
+                    .flatten()
+                    .and_then(|l| l.launch)
+                    .map(|a| u64::from(a.ctx))
+                    .filter(|&c| c > 0)
+            })
+            // A server that says nothing about itself keeps the fixed cap.
+            .or_else(|| (caps.llama || profile.is_some()).then_some(UNKNOWN_WINDOW));
+        let budget = if whole {
+            // Background calls keep the limits they were written for.
+            Some(effort::budget_within(
+                super::local::WHOLE_REPLY_TOKENS,
+                lp::thinking_limit(asked) as u64,
+            ))
+        } else {
+            window.map(|window| {
+                let writes = task.level > Level::Light
+                    && super::local_harmony::offered_tool_names(&req.tools)
+                        .iter()
+                        .any(|t| WRITING_TOOLS.contains(t));
+                effort::budget(&Room {
+                    task,
+                    effort: chosen,
+                    thinks: control.thinks || control.unknown,
+                    writes,
+                    card: profile.as_deref().map(|p| u64::from(p.output_tokens)),
+                    window,
+                    prompt: super::local_fit::request_tokens(req),
+                    tok_s: cached_speed(self.model_label()).and_then(|s| s.decode_tps),
+                })
+            })
+        };
+        let prepare_effort = if whole || (budget.is_none() && asked.is_none()) {
+            asked.map(str::to_string)
+        } else {
+            Some(chosen.rung.to_string())
+        };
+        Execution {
+            control,
+            sampling,
+            retry_sampling,
+            budget,
+            prepare_effort,
+            slack: !whole,
+            code: task.domain == Domain::Code,
+        }
+    }
+
     /// A throttled model (sharing the GPU with a game, or on battery) can take
     /// minutes over a long answer; Stop and the router's own call timeout still
     /// end a turn, so the socket read waits well past the old two minutes.
@@ -994,7 +1120,6 @@ impl LocalRuntime for HttpLocalRuntime {
         if self.metered() {
             super::local_metrics::ask_live(&mut body);
         }
-        self.effort(req.effort.as_deref()).apply(&mut body);
         super::local_repeat::apply_sample(&mut body, &self.sample_key());
         // Ollama only: options.num_ctx from prompt + reply budget. Sidecar
         // llama-server bases skip this.
@@ -1034,6 +1159,17 @@ impl LocalRuntime for HttpLocalRuntime {
             shrink_tool_results(&mut body, budget);
         }
         lp::save_tool_results(&body, &original, &saved);
+        // A pooled server's startup read is of its chat model.
+        let pooled = (self.routed
+            && caps.template.is_none()
+            && self.model == super::local_preset::SLOT_CHAT)
+            .then(|| lp::startup_caps(&self.base_url, &self.token, &self.sample_key()))
+            .flatten();
+        let run = self.execution(req, pooled.as_ref().unwrap_or(&caps));
+        run.control.sent.apply(&mut body);
+        if let Some(sampling) = &run.sampling {
+            super::local_repeat::apply_family_sampling(&mut body, sampling);
+        }
         let prepared = lp::prepare(
             &mut body,
             &caps,
@@ -1041,13 +1177,23 @@ impl LocalRuntime for HttpLocalRuntime {
                 server: key,
                 conversation: &req.conversation_id,
                 model: &self.model,
-                effort: req.effort.as_deref(),
+                effort: run.prepare_effort.as_deref(),
                 format: req.text_format,
             },
         )?;
         let mut prepared = prepared;
         prepared.saved = saved;
         prepared.original = original;
+        prepared.retry_sampling = run.retry_sampling;
+        prepared.code = run.code;
+        if let Some(budget) = run.budget {
+            body["max_tokens"] = json!(budget.max_tokens);
+            if caps.llama {
+                body["reasoning_budget_tokens"] = json!(budget.thinking);
+            }
+            let enforced = caps.llama && !prepared.raw && run.slack;
+            prepared.thinking_limit = lp::thinking_guard_limit(budget.thinking, enforced);
+        }
         let chat = if super::local::whole_call() {
             body["max_tokens"] = json!(super::local::WHOLE_REPLY_TOKENS);
             let side = self
@@ -1111,6 +1257,31 @@ impl LocalRuntime for HttpLocalRuntime {
     }
 }
 
+/// The window a reply is sized for when the server didn't report one.
+const UNKNOWN_WINDOW: u64 = 8_192;
+
+/// Tools whose arguments can carry a whole file.
+const WRITING_TOOLS: &[&str] = &[
+    "write",
+    "write_file",
+    "create_file",
+    "search_replace",
+    "multi_edit",
+    "apply_patch",
+    "edit_file",
+];
+
+/// How one local request is run.
+struct Execution {
+    control: super::local_effort::Control,
+    sampling: Option<nyx_core::local_facts::routing::Sampling>,
+    retry_sampling: Option<nyx_core::local_facts::routing::Sampling>,
+    budget: Option<super::local_effort::Budget>,
+    prepare_effort: Option<String>,
+    slack: bool,
+    code: bool,
+}
+
 /// Moves the thinking and the calls this turn wrote as text where they belong.
 fn settle(mut turn: TurnOutput, tools: &[Value]) -> (TurnOutput, Settled) {
     let reader = local_prompt_state().map(|state| Reader {
@@ -1163,6 +1334,9 @@ impl HttpLocalRuntime {
             }
             state.retried_thinking = true;
             lp::disable_thinking(body, &state.caps);
+            if let Some(sampling) = &state.prepared.retry_sampling {
+                super::local_repeat::apply_family_sampling(body, sampling);
+            }
             store_local_prompt(state);
             return self.send_and_read_tools(body, budget, stop, cancel, on_event);
         }
@@ -2214,7 +2388,12 @@ fn assemble_sse_deltas_watched(
     let mut usage = Value::Null;
     let mut timings = Value::Null;
     let mut saw_done = false;
-    let mut content_guard = super::local_repeat::LoopGuard::default();
+    let code = LOCAL_PROMPT.with(|s| s.borrow().as_ref().is_some_and(|s| s.prepared.code));
+    let mut content_guard = if code {
+        super::local_repeat::LoopGuard::for_code()
+    } else {
+        super::local_repeat::LoopGuard::default()
+    };
     let mut reason_guard = super::local_repeat::LoopGuard::default();
     for line in reader.lines() {
         if cancelled() {

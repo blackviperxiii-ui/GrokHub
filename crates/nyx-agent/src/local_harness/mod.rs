@@ -14,6 +14,8 @@ pub(crate) mod window;
 use std::sync::Mutex;
 
 use nyx_core::hardware_tier::HardwareTier;
+use nyx_core::local_facts::routing::{self, Domain, Thresholds};
+use nyx_core::local_skills::record::{self, CapabilityRecord};
 
 use crate::client::{ContentPart, InputItem};
 use crate::lru_map::LruMap;
@@ -112,7 +114,8 @@ impl Tier {
         self >= Tier::T2
     }
 
-    /// Tools one turn shows before the rest wait to be loaded.
+    /// Tools one turn shows before the rest wait to be loaded, when the
+    /// model answering has no capability record.
     pub(crate) fn tool_budget(self) -> usize {
         match self {
             Tier::T0 => 8,
@@ -177,6 +180,128 @@ impl Drop for ForceTier {
     }
 }
 
+/// What the model answering a step can handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ability {
+    /// The better of its agentic and code scores.
+    pub(crate) skill: u8,
+    /// Its tool calls can be relied on.
+    pub(crate) reliable: bool,
+}
+
+/// The most tools a window of `n_ctx` has room to show.
+fn window_budget(n_ctx: u64) -> usize {
+    match n_ctx {
+        0..=8_192 => 8,
+        8_193..=16_384 => 10,
+        16_385..=32_768 => 12,
+        32_769..=65_536 => 14,
+        _ => 16,
+    }
+}
+
+impl Ability {
+    pub(crate) fn of(r: &CapabilityRecord, t: &Thresholds) -> Self {
+        Self {
+            skill: r.skill(Domain::Agentic).max(r.skill(Domain::Code)),
+            reliable: r.calls_tools(t),
+        }
+    }
+
+    /// Tools one turn shows this model in a window of `n_ctx`.
+    pub(crate) fn tool_budget(self, n_ctx: u64, t: &Thresholds) -> usize {
+        let by_skill = if !self.reliable || self.skill < t.standard {
+            8
+        } else if self.skill < t.heavy {
+            10
+        } else if self.skill < t.extreme {
+            12
+        } else {
+            14
+        };
+        by_skill.min(window_budget(n_ctx))
+    }
+
+    /// The prompt profile this model reads in a window of `n_ctx`.
+    pub(crate) fn profile(
+        self,
+        n_ctx: u64,
+        t: &Thresholds,
+    ) -> crate::slim_profile::ModelSizeProfile {
+        use crate::slim_profile::ModelSizeProfile::{Large, Mid, Small};
+        let strong = t.heavy + t.extreme.saturating_sub(t.heavy) / 2;
+        if !self.reliable || self.skill < strong || n_ctx < 32_768 {
+            Small
+        } else if self.skill >= t.extreme && n_ctx >= 131_072 {
+            Large
+        } else {
+            Mid
+        }
+    }
+}
+
+/// The ability of the catalog model `id` names, without touching disk.
+pub(crate) fn catalog_ability(id: &str) -> Option<Ability> {
+    let bare = id.trim();
+    let bare = bare
+        .strip_prefix(crate::route::local::LOCAL_PREFIX)
+        .unwrap_or(bare);
+    let m = nyx_core::local_setup::model_by_id(bare).filter(|m| m.is_chat() && !m.is_drafter)?;
+    let r = record::for_catalog(m, None, record::Memory::Gpu);
+    Some(Ability::of(&r, &routing::current().thresholds()))
+}
+
+type Seen =
+    std::collections::HashMap<(std::path::PathBuf, String), (std::time::Instant, Option<Ability>)>;
+static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+
+/// The ability of the on-device model that answers a request for `model`:
+/// the loaded one, else the one `model` names, else the one that loads next.
+pub(crate) fn ability(model: &str, loaded_first: bool) -> Option<Ability> {
+    use crate::route::local_ladder::records;
+    use crate::route::local_sidecar;
+    let dir = crate::perm::app_config_dir();
+    let loaded = || local_sidecar::loaded().map(|l| records::id_for_path(&dir, &l.model));
+    let named = || {
+        let m = model.trim();
+        let known = catalog_ability(m).is_some()
+            || (crate::route::local::is_local(m)
+                && !crate::route::local::TIERS.contains(&m)
+                && records::resolve(&dir, m).is_some());
+        known.then(|| m.to_string())
+    };
+    let id = if loaded_first {
+        loaded().or_else(named)
+    } else {
+        named().or_else(loaded)
+    }
+    .or_else(|| local_sidecar::resolve_paths(&dir).map(|p| records::id_for_path(&dir, &p.model)))?;
+    let key = (dir, id);
+    let lock = || SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, a)) = lock().as_ref().and_then(|seen| seen.get(&key))
+        && at.elapsed().as_secs() < 300
+    {
+        return *a;
+    }
+    let a = records::record_for(&key.0, &key.1)
+        .map(|r| Ability::of(&r, &routing::current().thresholds()));
+    let mut seen = lock();
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.len() > 32 {
+        seen.clear();
+    }
+    seen.insert(key, (std::time::Instant::now(), a));
+    a
+}
+
+/// Tools one turn shows `ability` in a window of `n_ctx`.
+pub(crate) fn tool_budget(ability: Option<Ability>, tier: Tier, n_ctx: u64) -> usize {
+    match ability {
+        Some(a) => a.tool_budget(n_ctx, &routing::current().thresholds()),
+        None => tier.tool_budget(),
+    }
+}
+
 /// What one conversation's on-device steps have settled on.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Session {
@@ -185,6 +310,10 @@ pub(crate) struct Session {
     pub(crate) window: Option<window::Window>,
     pub(crate) repo_map: Option<(std::path::PathBuf, String)>,
     pub(crate) model_id: Option<String>,
+    /// The profile the model that last answered this chat reads.
+    pub(crate) profile: Option<crate::slim_profile::ModelSizeProfile>,
+    /// The current turn is a coding turn that reaches every tool.
+    pub(crate) open_coding: bool,
 }
 
 static SESSIONS: Mutex<LruMap<Session>> = Mutex::new(LruMap::new(64));
@@ -209,6 +338,7 @@ pub(crate) fn left_device(id: &str) {
     if let Some(s) = all.get_mut(id) {
         s.window = None;
         s.tools = None;
+        s.open_coding = false;
     }
 }
 

@@ -65,6 +65,7 @@ describe("companionScreen", () => {
           name: "World of Warcraft",
           install: "/home/user/Games/wow",
           seed: 1,
+          isWow: true,
         },
       }),
     ).not.toBeNull();
@@ -162,6 +163,34 @@ describe("Wow", () => {
   beforeEach(() => {
     api.gameWow.mockReset();
     api.gameWowAddon.mockReset();
+  });
+
+  it("opens from a Classic-only tile", async () => {
+    api.gameWow.mockResolvedValue({
+      title: "WORLD OF WARCRAFT",
+      running: false,
+      caption: "Classic · Battle.net",
+      logging: null,
+      watcherNote: null,
+      flavors: [],
+      installAll: null,
+      note: "",
+    });
+    render(
+      <>
+        {companionScreen({
+          kind: "battlenet",
+          game: {
+            product: "wow_classic",
+            name: "World of Warcraft",
+            install: "/home/user/Games/wow",
+            seed: 1,
+            isWow: true,
+          },
+        })}
+      </>,
+    );
+    expect(await screen.findByText("Classic · Battle.net")).toBeVisible();
   });
 
   it("renders fixture flavors and empty saved", async () => {

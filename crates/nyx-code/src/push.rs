@@ -9,10 +9,14 @@
 //! the folder must hold nothing it left out, its review must be the one it
 //! was made from or a review of the commit itself, with every blocker
 //! waived, no helper work may be open, and the repository's own git config
-//! must name no program to run and no other push address. A pull request
+//! must name no unusual program or transport. A pull request
 //! also needs the push to have gone through, and right before gh starts,
 //! origin's branch must still be that commit: gh opens the pull request for
 //! whatever the branch on origin holds.
+//!
+//! When HEAD is a commit made elsewhere (by the agent or by hand), that
+//! commit is pushed by its id through the same push guard, once the project
+//! is settled and no review of it has an open blocker.
 //!
 //! Every git call that reads the project for these checks is one of
 //! `nyx_agent::ship_tree`'s, with replace refs and grafts off.
@@ -23,11 +27,7 @@ use nyx_agent::review::{self, Shipped};
 use nyx_agent::ship_tree::{self, same_folder};
 use std::path::Path;
 
-/// No commit was made from the Tasks panel in this session.
-pub const NOT_COMMITTED: &str =
-    "Commit the change here first: only the commit made here is pushed.";
 const OTHER_FOLDER: &str = "The commit was made in another project folder.";
-const HEAD_MOVED: &str = "HEAD moved since the commit was made here; push from your terminal.";
 const HISTORY: &str =
     "The history under the commit changed since it was made; push from your terminal.";
 const FILES_LEFT: &str =
@@ -44,16 +44,27 @@ fn counted(count: u32, noun: &str) -> String {
     }
 }
 
-/// Runs every check of a push, or of a pull request, of the session's
-/// commit in `folder`. The commit's record when they all pass, else the
-/// sentence of the first that does not.
-fn gate(folder: &Path, session: &str, action: Action) -> Result<Shipped, String> {
+/// The commit a push sends.
+struct Target {
+    sha: String,
+    /// None on a detached HEAD, which the push guard refuses.
+    branch: Option<String>,
+    /// The record of the commit made here, when it is that commit.
+    made_here: Option<Shipped>,
+}
+
+/// Runs every check of a push, or of a pull request, of the commit HEAD
+/// names in `folder`. That commit when they all pass, else the sentence of
+/// the first that does not.
+fn gate(folder: &Path, session: &str, action: Action) -> Result<Target, String> {
     // 1. The commit made here, in this repository.
-    let shipped = review::shipped_for(session)
-        .map_err(|err| format!("The commit's record can't be read: {err}"))?
-        .ok_or(NOT_COMMITTED)?;
+    let record = review::shipped_for(session)
+        .map_err(|err| format!("The commit's record can't be read: {err}"))?;
     let (top, head) = ship_tree::head(folder).map_err(|err| unread(&err))?;
-    if !same_folder(Path::new(&shipped.project), &top) {
+    if record
+        .as_ref()
+        .is_some_and(|shipped| !same_folder(Path::new(&shipped.project), &top))
+    {
         return Err(OTHER_FOLDER.into());
     }
     // 7, first: a program the repository's config names stops every read
@@ -61,10 +72,10 @@ fn gate(folder: &Path, session: &str, action: Action) -> Result<Shipped, String>
     if let Some(key) = ship_tree::untrusted_config(&top).map_err(|err| unread(&err))? {
         return Err(ship::untrusted_sentence(&key));
     }
+    let Some(shipped) = record.filter(|shipped| shipped.sha == head) else {
+        return made_elsewhere(folder, &top, head, session, action);
+    };
     // 2. HEAD is that commit, on its branch.
-    if head != shipped.sha {
-        return Err(HEAD_MOVED.into());
-    }
     if ship_tree::branch(&top)
         .map_err(|err| unread(&err))?
         .as_deref()
@@ -118,7 +129,51 @@ fn gate(folder: &Path, session: &str, action: Action) -> Result<Shipped, String>
     if action == Action::Pr && !shipped.pushed {
         return Err(NOT_PUSHED.into());
     }
-    Ok(shipped)
+    Ok(Target {
+        sha: shipped.sha.clone(),
+        branch: Some(shipped.branch.clone()),
+        made_here: Some(shipped),
+    })
+}
+
+/// The checks for a commit made outside the panel. The push guard judges
+/// the branch and the host.
+fn made_elsewhere(
+    folder: &Path,
+    top: &Path,
+    head: String,
+    session: &str,
+    action: Action,
+) -> Result<Target, String> {
+    let review =
+        review::review_for(session).map_err(|err| format!("The review can't be read: {err}"))?;
+    if let Some(review) = review.filter(|review| same_folder(Path::new(&review.project), top)) {
+        let open = review.open_blockers();
+        // The review is of this commit, or of the files it was made from.
+        if open > 0
+            && (review.head == head
+                || ship_tree::snapshot(folder)
+                    .map_err(|err| unread(&err))?
+                    .tree
+                    == review.tree)
+        {
+            return Err(format!("The review found {}.", counted(open, "blocker")));
+        }
+    }
+    nyx_agent::settled(session, folder)?;
+    let branch = ship_tree::branch(top).map_err(|err| unread(&err))?;
+    if let (Action::Pr, Some(branch)) = (action, &branch) {
+        let there = ship_tree::tip_of(top, &format!("refs/remotes/origin/{branch}"))
+            .map_err(|err| unread(&err))?;
+        if there.as_deref() != Some(head.as_str()) {
+            return Err(NOT_PUSHED.into());
+        }
+    }
+    Ok(Target {
+        sha: head,
+        branch,
+        made_here: None,
+    })
 }
 
 /// A plan that does not run, and why.
@@ -158,7 +213,13 @@ pub(crate) fn plan_with(
 ) -> Plan {
     let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
     match gate(folder, session, action) {
-        Ok(shipped) => ship::plan_at_with(config_dir, folder, cfg, action, &shipped.sha, probe),
+        Ok(target) => {
+            let mut plan = ship::plan_at_with(config_dir, folder, cfg, action, &target.sha, probe);
+            if target.made_here.is_none() && plan.blocked.is_some() {
+                plan.command.clear();
+            }
+            plan
+        }
         Err(why) => refused(folder, cfg, action, why),
     }
 }
@@ -191,12 +252,14 @@ pub(crate) fn push_probed(
     let shipped = gate(folder, session, action)?;
     // gh opens the pull request for what origin's branch holds, so it must
     // be the commit made here.
-    if action == Action::Pr {
-        if ship::origin_branch(folder, &shipped.branch)?.as_deref() != Some(shipped.sha.as_str()) {
+    if let (Action::Pr, Some(branch)) = (action, &shipped.branch) {
+        if ship::origin_branch(folder, branch)?.as_deref() != Some(shipped.sha.as_str()) {
+            let which = match shipped.made_here {
+                Some(_) => "the commit made here",
+                None => "the commit checked out here",
+            };
             return Err(format!(
-                "{} on origin is not the commit made here; open the pull request from your \
-                 terminal.",
-                shipped.branch
+                "{branch} on origin is not {which}; open the pull request from your terminal."
             ));
         }
     }
@@ -209,10 +272,13 @@ pub(crate) fn push_probed(
         command,
         probe,
     )?;
-    if action == Action::Push && done.exit == 0 && !shipped.pushed {
+    if let Some(record) = shipped
+        .made_here
+        .filter(|record| action == Action::Push && done.exit == 0 && !record.pushed)
+    {
         let pushed = Shipped {
             pushed: true,
-            ..shipped
+            ..record
         };
         if let Err(err) = review::note_shipped(session, &pushed) {
             done.summary.push_str(&format!(

@@ -229,6 +229,30 @@ pub fn run_in_session(spec: &RunSpec<'_>, session: Option<&str>) -> Report {
         attended: spec.approve.is_some(),
         desktop: spec.desktop.is_some(),
     };
+    // What the saved steps say is what this job asks for.
+    let mut saved = spec.routine.about.clone();
+    for step in &spec.routine.steps {
+        let texts: Vec<String> = match &step.kind {
+            StepKind::Tool { args, .. } => args
+                .values()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            StepKind::Desktop(recipe) => recipe
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    ComputerOp::Type { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for text in texts {
+            saved.push('\n');
+            saved.push_str(&text);
+        }
+    }
+    let _job = crate::harness::provenance::with_job_text(&saved);
     let policy = crate::perm::Policy::load(spec.workspace);
     let runner = Runner {
         spec,

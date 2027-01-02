@@ -763,7 +763,7 @@ fn collect_printers(
 fn collect_routines(config_dir: &Path) -> Vec<LiveRoutine> {
     #[cfg(desktop)]
     {
-        crate::routines_page::rows(config_dir)
+        crate::routines_page::local_rows(config_dir)
             .into_iter()
             .map(|r| LiveRoutine {
                 name: r.name,
