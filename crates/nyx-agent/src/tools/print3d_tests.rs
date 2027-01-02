@@ -4,8 +4,9 @@
 use std::cell::RefCell;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde_json::Map;
@@ -23,6 +24,8 @@ const PACE: Pace = Pace {
     poll: Duration::from_millis(20),
     quiet: Duration::from_millis(300),
 };
+
+static NEXT_BED: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static CHANGES: RefCell<Vec<PrintLabChange>> = const { RefCell::new(Vec::new()) };
@@ -50,6 +53,11 @@ struct Bed {
     sets: Arc<Mutex<Vec<Value>>>,
     /// Connections made to the printer so far.
     calls: Arc<AtomicUsize>,
+    calls_notify: Arc<(Mutex<usize>, Condvar)>,
+    port: u16,
+    stop: Arc<AtomicBool>,
+    server: Option<JoinHandle<()>>,
+    bench: BenchGuard,
     _config: ConfigGuard,
 }
 
@@ -57,8 +65,10 @@ impl Bed {
     /// `material` is what `cube.gcode` needs and what CFS slot 1 holds.
     /// `answers` false makes the printer hang up on a start or pause.
     fn new(tag: &str, material: &str, answers: bool) -> Self {
-        let dir = std::env::temp_dir().join(format!("print3d-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        changes();
+        let seq = NEXT_BED.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("print3d-{tag}-{pid}-{seq}"));
         std::fs::create_dir_all(&dir).unwrap();
         let slot = |id: i64, material: &str, selected: i64| {
             json!({"id": id, "type": material, "color": "#0ff0000", "state": 2, "percent": 80,
@@ -75,15 +85,23 @@ impl Bed {
         }) else {
             unreachable!()
         };
-        let bed = Self {
-            session: format!("print3d-{tag}"),
+        let mut bed = Self {
+            session: format!("print3d-{tag}-{pid}-{seq}"),
+            bench: BenchGuard::fresh(),
             _config: ConfigGuard::set(&dir),
             dir,
             state: Arc::new(Mutex::new(state)),
             sets: Arc::default(),
             calls: Arc::default(),
+            calls_notify: Arc::new((Mutex::new(0), Condvar::new())),
+            port: 0,
+            stop: Arc::new(AtomicBool::new(false)),
+            server: None,
         };
-        Self::fleet(bed.serve(answers)).save(&bed.dir).unwrap();
+        let (port, server) = bed.serve(answers);
+        bed.port = port;
+        bed.server = Some(server);
+        Self::fleet(port).save(&bed.dir).unwrap();
         bed
     }
 
@@ -107,45 +125,109 @@ impl Bed {
         fleet
     }
 
-    fn serve(&self, answers: bool) -> u16 {
+    fn serve(&self, answers: bool) -> (u16, JoinHandle<()>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (state, sets) = (Arc::clone(&self.state), Arc::clone(&self.sets));
         let calls = Arc::clone(&self.calls);
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+        let calls_notify = Arc::clone(&self.calls_notify);
+        let stop = Arc::clone(&self.stop);
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for stream in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else {
+                    break;
+                };
                 calls.fetch_add(1, Ordering::SeqCst);
+                {
+                    let (lock, cvar) = &*calls_notify;
+                    let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *count += 1;
+                    cvar.notify_all();
+                }
                 let (state, sets) = (Arc::clone(&state), Arc::clone(&sets));
-                std::thread::spawn(move || {
+                let stop = Arc::clone(&stop);
+                handlers.push(std::thread::spawn(move || {
                     let Ok(mut ws) = tungstenite::accept(stream) else {
                         return;
                     };
-                    while let Ok(Message::Text(text)) = ws.read() {
-                        let ask: Value = serde_json::from_str(text.as_str()).unwrap();
-                        let mut now = state.lock().unwrap();
-                        if ask["method"] == "set" {
-                            let set = &ask["params"];
-                            sets.lock().unwrap().push(set.clone());
-                            let starts = set.get("multiColorPrint").is_some();
-                            if !answers && (starts || set.get("pause").is_some()) {
-                                return;
-                            }
-                            if starts {
-                                now.insert("state".into(), json!(1));
-                                now.insert("printFileName".into(), json!("/x/cube.gcode"));
-                            }
-                            if set.get("pause") == Some(&json!(1)) {
-                                now.insert("state".into(), json!(5));
-                            }
+                    let _ = ws
+                        .get_mut()
+                        .set_read_timeout(Some(Duration::from_millis(200)));
+                    loop {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
                         }
-                        let frame = Value::Object(now.clone()).to_string();
-                        drop(now);
-                        let _ = ws.send(Message::text(frame));
+                        match ws.read() {
+                            Ok(Message::Text(text)) => {
+                                let ask: Value = serde_json::from_str(text.as_str()).unwrap();
+                                let mut now = state.lock().unwrap();
+                                if ask["method"] == "set" {
+                                    let set = &ask["params"];
+                                    sets.lock().unwrap().push(set.clone());
+                                    let starts = set.get("multiColorPrint").is_some();
+                                    if !answers && (starts || set.get("pause").is_some()) {
+                                        return;
+                                    }
+                                    if starts {
+                                        now.insert("state".into(), json!(1));
+                                        now.insert("printFileName".into(), json!("/x/cube.gcode"));
+                                    }
+                                    if set.get("pause") == Some(&json!(1)) {
+                                        now.insert("state".into(), json!(5));
+                                    }
+                                }
+                                let frame = Value::Object(now.clone()).to_string();
+                                drop(now);
+                                let _ = ws.send(Message::text(frame));
+                            }
+                            Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed) => {
+                                break;
+                            }
+                            Ok(_) => continue,
+                            Err(tungstenite::Error::Io(e))
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
                     }
-                });
+                }));
+            }
+            for handler in handlers {
+                let _ = handler.join();
             }
         });
-        port
+        (port, server)
+    }
+
+    fn wait_calls(&self, at_least: usize, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.calls_notify;
+        let deadline = Instant::now() + timeout;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count < at_least {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if left.is_zero() {
+                return false;
+            }
+            let (guard, wait) = cvar
+                .wait_timeout(count, left)
+                .unwrap_or_else(|e| e.into_inner());
+            count = guard;
+            if wait.timed_out() && *count < at_least {
+                return false;
+            }
+        }
+        true
     }
 
     /// What the printer was told to do, by command name.
@@ -190,6 +272,13 @@ impl Bed {
 
 impl Drop for Bed {
     fn drop(&mut self) {
+        self.bench.stop_watchers();
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+        changes();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -531,20 +620,19 @@ fn a_wrong_spool_pauses_the_print_and_tells_the_chat() {
     // each look also tries two closed ports, which Windows takes a second or
     // more to give up on.
     let started_at = bed.calls.load(Ordering::SeqCst);
-    let until = Instant::now() + Duration::from_secs(30);
-    while bed.calls.load(Ordering::SeqCst) < started_at + 3 {
-        assert!(Instant::now() < until, "the watch never looked");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert!(
+        bed.wait_calls(started_at + 3, Duration::from_secs(30)),
+        "the watch never looked"
+    );
     {
         let mut state = bed.state.lock().unwrap();
         state.insert("layer".into(), json!(1));
         state["boxsInfo"]["materialBoxs"][0]["materials"][1]["selected"] = json!(1);
     }
-    let until = Instant::now() + Duration::from_secs(30);
-    while !hub.has_notices() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert!(
+        bed.bench.wait_watch_exits(1, Duration::from_secs(30)),
+        "the watch never paused the print"
+    );
     let told = format!("{:?}", hub.drain_notices());
     assert!(told.contains("Nyx paused cube.gcode on K2"), "{told}");
     assert!(told.contains("box 1 slot 2"), "{told}");
@@ -601,9 +689,10 @@ fn a_new_file_or_address_while_the_card_is_up_starts_nothing() {
 
     // Another chat sends a file. Even one the printer didn't take counts.
     std::fs::write(bed.dir.join("cube.gcode"), "T0\n; filament_type = ABS\n").unwrap();
+    let other_session = format!("{}-other", bed.session);
     let upload = || {
         let other = ToolCtx {
-            session: Some("another-chat"),
+            session: Some(&other_session),
             ..bed.ctx(None)
         };
         run_at(&other, None, UPLOAD, &json!({"path": "cube.gcode"}), PACE);
@@ -672,6 +761,11 @@ fn a_newer_print_is_not_paused_by_the_watch_over_the_last_one() {
     select(0);
     assert!(!bed.check().failed);
     assert!(!bed.call(&person, START, json!({})).failed);
+    let after_first = bed.calls.load(Ordering::SeqCst);
+    assert!(
+        bed.wait_calls(after_first + 3, Duration::from_secs(30)),
+        "first watch never looked"
+    );
 
     // Stopped, and the same file again: now from slot 2, which holds PLA too,
     // in another color.
@@ -686,7 +780,15 @@ fn a_newer_print_is_not_paused_by_the_watch_over_the_last_one() {
     select(1);
     assert!(!bed.call(&person, START, json!({})).failed);
     bed.state.lock().unwrap().insert("layer".into(), json!(3));
-    std::thread::sleep(Duration::from_millis(800));
+    let after_layer = bed.calls.load(Ordering::SeqCst);
+    assert!(
+        bed.bench.wait_watch_exits(1, Duration::from_secs(30)),
+        "first watch never ended"
+    );
+    assert!(
+        bed.wait_calls(after_layer + 4, Duration::from_secs(30)),
+        "second watch never checked the new print"
+    );
     assert!(
         !bed.told().contains(&"pause".to_string()),
         "{:?}",
@@ -925,6 +1027,38 @@ fn an_unconfirmed_control_is_not_replayed_without_a_new_tap() {
         );
         assert_eq!(bed.told(), ["pause"]);
     }
+}
+
+#[test]
+fn bed_cleans_up_state_watchers_and_dir_after_panic() {
+    let mut leaked_dir = None;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bed = Bed::new("panic-cleanup", "PLA", true);
+        leaked_dir = Some(bed.dir.clone());
+        assert!(!bed.check().failed);
+        assert!(
+            !bed.call(&Person::presses("Start print"), START, json!({}))
+                .failed
+        );
+        bench(|b| b.busy.insert("127.0.0.1".into()));
+        record(&PrintLabChange {
+            tool: START.into(),
+            area: Area::Prints,
+        });
+        panic!("simulated assertion panic");
+    }));
+    assert!(outcome.is_err());
+    let leaked_dir = leaked_dir.expect("Bed was created before panic");
+    assert!(!leaked_dir.exists(), "temp dir was not removed on panic");
+    assert!(
+        SCOPED_BENCH.with(|slot| slot.borrow().is_none()),
+        "scoped bench was not restored on panic"
+    );
+    assert!(changes().is_empty(), "CHANGES was not cleared on panic");
+
+    let fresh = Bed::new("after-panic", "PLA", true);
+    assert!(!fresh.check().failed, "busy state leaked past panic");
+    assert!(changes().is_empty());
 }
 
 #[path = "print3d_ledger_tests.rs"]

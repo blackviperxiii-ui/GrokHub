@@ -1,0 +1,1 @@
+- Tests: isolate 3D printer tool test state, output observers, temporary directories, and watcher threads so parallel test runs do not collide.
