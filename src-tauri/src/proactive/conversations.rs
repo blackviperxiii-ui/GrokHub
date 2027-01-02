@@ -180,7 +180,9 @@ fn collect(dir: &Path, now: u64) -> Result<Vec<Candidate>, String> {
             0.9,
             "A follow-up you saved is due.",
         );
-        c.due_at = due.or(Some(now));
+        // An undated follow-up stays undated: a made-up time would read as
+        // newly due on every look.
+        c.due_at = due;
         c.ask = None;
         out.push(c);
     }
@@ -737,6 +739,23 @@ mod tests {
         assert_eq!(view(d, NOW, Some(0)).unwrap().pending, Vec::new());
         quiet(d, "", "");
         assert_eq!(run(d, NOW + 4 * HOUR, idle()).unwrap(), None);
+    }
+
+    #[test]
+    fn an_undated_follow_up_opens_one_chat() {
+        let dir = Dir::new("undated");
+        let d = &dir.0;
+        hx::use_key_store_for(d, std::sync::Arc::new(hx::MemoryKeyStore::new()));
+        let vault = hx::LearnedVault::new(d);
+        let text = "Send the quarterly budget report to the finance team before Friday";
+        nyx_core::temporal_memory::Store::at(d)
+            .with_sealer(&vault)
+            .add_followup(text, None, &[], None, NOW as i64)
+            .unwrap();
+        let out = run(d, NOW, idle()).unwrap().expect("a conversation");
+        assert!(out.text.contains("quarterly budget report"), "{}", out.text);
+        assert_eq!(run(d, NOW + 5 * HOUR, idle()).unwrap(), None);
+        assert_eq!(crate::history::list(d).len(), 1);
     }
 
     #[test]

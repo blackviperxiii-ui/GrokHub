@@ -7,7 +7,9 @@
 //! The rules and the ledger are the cabin's (`nyx_core::nudge_watchers`,
 //! `nudge-watchers.json`), so a nudge fires once across both apps. Which
 //! watchers are on lives in the cabin's `app.json` (`nudgeWatchers`); every
-//! one is off until you turn it on, so this reads it and never writes it.
+//! one is off until you turn it on. Settings → Pulse has one switch for the
+//! watchers this computer can run, and the crash check switch there turns
+//! the crash watcher on with it.
 //! Like the scheduler, it posts only while the cabin's beat is stale.
 
 use std::path::{Path, PathBuf};
@@ -15,11 +17,12 @@ use std::path::{Path, PathBuf};
 use nyx_core::know_me::load_tags;
 use nyx_core::nudge_watchers::{
     self as nw, CacheFolder, CrashCount, DiskSnap, GpuDriverSnap, NudgeLedger,
-    NudgeWatcherSettings, OsUpdateSnap, PeripheralEvent, SteamNewsHit, TickInput, WatcherSnapshot,
-    TICK_EVERY_MS,
+    NudgeWatcherSettings, OsUpdateSnap, PeripheralEvent, SteamNewsHit, TickInput, WatcherId,
+    WatcherSnapshot, TICK_EVERY_MS,
 };
 use nyx_core::pulse_sources as ps;
 use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
+use nyx_core::steam;
 use nyx_core::UpdateCard;
 
 /// A settings file is small JSON; anything bigger is not one.
@@ -49,9 +52,85 @@ fn save_ledger(config_dir: &Path, ledger: &NudgeLedger) -> Result<(), String> {
     std::fs::rename(&tmp, ledger_path(config_dir)).map_err(|e| e.to_string())
 }
 
-/// Which watchers are on, from the cabin's `app.json`. A missing or broken
-/// file is all off.
+const SETTINGS_KEY: &str = "nudgeWatchers";
+/// The watcher's own Steam news, apart from the Pulse writer's cache, which
+/// drops every feed that writer doesn't read.
+const STEAM_CACHE: &str = "nudge-steam-news.json";
+const STEAM_GAMES: usize = 5;
+const STEAM_EVERY_MS: u64 = nw::HOUR_MS;
+/// Waiting updates and connected devices stay as they are for days, so each
+/// of those watchers speaks at most once a week.
+const STEADY_REST_MS: u64 = 7 * nw::DAY_MS;
+
+/// Which watchers are on, from `app.json`. A missing or broken file is all
+/// off. The crash check switch needs crash cards, so it turns that watcher on.
 pub fn settings(config_dir: &Path) -> NudgeWatcherSettings {
+    let mut on = saved(config_dir);
+    on.crash_spike |= crashes_watched()
+        && crate::auto_fixes::fixes(config_dir).is_on(nyx_core::auto_fix::FixType::CrashCheck);
+    on
+}
+
+/// This computer can count crashes and look into them.
+pub fn crashes_watched() -> bool {
+    cfg!(any(target_os = "linux", windows))
+}
+
+/// The watchers the one switch in Settings covers: those with something to
+/// read on this computer. Nothing offers a GPU driver, so that one is left out.
+fn offered() -> Vec<WatcherId> {
+    if !cfg!(desktop) {
+        return Vec::new();
+    }
+    let mut ids = vec![WatcherId::DiskLow, WatcherId::SteamPatch];
+    if cfg!(target_os = "linux") {
+        if nyx_agent::repair::on_path("apt") {
+            ids.push(WatcherId::OsUpdates);
+        }
+        ids.push(WatcherId::Peripheral);
+    }
+    ids
+}
+
+/// The one switch in Settings: whether any watcher it covers is on, and what
+/// they watch. `None` where none can run.
+pub fn switch(config_dir: &Path) -> Option<(bool, String)> {
+    let ids = offered();
+    let words: Vec<&str> = ids
+        .iter()
+        .filter_map(|id| match id {
+            WatcherId::DiskLow => Some("low disk space"),
+            WatcherId::SteamPatch => Some("news for your Steam games"),
+            WatcherId::OsUpdates => Some("waiting OS updates"),
+            WatcherId::Peripheral => Some("connected controllers and printers"),
+            WatcherId::GpuDriver | WatcherId::CrashSpike => None,
+        })
+        .collect();
+    let (last, rest) = words.split_last()?;
+    let on = saved(config_dir);
+    let what = if rest.is_empty() {
+        last.to_string()
+    } else {
+        format!("{} and {last}", rest.join(", "))
+    };
+    Some((ids.iter().any(|id| on.on(*id)), what))
+}
+
+/// Turn every watcher the switch covers on or off. The limits stay as saved.
+pub fn set_switch(config_dir: &Path, on: bool) -> Result<(), String> {
+    let ids = offered();
+    if ids.is_empty() {
+        return Err("Watchers aren't available on this computer.".into());
+    }
+    let mut all = saved(config_dir);
+    for id in ids {
+        all.set_on(id, on);
+    }
+    let value = serde_json::to_value(&all).map_err(|e| e.to_string())?;
+    nyx_core::app_json::patch(config_dir, &[(SETTINGS_KEY, value)])
+}
+
+fn saved(config_dir: &Path) -> NudgeWatcherSettings {
     let path = config_dir.join("app.json");
     if std::fs::metadata(&path).map_or(true, |m| m.len() > SETTINGS_CAP) {
         return NudgeWatcherSettings::default();
@@ -59,7 +138,7 @@ pub fn settings(config_dir: &Path) -> NudgeWatcherSettings {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("nudgeWatchers").cloned())
+        .and_then(|v| v.get(SETTINGS_KEY).cloned())
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default()
 }
@@ -86,15 +165,15 @@ pub fn local_day(now_ms: u64, offset_min: i32) -> String {
 
 /// A watcher's command may run this long. One that hangs is stopped, so the
 /// proactive thread it runs on keeps looking.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The most a watcher keeps of what its command printed.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const PROBE_CAP: u64 = 4 * 1024 * 1024;
 
 /// What `cmd` printed, or `None` when it is missing, failed or ran past
 /// `timeout`. The shared bounded runner does the waiting and the stop.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn probe(cmd: &str, args: &[&str], timeout: std::time::Duration) -> Option<String> {
     let mut command = nyx_core::proc_util::command(cmd);
     command.args(args);
@@ -208,7 +287,36 @@ fn crash_counts() -> Vec<CrashCount> {
         .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The program of each application crash in the last day, one per line.
+#[cfg(windows)]
+const CRASH_SCRIPT: &str = "foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'; Id=1000; StartTime=(Get-Date).AddHours(-24)} -MaxEvents 500 -ErrorAction SilentlyContinue)) { $e.Properties[0].Value }; exit 0";
+
+#[cfg(windows)]
+fn crash_counts() -> Vec<CrashCount> {
+    let out = probe(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", CRASH_SCRIPT],
+        PROBE_TIMEOUT,
+    );
+    count_programs(out.as_deref().unwrap_or(""))
+}
+
+/// Crashes per program from one program name per line.
+#[cfg(any(windows, test))]
+fn count_programs(out: &str) -> Vec<CrashCount> {
+    let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    for app in out.lines().take(500).map(str::trim) {
+        if !app.is_empty() {
+            *counts.entry(app.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(app, count)| CrashCount { app, count })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn crash_counts() -> Vec<CrashCount> {
     Vec::new()
 }
@@ -240,26 +348,88 @@ fn peripherals() -> Vec<PeripheralEvent> {
     Vec::new()
 }
 
-/// The newest cached Steam posts (metadata only), from the Pulse source check.
+/// The newest cached post of each Steam game (metadata only). The cache is
+/// keyed by feed; a post's own link is its article. One post per game,
+/// because the watcher compares a single id with the one it saw last.
 fn steam_news(config_dir: &Path) -> Vec<SteamNewsHit> {
-    let cache = ps::load_cache(&config_dir.join(ps::CACHE_FILE));
+    let mut entries = ps::load_cache(&config_dir.join(ps::CACHE_FILE)).entries;
+    entries.extend(ps::load_cache(&config_dir.join(STEAM_CACHE)).entries);
     let mut out = Vec::new();
-    for entry in cache.entries.values() {
-        for item in &entry.items {
-            if !nyx_core::steam::is_news_feed(&item.url) {
-                continue;
-            }
-            out.push(SteamNewsHit {
-                app_id: nyx_core::steam::app_id_from_news_feed(&item.url).unwrap_or(0),
-                game: item.source_name.clone(),
-                headline: item.title.clone(),
-                gid: format!("{}:{}", item.published_ms, item.title),
-                url: item.url.clone(),
-            });
-        }
+    for (feed, entry) in &entries {
+        let Some(app_id) = steam::app_id_from_news_feed(feed) else {
+            continue;
+        };
+        // Reversed, so the first of two posts with one time wins.
+        let Some(item) = entry.items.iter().rev().max_by_key(|i| i.published_ms) else {
+            continue;
+        };
+        let game = item.source_name.trim();
+        out.push(SteamNewsHit {
+            app_id,
+            game: game.strip_suffix(" on Steam").unwrap_or(game).to_string(),
+            headline: item.title.clone(),
+            gid: format!("{}:{}", item.published_ms, item.title),
+            url: item.url.clone(),
+        });
     }
     out.truncate(8);
     out
+}
+
+/// Read the public news of the games played most recently, at most once an
+/// hour. Steam turned off for Pulse, or a muted game, is not read.
+fn refresh_steam_news(
+    config_dir: &Path,
+    games: impl FnOnce() -> Vec<steam::SteamGame>,
+    now_ms: u64,
+    fetch: &mut dyn FnMut(&ps::SourceReq, Option<&ps::CacheEntry>) -> ps::Fetched,
+) {
+    let path = config_dir.join(STEAM_CACHE);
+    let mut cache = ps::load_cache(&path);
+    let prefs = steam::load_prefs(config_dir);
+    cache.entries.retain(|feed, _| {
+        prefs.enabled() && steam::app_id_from_news_feed(feed).is_some_and(|id| !prefs.is_muted(id))
+    });
+    if now_ms.saturating_sub(cache.last_run_ms) >= STEAM_EVERY_MS {
+        cache.last_run_ms = now_ms;
+        let mut reqs = steam::requests(&games(), &prefs, STEAM_GAMES);
+        for req in &mut reqs {
+            // The feed's address carries only the game's id.
+            req.topic = None;
+        }
+        cache
+            .entries
+            .retain(|feed, _| reqs.iter().any(|req| req.url == *feed));
+        let mut failed = false;
+        ps::gather(&reqs, &mut cache, now_ms, &mut |req, have| {
+            // Offline: the other feeds would each wait out the same timeout.
+            if failed {
+                return ps::Fetched::Failed("skipped".into());
+            }
+            let got = fetch(req, have);
+            failed = matches!(got, ps::Fetched::Failed(_));
+            got
+        });
+    }
+    if let Err(e) = ps::save_cache(&path, &cache) {
+        eprintln!("nudges: {e}");
+    }
+}
+
+/// Leave out what a watcher for a lasting state said within the week.
+fn rest_steady(snap: &mut WatcherSnapshot, ledger: &NudgeLedger, now_ms: u64) {
+    let recent = |prefix: &str| {
+        ledger
+            .last_posted
+            .iter()
+            .any(|(key, at)| key.starts_with(prefix) && now_ms.saturating_sub(*at) < STEADY_REST_MS)
+    };
+    if recent("os:") {
+        snap.os_updates = None;
+    }
+    if recent("periph:") {
+        snap.peripherals.clear();
+    }
 }
 
 /// The driver a feed fetch offered, from `nudge-gpu-offer.json`: its version
@@ -390,7 +560,21 @@ pub fn tick(
         save_ledger(config_dir, &ledger)?;
         return Ok(Vec::new());
     }
-    let snap = snapshot(config_dir, &settings);
+    if settings.steam_patch {
+        let net = crate::pulse_feed::net();
+        refresh_steam_news(
+            config_dir,
+            || {
+                steam::detect_root()
+                    .map(|root| steam::read_library(&root))
+                    .unwrap_or_default()
+            },
+            now_ms,
+            &mut |req, have| net.source(req, have),
+        );
+    }
+    let mut snap = snapshot(config_dir, &settings);
+    rest_steady(&mut snap, &ledger, now_ms);
     tick_with(config_dir, &settings, &snap, &today, now_ms)
 }
 
@@ -620,6 +804,159 @@ mod tests {
                 "{act:?}: {until:?}"
             );
         }
+    }
+
+    #[test]
+    fn steam_news_is_found_by_its_feed_and_only_the_newest_post_counts() {
+        let dir = temp_dir("steam");
+        let item = |title: &str, at: u64| ps::SourceItem {
+            title: title.into(),
+            url: format!("https://store.steampowered.com/news/app/570/view/{at}"),
+            kind: ps::SourceKind::Rss,
+            source_name: "Dota 2 on Steam".into(),
+            published_ms: at,
+            summary: String::new(),
+            image: None,
+            topic: Some("Dota 2".into()),
+            engagement: 0,
+            discussion_url: None,
+        };
+        let save = |items: Vec<ps::SourceItem>| {
+            let mut cache = ps::SourceCache::default();
+            let entry = |items| ps::CacheEntry {
+                fetched_ms: NOW,
+                items,
+                ..Default::default()
+            };
+            cache.entries.insert(
+                "https://store.steampowered.com/feeds/news/app/570/".into(),
+                entry(items),
+            );
+            cache.entries.insert(
+                "https://example.com/feed".into(),
+                entry(vec![item("Other", 9)]),
+            );
+            ps::save_cache(&dir.join(ps::CACHE_FILE), &cache).expect("cache");
+        };
+        let on = NudgeWatcherSettings {
+            steam_patch: true,
+            ..NudgeWatcherSettings::default()
+        };
+        save(vec![item("Patch 1", 1), item("Patch 2", 2)]);
+        let snap = snapshot(&dir, &on);
+        assert_eq!(
+            snap.steam_news,
+            vec![SteamNewsHit {
+                app_id: 570,
+                game: "Dota 2".into(),
+                headline: "Patch 2".into(),
+                gid: "2:Patch 2".into(),
+                url: "https://store.steampowered.com/news/app/570/view/2".into(),
+            }]
+        );
+        let first = tick_with(&dir, &on, &snap, "2027-01-15", NOW).expect("seed");
+        assert!(first.is_empty());
+        save(vec![item("Patch 3", 3), item("Patch 2", 2)]);
+        let posted = tick_with(
+            &dir,
+            &on,
+            &snapshot(&dir, &on),
+            "2027-01-15",
+            NOW + 20 * MIN,
+        )
+        .expect("tick");
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].title, "Dota 2 has an update");
+        assert_eq!(posted[0].body.as_deref(), Some("Patch 3"));
+    }
+
+    #[test]
+    fn steam_news_is_read_hourly_and_respects_muted_games() {
+        let dir = temp_dir("steam-fetch");
+        let game = |app_id, name: &str| steam::SteamGame {
+            app_id,
+            name: name.into(),
+            last_played: 100,
+            playtime_min: 60,
+        };
+        let games = || vec![game(570, "Dota 2"), game(620, "Portal 2")];
+        let mut prefs = steam::SteamPrefs::default();
+        prefs.set_muted(620, true);
+        steam::save_prefs(&dir, &prefs).expect("prefs");
+        let mut asked = Vec::new();
+        let mut fetch = |req: &ps::SourceReq, _: Option<&ps::CacheEntry>| {
+            asked.push((req.url.clone(), req.topic.clone()));
+            ps::Fetched::Body {
+                body: r#"<rss version="2.0"><channel><title>Feed</title>
+<item><title>Patch 7.40</title><link>https://store.steampowered.com/news/app/570/view/7</link>
+<pubDate>Sun, 11 Oct 2026 06:00:00 GMT</pubDate></item></channel></rss>"#
+                    .into(),
+                etag: None,
+                last_modified: None,
+            }
+        };
+        refresh_steam_news(&dir, games, NOW, &mut fetch);
+        refresh_steam_news(&dir, games, NOW + 20 * MIN, &mut fetch);
+        let hits = steam_news(&dir);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            (
+                hits[0].app_id,
+                hits[0].game.as_str(),
+                hits[0].headline.as_str()
+            ),
+            (570, "Dota 2", "Patch 7.40")
+        );
+        prefs.set_muted(570, true);
+        steam::save_prefs(&dir, &prefs).expect("prefs");
+        refresh_steam_news(&dir, games, NOW + 40 * MIN, &mut fetch);
+        assert_eq!(steam_news(&dir), Vec::new());
+        assert_eq!(
+            asked,
+            vec![(
+                "https://store.steampowered.com/feeds/news/app/570/".to_string(),
+                None
+            )]
+        );
+    }
+
+    #[test]
+    fn lasting_states_rest_a_week_after_their_nudge() {
+        let snap = WatcherSnapshot {
+            os_updates: Some(OsUpdateSnap {
+                pending: vec!["linux-image".into()],
+                failed: Vec::new(),
+            }),
+            peripherals: vec![PeripheralEvent::Controller {
+                name: "Game controller".into(),
+                last_game: None,
+            }],
+            ..low_disk()
+        };
+        let mut ledger = NudgeLedger::default();
+        ledger.last_posted.insert("os:pending:3".into(), NOW);
+        ledger
+            .last_posted
+            .insert("periph:ctrl:game controller".into(), NOW);
+        ledger.last_posted.insert("disk:home".into(), NOW);
+        let mut soon = snap.clone();
+        rest_steady(&mut soon, &ledger, NOW + 2 * nw::DAY_MS);
+        assert_eq!(soon, low_disk());
+        let mut later = snap.clone();
+        rest_steady(&mut later, &ledger, NOW + 7 * nw::DAY_MS);
+        assert_eq!(later, snap);
+    }
+
+    #[test]
+    fn crash_lines_are_counted_per_program() {
+        let count = |app: &str, count| CrashCount {
+            app: app.into(),
+            count,
+        };
+        assert_eq!(
+            count_programs("game.exe\r\neditor.exe\r\n\r\ngame.exe\r\n"),
+            vec![count("editor.exe", 1), count("game.exe", 2)]
+        );
     }
 
     #[test]

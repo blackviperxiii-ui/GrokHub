@@ -1,0 +1,4 @@
+- Chat: planning and scheduling turns no longer get pushed to fill in a checklist, and "yes" or "continue" picks up your last request even after the app nudged the model.
+- Chat: attaching a file or `@file:` context no longer makes the request look like system work.
+- Chat: the Winding down playbook and your own chat playbooks now apply, and playbooks made with New playbook win ties with built-in ones.
+- Project chats: everyday coding requests such as "add a health check endpoint" are treated as code work.

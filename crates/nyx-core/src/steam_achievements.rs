@@ -48,7 +48,7 @@ pub struct Achievement {
 /// What the stats page said.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Player {
-    /// The profile or its game details are private.
+    /// The profile or its game details are private or friends only.
     Private,
     /// The game has no achievements.
     NoStats,
@@ -232,8 +232,10 @@ pub fn parse_player(body: &str) -> Option<Player> {
             _ => {}
         }
     }
+    // "private", or "friendsonly" (Steam's default), hides every game.
+    let hidden = !privacy.is_empty() && !privacy.eq_ignore_ascii_case("public");
     match root.as_deref() {
-        Some("playerstats") if privacy.eq_ignore_ascii_case("private") => Some(Player::Private),
+        Some("playerstats") if hidden => Some(Player::Private),
         Some("playerstats") if list.is_empty() => Some(Player::NoStats),
         Some("playerstats") => Some(Player::List(list)),
         Some("response") if error.to_ascii_lowercase().contains("private") => Some(Player::Private),
@@ -285,6 +287,11 @@ pub fn pick(
     if total < MIN_TOTAL || done == total {
         return None;
     }
+    // The stats page lowercases names; the global rates keep their case.
+    let rates: BTreeMap<String, f32> = rates
+        .iter()
+        .map(|(api, pct)| (api.to_lowercase(), *pct))
+        .collect();
     let mut left: Vec<Left> = list
         .iter()
         .filter(|a| !a.unlocked)
@@ -294,7 +301,7 @@ pub fn pick(
             } else {
                 a.name.clone()
             },
-            percent: rates.get(&a.api).copied(),
+            percent: rates.get(&a.api.to_lowercase()).copied(),
         })
         .collect();
     // Commonest first, unknown rates last: the easy wins lead.
@@ -605,6 +612,62 @@ mod tests {
         );
         assert_eq!(parse_player("<html><body>Sign in</body></html>"), None);
         assert_eq!(parse_player("not xml at all"), None);
+    }
+
+    #[test]
+    fn rates_match_the_lowercased_names_on_the_stats_page() {
+        let rows: Vec<(String, String)> = (0..20)
+            .map(|i| (format!("achclear{i}"), format!("Feat {i}")))
+            .collect();
+        let rows: Vec<(&str, &str, bool)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (api, name))| (api.as_str(), name.as_str(), i < 16))
+            .collect();
+        let mut get = |url: &str| {
+            if url == player_url(7, 10) {
+                Ok(stats(&rows))
+            } else if url == global_url(10) {
+                Ok(r#"{"achievementpercentages":{"achievements":[
+                    {"name":"AchClear16","percent":"30.0"},
+                    {"name":"AchClear17","percent":"4.0"},
+                    {"name":"AchClear18","percent":"8.0"}]}}"#
+                    .to_string())
+            } else {
+                Err("404".to_string())
+            }
+        };
+        let run = run_check(&[(10, "Fake Quest".into())], 7, &mut get);
+        assert_eq!(run.picks.len(), 1);
+        assert_eq!(run.picks[0].kind, Kind::Rare);
+        assert_eq!(
+            run.picks[0].left,
+            vec![Left {
+                name: "Feat 17".into(),
+                percent: Some(4.0)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_friends_only_profile_counts_as_private() {
+        let games = [(10, "Fake Quest".to_string()), (20, "Other".to_string())];
+        let mut asked = 0;
+        let mut get = |_: &str| {
+            asked += 1;
+            Ok("<playerstats><privacyState>friendsonly</privacyState><visibilityState>2</visibilityState></playerstats>".to_string())
+        };
+        let run = run_check(&games, 7, &mut get);
+        assert!(run.private);
+        assert_eq!(asked, 1);
+        assert_eq!(
+            parse_player("<playerstats><privacyState>public</privacyState></playerstats>"),
+            Some(Player::NoStats)
+        );
+        assert_eq!(
+            parse_player("<playerstats><game/></playerstats>"),
+            Some(Player::NoStats)
+        );
     }
 
     #[test]
