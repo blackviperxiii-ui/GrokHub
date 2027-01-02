@@ -727,6 +727,11 @@ fn outcome_message(manifest: &Manifest, note: Option<&str>, out: &EngineOutcome)
 static ENGINE_BUSY: AtomicBool = AtomicBool::new(false);
 pub(crate) static DRAFTER_BUSY: AtomicBool = AtomicBool::new(false);
 
+/// Whether an engine or drafter download is running.
+pub(crate) fn downloading() -> bool {
+    ENGINE_BUSY.load(Ordering::SeqCst) || DRAFTER_BUSY.load(Ordering::SeqCst)
+}
+
 /// One download at a time. The flag clears when the guard drops, so an early
 /// error before the worker thread starts (a poisoned lock, say) never leaves
 /// the button wedged on a job that isn't running.

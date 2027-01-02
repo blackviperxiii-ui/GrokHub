@@ -176,12 +176,27 @@ pub fn search_text(
 }
 
 /// One mod's description, files and what its main file needs.
+#[cfg(test)]
 pub fn detail_text(
     c: &ModClient,
     entry: &Entry,
     source: Source,
     id: &str,
     adult_ok: bool,
+    now_ms: u64,
+) -> Result<String, String> {
+    detail_text_for(c, entry, source, id, adult_ok, None, now_ms)
+}
+
+/// One mod's description and files, only those that run in the `minecraft`
+/// folder when one is given, and what its main file needs.
+pub fn detail_text_for(
+    c: &ModClient,
+    entry: &Entry,
+    source: Source,
+    id: &str,
+    adult_ok: bool,
+    minecraft: Option<&Path>,
     now_ms: u64,
 ) -> Result<String, String> {
     let d = c
@@ -204,12 +219,19 @@ pub fn detail_text(
         d.summary.page_url,
         short(&d.description, DESCRIPTION)
     );
-    match c.files(entry.id, source, id, now_ms) {
+    match mods_install::offered(c, (entry.id, source, id), minecraft, now_ms) {
         Ok(files) => {
             out.push_str("\nFiles:");
-            for f in files.value.iter().take(FILES) {
+            if let Some(why) = &files.none_fit {
+                out.push_str(&format!(" {why}"));
+            }
+            for f in files.files.iter().take(FILES) {
+                let fits = files
+                    .fits_of(&f.id)
+                    .map(|s| format!(", {s}"))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "\n- file {}: {} {}, {}; {}",
+                    "\n- file {}: {} {}, {}{fits}; {}",
                     f.id,
                     f.name,
                     f.version,
@@ -217,7 +239,7 @@ pub fn detail_text(
                     how(f)
                 ));
             }
-            let deps = pick_file(&files.value, None)
+            let deps = pick_file(&files.files, None)
                 .map(|f| f.deps.join(", "))
                 .unwrap_or_default();
             if !deps.is_empty() {
@@ -252,6 +274,7 @@ pub fn installed_text(entry: &Entry, ours: &[Manifest], others: &[Installed]) ->
 
 /// The Install card for one mod's file, and what the model is told about
 /// it. Fetches the mod's details and files; downloads and writes nothing.
+#[cfg(test)]
 pub fn prepare_request(
     c: &ModClient,
     game: ModGame,
@@ -259,6 +282,22 @@ pub fn prepare_request(
     (id, file): (&str, Option<&str>),
     adult_ok: bool,
     blocked: Option<String>,
+    now_ms: u64,
+) -> Result<(String, Requested), String> {
+    prepare_request_for(c, game, source, (id, file), adult_ok, blocked, None, now_ms)
+}
+
+/// The Install card for one mod's file, chosen among those that run in the
+/// `minecraft` folder when one is given, and what the model is told.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_request_for(
+    c: &ModClient,
+    game: ModGame,
+    source: Source,
+    (id, file): (&str, Option<&str>),
+    adult_ok: bool,
+    blocked: Option<String>,
+    minecraft: Option<&Path>,
     now_ms: u64,
 ) -> Result<(String, Requested), String> {
     let entry = game.entry;
@@ -269,17 +308,22 @@ pub fn prepare_request(
     if d.summary.adult && !adult_ok {
         return Err(ADULT_OFF.into());
     }
-    let files = c
-        .files(entry.id, source, id, now_ms)
-        .map_err(|e| e.line())?
-        .value;
-    let f = pick_file(&files, file)?.clone();
+    let files = mods_install::offered(c, (entry.id, source, id), minecraft, now_ms)
+        .map_err(|e| e.line())?;
+    if let Some(why) = files.none_fit {
+        return Err(why);
+    }
+    let f = pick_file(&files.files, file)?.clone();
+    let fits = files
+        .fits_of(&f.id)
+        .map(|s| format!("{s}, "))
+        .unwrap_or_default();
     let mut text = format!(
-        "Install {} {} for {}? File {}, {}, from {}; {}.",
+        "Install {} {} for {}? File {}, {}, {fits}from {}; {}.",
         d.summary.name,
         f.version,
         entry.name,
-        f.file_name,
+        f.shown_name(&d.summary.name),
         size_label(f.size),
         source.label(),
         how(&f)
@@ -323,12 +367,13 @@ impl ModsOps for Host {
 
     fn detail(&self, game: &str, source: Source, id: &str) -> Result<String, String> {
         let entry = entry(game)?;
-        detail_text(
+        detail_text_for(
             &self.client(),
             entry,
             source,
             id,
             (self.adult_ok)(),
+            mods_install::minecraft_dir(entry.id).as_deref(),
             nyx_core::now_ms(),
         )
     }
@@ -347,13 +392,15 @@ impl ModsOps for Host {
     ) -> Result<String, String> {
         let g = game_for(entry(game)?);
         let blocked = mods_install::target(&g).err();
-        let (text, r) = prepare_request(
+        let minecraft = mods_install::minecraft_dir(g.entry.id);
+        let (text, r) = prepare_request_for(
             &self.client(),
             g,
             source,
             (id, file),
             (self.adult_ok)(),
             blocked,
+            minecraft.as_deref(),
             nyx_core::now_ms(),
         )?;
         mods_install::request(r);
