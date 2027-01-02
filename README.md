@@ -4,9 +4,9 @@
 [![Latest Release](https://img.shields.io/github/v/release/blackviperxiii-ui/GrokHub)](https://github.com/blackviperxiii-ui/GrokHub/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Local-first Grok desktop assistant for Windows and Linux with permission-gated tools and on-device memory.
+Local-first Grok desktop assistant for Windows and Linux with desktop and shell tools, automatic backups, and on-device memory.
 
-Nyx Agent (formerly Loadout and GrokHub) is built with Tauri. It runs on your computer from the system tray so Grok can help with coding, research, files, terminal commands, and desktop apps without giving up local control or privacy. Chats, memory, and credentials stay on your machine, and high-impact actions always wait at an approval gate for your confirmation.
+Nyx Agent (formerly Loadout and GrokHub) is built with Tauri. It runs on your computer from the system tray so Grok can help with coding, research, files, terminal commands, and desktop apps without giving up local control or privacy. Your saved chats, memory, and credentials are stored on your machine. Tools run without approval prompts: the app backs up what it can before a risky step so you can undo it, and refuses a risky step it can't back up unless you asked for it.
 
 ## Table of Contents
 
@@ -14,6 +14,7 @@ Nyx Agent (formerly Loadout and GrokHub) is built with Tauri. It runs on your co
 - [Getting Started](#getting-started)
   - [Install a Release](#install-a-release)
   - [Build from Source](#build-from-source)
+  - [Uninstall](#uninstall)
 - [Usage](#usage)
   - [First Launch](#first-launch)
   - [CLI and Launch Modes](#cli-and-launch-modes)
@@ -28,12 +29,12 @@ Nyx Agent (formerly Loadout and GrokHub) is built with Tauri. It runs on your co
 ## Features
 
 - **Native agent loop and project chat** — Attach a project to a chat for multi-step coding, file editing, helpers, and Changes, Review, Test and Ship actions, plus research, powered by Nyx Agent's Rust engine ([`crates/nyx-agent`](crates/nyx-agent) and [`crates/nyx-code`](crates/nyx-code)).
-- **Permission-gated desktop and shell tools** — Configurable approval modes (`Ask`, `Auto`, `Always`) and mandatory confirmation cards before spending money, sending messages, deleting files, or touching credentials.
+- **Desktop and shell tools with safety rails** — **Settings → Defaults → When the AI wants to change things** offers **Run everything** (the default: files change and commands run without asking, in chats and in background runs) and **Skip risky steps** (in scheduled and background runs, a quick check runs routine steps and refuses risky ones). Your deny rules, safety refusals, Undo, and backups still apply.
 - **Pulse** — Personal feed and proactive cards surfacing local watch alerts, PC health checks, Steam game news, daily briefs, and one-tap suggestions.
 - **Automations and loops** — Natural-language scheduled jobs (such as `"every weekday at 9am ..."`) and recurring interval checks driven by a background heartbeat.
-- **Local memory and optional on-device AI** — Persistent notes (`MEMORY.md` and the `amr/` SQLite FTS5 graph store) plus optional local model fallback when offline or handling sensitive data.
+- **Local memory and optional on-device AI** — Persistent notes (`MEMORY.md` and the `amr/` SQLite FTS5 graph store) plus optional on-device AI. With a local model installed, the app uses it first, then a free cloud model, then a paid one.
 - **Voice, Imagine, and device sync** — Open-mic voice sessions with spoken replies, Grok Imagine image and video generation, LAN sync via `nyx-hub`, and paired browser web access.
-- **Privacy first** — No telemetry; chats, memory, and keys stay on your computer. See [PRIVACY.md](PRIVACY.md).
+- **Privacy first** — No telemetry. Saved chats, memory, and keys are stored on your computer. [PRIVACY.md](PRIVACY.md) lists what leaves it, including cloud model prompts, web search, weather, and Pulse feeds.
 
 ## Getting Started
 
@@ -96,6 +97,15 @@ npm ci --prefix ui
 ui/node_modules/.bin/tauri build -- --locked
 ```
 
+### Uninstall
+
+- **Linux or macOS, installed with `install.sh`:** run `~/.local/bin/nyx-agent-uninstall`. It deletes the app and its data, including downloaded models and the default project folders. Add `--keep-models` or `--keep-projects` to keep those.
+- **Debian / Ubuntu package:** `sudo apt remove nyx-agent` keeps your data. `sudo apt purge nyx-agent` deletes it.
+- **Arch package:** `sudo pacman -R grokhub` keeps your data. `sudo NYX_WIPE_DATA=1 pacman -R grokhub` deletes it.
+- **Windows:** uninstall **Nyx Agent** from Windows Settings. App data is deleted, and two checkboxes choose whether models and projects go too.
+
+See [Uninstall in the reference](docs/REFERENCE.md#uninstall) for details and for keeping models or projects during a package removal.
+
 ## Usage
 
 ### First Launch
@@ -115,7 +125,7 @@ GROKHUB_HUB_PORT=18766 cargo run -p nyx-hub   # run the standalone LAN sync hub
 
 ### Beta Channel
 
-- **In the app:** switch to **Beta** in **Settings → About → Updates**. The Windows installer, the AppImage, the `.deb` (it asks for your password to install the new package) and the Mac app then install the newest signed beta pre-release. Per-merge betas carry no Mac build, so a Mac waits for the next tagged or nightly one. An AUR or clone install keeps the choice and updates outside the app. You can switch back to stable anytime.
+- **In the app:** switch to **Beta** in **Settings → About → Updates**. The Windows installer, the AppImage, the `.deb` (it asks for your password to install the new package) and the Mac app then install the newest signed beta pre-release. Per-merge betas carry no Mac build, so a Mac waits for the next tagged or nightly one. An AUR or clone install keeps the choice and updates outside the app. You can switch back to stable anytime. If an update fails to start, AppImage, Windows, and macOS installs can roll back to the previous version; `.deb` installs have no rollback.
 - **From a Linux source clone:**
   ```bash
   ./scripts/install.sh --user --from-source --channel beta     # track origin/beta, build, and install
@@ -149,7 +159,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 | [`src-tauri/`](src-tauri) | Tauri 2 desktop and mobile shell workspace (`nyx-shell`, bin `nyx-agent`) |
 | [`ui/`](ui) | React 19, TypeScript, and Vite frontend (`grokhub-shell-ui`) |
 | [`crates/nyx-core/`](crates/nyx-core) | Shared config, `amr` memory store, model router, HTTP facade, and slash parser |
-| [`crates/nyx-agent/`](crates/nyx-agent) | Native agent loop, tool execution, approval gate, and model clients |
+| [`crates/nyx-agent/`](crates/nyx-agent) | Native agent loop, tool execution, safety rails, and model clients |
 | [`crates/nyx-code/`](crates/nyx-code) | Project chat backend (repository view, turn changes, test runs, commit checks, and push guard) |
 | [`crates/nyx-desktop/`](crates/nyx-desktop) | Desktop computer-use and MCP server tools |
 | [`crates/nyx-hub/`](crates/nyx-hub) | Standalone LAN `/v1` sync and pairing hub (`nyx-hub`) |
@@ -162,7 +172,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 - [docs/REFERENCE.md](docs/REFERENCE.md) — Complete user, CLI, slash-command, and settings reference
 - [docs/cross-platform/README.md](docs/cross-platform/README.md) — Tauri 2 + React + TypeScript shell architecture and smoke tests
 - [docs/compass/README.md](docs/compass/README.md) — Short module maps for each crate and subsystem
-- [PRIVACY.md](PRIVACY.md) — Privacy policy and on-device model routing rules
+- [PRIVACY.md](PRIVACY.md) — Privacy policy, outbound traffic, and on-device model routing rules
 - [CHANGELOG.md](CHANGELOG.md) — Release notes history
 
 ## Contributing

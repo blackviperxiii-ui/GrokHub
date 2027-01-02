@@ -1319,3 +1319,65 @@ fn sanitize_output_enforces_tier_a_tier_b_anti_echo_and_dedup_on_memories() {
     );
     assert_eq!(clean.what_worked, vec!["Clear calibration guidance"]);
 }
+
+#[test]
+fn reflection_after_a_wipe_reads_only_later_turns() {
+    let dir = crate::harness::test_dir("dr-after-wipe");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    let rows = || {
+        nyx_core::amr::memory_rows(&store)
+            .0
+            .into_iter()
+            .map(|r| r.text)
+            .collect::<Vec<_>>()
+    };
+    let client = ScriptedClient::new(
+        r#"{"personal_updates":[{"group":"Likes","slot_key":"answer_style","summary":"Prefers direct answers first.","confidence":0.85}]}"#,
+    );
+    let reflect = |info: &SessionInfo, client: &ScriptedClient, at: u64| {
+        reflect_session(
+            &dir,
+            info,
+            ReflectTrigger::Correction,
+            client,
+            "grok-4.7",
+            &CancelToken::new(),
+            at,
+        )
+        .unwrap()
+    };
+    let info = seed_chat(
+        "chat-wiped",
+        &[(
+            "Actually, lead with the short answer before tradeoffs.",
+            "Got it, short answer first.",
+        )],
+    );
+    reflect(&info, &client, T0);
+    assert_eq!(rows(), ["Prefers direct answers first."]);
+
+    nyx_core::amr::wipe_user_model(&store, nyx_core::amr::UserForget::from_click()).unwrap();
+    crate::temporal_memory::wipe(&dir).unwrap();
+
+    let out = reflect(&info, &client, T0 + 60_000);
+    assert_eq!(rows(), Vec::<String>::new());
+    assert_eq!(out, DialogueReflectOutcome::Skipped(ReflectSkip::Trivial));
+    assert_eq!(client.call_count(), 1);
+
+    let info = seed_chat(
+        "chat-wiped",
+        &[(
+            "Actually, put the code sample above any explanation.",
+            "Sure, code sample first.",
+        )],
+    );
+    let later = ScriptedClient::new(
+        r#"{"personal_updates":[{"group":"Likes","slot_key":"code_layout","summary":"Prefers code samples before explanations.","confidence":0.85}]}"#,
+    );
+    reflect(&info, &later, T0 + 120_000);
+    let prompt = later.seen_reqs.lock().unwrap()[0].2.clone();
+    assert!(!prompt.contains("short answer"), "{prompt}");
+    assert!(prompt.contains("put the code sample above"), "{prompt}");
+    assert_eq!(rows(), ["Prefers code samples before explanations."]);
+}

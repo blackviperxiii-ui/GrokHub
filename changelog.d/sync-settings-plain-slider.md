@@ -1,0 +1,1 @@
+- Devices: What syncs uses plain descriptions and a wider category grid, saves the attachment size once when you let go of the slider, and shows load and save errors in place with Try again.

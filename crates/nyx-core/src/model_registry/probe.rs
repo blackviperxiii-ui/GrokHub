@@ -5,11 +5,13 @@
 //! real ones (in nyx-agent) send through `guard_egress` with the key the
 //! native engine already loads.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::cost_class::CostClass;
-use super::profile::{EffortTiming, ProbeResult};
+use super::profile::{EffortTiming, ProbeResult, PROBE_RETRY};
 use super::record::ModelMeta;
 use super::EFFORT_LADDER;
 
@@ -25,6 +27,8 @@ pub const PROBE_MIN_GAP_SECS: u64 = 10;
 pub const PROBE_REASONING_ALLOWANCE: u64 = 256;
 /// Retry a model after a failed or capped probe this long later (or on its next `changed`).
 pub const PROBE_RETRY_MS: u64 = 24 * 60 * 60 * 1000;
+/// Retry a model this long after a probe that passing trouble cut short.
+pub const PROBE_SOON_MS: u64 = 15 * 60 * 1000;
 
 pub const PROBE_TOOL_NAME: &str = "probe_echo";
 pub const PROBE_TOOL_PROMPT: &str =
@@ -41,6 +45,28 @@ pub const PROBE_CACHE_QUESTION: &str =
 pub const FAIL_TOOL: &str = "Tool calls didn't come back in the right shape.";
 pub const FAIL_JSON: &str = "JSON mode broke.";
 pub const FAIL_TIMEOUT: &str = "Didn't answer within 30 s.";
+const FAIL_UNREACHED: &str = "The check couldn't reach it.";
+const FAIL_HTTP: &str = "It answered HTTP ";
+
+/// No connection, a stale sign-in, a timeout, a rate limit or a server error:
+/// nothing that says the model is broken.
+fn passing(status: u16) -> bool {
+    matches!(status, 0 | 401 | 408 | 429 | 500..=599)
+}
+
+/// A `failed` profile an earlier version saved for passing trouble.
+pub fn failed_in_passing(probe: &ProbeResult) -> bool {
+    probe.status == "failed"
+        && probe.failure.as_deref().is_some_and(|why| {
+            why == FAIL_TIMEOUT
+                || why == FAIL_UNREACHED
+                || why
+                    .strip_prefix(FAIL_HTTP)
+                    .and_then(|rest| rest.strip_suffix('.'))
+                    .and_then(|code| code.parse().ok())
+                    .is_some_and(passing)
+        })
+}
 
 /// Every fixed text a probe can send, for the no-user-data check.
 pub fn probe_texts() -> Vec<String> {
@@ -289,15 +315,20 @@ pub fn run_probe(meta: &ModelMeta, cost: CostClass, env: ProbeEnv<'_>) -> ProbeR
         max_reasoning = max_reasoning.max(reply.reasoning_tokens);
         (env.on_call)(call, &reply);
         if reply.timed_out || reply.latency_ms > PROBE_TIMEOUT_SECS * 1000 {
-            out.failure = Some(FAIL_TIMEOUT.into());
+            out.interrupted = Some(FAIL_TIMEOUT.into());
             break;
         }
         if !(200..300).contains(&reply.status) {
-            out.failure = Some(if reply.status == 0 {
-                "The check couldn't reach it.".into()
+            let why = Some(if reply.status == 0 {
+                FAIL_UNREACHED.into()
             } else {
-                format!("It answered HTTP {}.", reply.status)
+                format!("{FAIL_HTTP}{}.", reply.status)
             });
+            if passing(reply.status) {
+                out.interrupted = why;
+            } else {
+                out.failure = why;
+            }
             break;
         }
         match call.kind {
@@ -344,6 +375,8 @@ pub fn run_probe(meta: &ModelMeta, cost: CostClass, env: ProbeEnv<'_>) -> ProbeR
     }
     if out.failure.is_some() {
         out.status = "failed".into();
+    } else if out.interrupted.is_some() {
+        out.status = PROBE_RETRY.into();
     }
     out
 }
@@ -359,6 +392,9 @@ pub struct Onboarding {
     pub day: u64,
     #[serde(default)]
     pub runs_today: u32,
+    /// When each model whose last probe didn't pass is probed again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retry_at: BTreeMap<String, u64>,
 }
 
 pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -379,6 +415,11 @@ impl Onboarding {
 
     pub fn queued(&self, id: &str) -> bool {
         self.queue.iter().any(|q| q == id)
+    }
+
+    /// Whether one of today's runs is left.
+    pub fn runs_left(&self, now_ms: u64) -> bool {
+        self.day != now_ms / DAY_MS || self.runs_today < PROBE_RUNS_PER_DAY
     }
 
     /// The next model to probe, spending one of today's runs, or `None` when the
@@ -581,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn broken_json_and_a_slow_answer_are_unusable() {
+    fn broken_json_fails_and_a_slow_answer_is_retried() {
         let mut fake = Fake {
             sent: Vec::new(),
             reply: Box::new(|c| {
@@ -609,7 +650,7 @@ mod tests {
         assert_eq!(
             run(&meta(), CostClass::Included, &mut slow, true)
                 .0
-                .failure
+                .interrupted
                 .as_deref(),
             Some(FAIL_TIMEOUT)
         );
@@ -695,5 +736,35 @@ mod tests {
         assert_ne!(r.status, "ok");
         assert!(waits.is_empty());
         assert_eq!(fake.sent.len(), 1);
+    }
+
+    #[test]
+    fn passing_trouble_leaves_a_usable_profile_and_a_refusal_does_not() {
+        let check = |status: u16, timed_out: bool| {
+            let mut fake = Fake {
+                sent: Vec::new(),
+                reply: Box::new(move |_| ProbeReply {
+                    status,
+                    timed_out,
+                    ..ProbeReply::default()
+                }),
+            };
+            let r = run(&meta(), CostClass::Included, &mut fake, true).0;
+            let p = ModelProfile::build(&meta(), r, 1);
+            (p.probe.status, p.usable)
+        };
+        for (status, timed_out) in [
+            (0, false),
+            (0, true),
+            (401, false),
+            (408, false),
+            (429, false),
+            (500, false),
+            (503, false),
+        ] {
+            assert_eq!(check(status, timed_out), ("retry".into(), true), "{status}");
+        }
+        assert_eq!(check(400, false), ("failed".into(), false));
+        assert_eq!(check(404, false), ("failed".into(), false));
     }
 }

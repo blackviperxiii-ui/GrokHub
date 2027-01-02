@@ -8,10 +8,10 @@ export const APPROVALS_LABEL = "When the AI wants to change things";
 export const APPROVALS: Record<Approvals, { label: string; note: string }> = {
   auto: {
     label: "Skip risky steps",
-    note: "A quick check runs routine steps and refuses risky ones. Nothing waits for you.",
+    note: "In scheduled and background runs, a quick check runs routine steps and refuses risky ones. Chats you're in skip this check.",
   },
   always: {
     label: "Run everything",
-    note: "Files change and commands run without asking. The rails still hold: payment limits, refusals, Undo and backups.",
+    note: "Files change and commands run without asking, in chats and in background runs. Your deny rules, safety refusals, Undo and backups still apply.",
   },
 };
