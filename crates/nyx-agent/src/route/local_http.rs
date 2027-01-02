@@ -1444,20 +1444,8 @@ impl HttpLocalRuntime {
                 let real_ctx = parsed_ctx
                     .or_else(|| self.context_tokens())
                     .unwrap_or(4_096);
-                let fit = |body: &mut Value, aside: u64| {
-                    (budget > 0 && compact_old_tool_results(body, budget / 2))
-                        || trim_body_for_ctx(body, real_ctx.saturating_sub(aside))
-                };
-                let trimmed = match local_prompt_state() {
-                    Some(state) => {
-                        let aside = state.prepared.joined_context.as_deref();
-                        let aside = aside.map_or(0, |c| (c.len() as u64).div_ceil(4));
-                        state
-                            .prepared
-                            .without_context(body, |body| fit(body, aside))
-                    }
-                    None => fit(body, 0),
-                };
+                let trimmed = (budget > 0 && compact_old_tool_results(body, budget / 2))
+                    || trim_body_for_ctx(body, real_ctx);
                 if trimmed && let Some(state) = local_prompt_state() {
                     crate::prompt::local::update_tool_results(body, &state.prepared);
                 }

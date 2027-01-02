@@ -1486,7 +1486,7 @@ mod tests {
             (Family::Qwen, format!("<tool_call>{atem}</tool_call>")),
             (
                 Family::Qwen,
-                format!("<tool_call>[TOOL_CALLS]read_file[ARGS]{{\"path\":\"a\"}}</tool_call>"),
+                r#"<tool_call>[TOOL_CALLS]read_file[ARGS]{"path":"a"}</tool_call>"#.to_string(),
             ),
             (Family::Gemma4, format!("<|tool_call>{xml}<tool_call|>")),
             (Family::Gemma4, format!("{gemma}<tool_call|>")),

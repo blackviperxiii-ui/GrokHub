@@ -74,7 +74,7 @@ impl Shape {
             .map(|(flag, value)| (flag.to_string(), value))
     }
 
-    /// Whether the turn context joins the last message. A message of its own
+    /// Whether the turn context joins the newest question. A message of its own
     /// breaks templates that alternate roles, and reads as a new question to
     /// those that drop the thinking before the last one.
     pub(super) fn joins_context(&self, template: &str, family: Option<Family>) -> bool {
@@ -165,6 +165,25 @@ pub(super) fn thinking_prompt(template: &str) -> Option<String> {
     literal(template, "thinking_prompt")
 }
 
+/// Append `text` to the newest question, where it stays put across the tool
+/// steps that follow. With no question it joins the last tool result.
+pub(super) fn join_question(messages: &mut [Value], text: &str) -> bool {
+    let at = messages
+        .iter()
+        .rposition(|m| m["role"] == "user")
+        .or_else(|| {
+            messages
+                .len()
+                .checked_sub(1)
+                .filter(|&i| messages[i]["role"] == "tool")
+        });
+    let Some(at) = at else {
+        return false;
+    };
+    join(&mut messages[at], text);
+    true
+}
+
 /// Append `text` to the last message when that is a question or a tool result.
 pub(super) fn join_last(messages: &mut [Value], text: &str) -> bool {
     let Some(last) = messages
@@ -173,7 +192,12 @@ pub(super) fn join_last(messages: &mut [Value], text: &str) -> bool {
     else {
         return false;
     };
-    match &mut last["content"] {
+    join(last, text);
+    true
+}
+
+fn join(message: &mut Value, text: &str) {
+    match &mut message["content"] {
         Value::String(content) => {
             if !content.is_empty() {
                 content.push_str("\n\n");
@@ -183,28 +207,55 @@ pub(super) fn join_last(messages: &mut [Value], text: &str) -> bool {
         Value::Array(parts) => parts.push(json!({"type": "text", "text": text})),
         other => *other = json!(text),
     }
-    true
 }
 
-/// Take `text`, joined by [`join_last`], off the last message again.
-pub(super) fn split_last(messages: &mut [Value], text: &str) -> bool {
-    let Some(last) = messages.last_mut() else {
-        return false;
-    };
-    match &mut last["content"] {
-        Value::String(content) => {
-            let Some(rest) = content.strip_suffix(text) else {
-                return false;
-            };
-            *content = rest.strip_suffix("\n\n").unwrap_or(rest).to_string();
-            true
+/// Write earlier tool steps the way constrained calls are made: each step's
+/// calls as one `{"calls": […]}` reply and their results as one user message,
+/// since some templates drop a tool result that follows no native call.
+pub(super) fn constrained_history(messages: &mut Vec<Value>) {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut in_results = false;
+    for mut message in messages.drain(..) {
+        if message["role"] == "tool" {
+            let result = format!(
+                "<tool_response>\n{}\n</tool_response>",
+                content_text(&message["content"])
+            );
+            match out.last_mut() {
+                Some(last) if in_results => join(last, &result),
+                _ => out.push(json!({"role": "user", "content": result})),
+            }
+            in_results = true;
+            continue;
         }
-        Value::Array(parts) if parts.last().is_some_and(|p| p["text"] == text) => {
-            parts.pop();
-            true
+        in_results = false;
+        let calls = message
+            .as_object_mut()
+            .and_then(|m| m.remove("tool_calls"))
+            .and_then(|calls| match calls {
+                Value::Array(calls) if !calls.is_empty() => Some(calls),
+                _ => None,
+            });
+        if let Some(calls) = calls {
+            let calls: Vec<String> = calls
+                .iter()
+                .map(|call| {
+                    let f = &call["function"];
+                    let arguments = match &f["arguments"] {
+                        Value::String(text) => serde_json::from_str(text).unwrap_or(json!({})),
+                        other => other.clone(),
+                    };
+                    format!("{{\"name\":{},\"arguments\":{arguments}}}", f["name"])
+                })
+                .collect();
+            join(
+                &mut message,
+                &format!("{{\"calls\":[{}]}}", calls.join(",")),
+            );
         }
-        _ => false,
+        out.push(message);
     }
+    *messages = out;
 }
 
 /// Write `thinking` into the content, for templates that read it only there.

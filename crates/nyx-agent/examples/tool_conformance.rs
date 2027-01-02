@@ -54,15 +54,16 @@ fn said(role: &str, text: &str) -> InputItem {
     }
 }
 
-fn request(conversation: &str, step: usize, history: &[InputItem]) -> ResponsesRequest {
+fn request(conversation: &str, history: &[InputItem]) -> ResponsesRequest {
+    // A chat keeps one turn context for all the tool steps of a turn.
     let system = format!(
-        "{SYSTEM}\n\n<turn-context>\nCurrent time: 10:0{step}\n\nProject: my-app\n</turn-context>"
+        "{SYSTEM}\n\n<turn-context>\nCurrent time: 10:00\n\nProject: my-app\n</turn-context>"
     );
     let mut input = vec![said("system", &system)];
     input.extend_from_slice(history);
     ResponsesRequest {
         model: "local:small".into(),
-        effort: Some("low".into()),
+        effort: Some("none".into()),
         input,
         conversation_id: conversation.into(),
         tools: tools(),
@@ -145,7 +146,7 @@ impl Run {
     }
 
     fn one(&mut self, name: &str, required: bool, ask: &str, ok: impl Fn(&TurnOutput) -> bool) {
-        let out = self.ask(&request(name, 0, &[said("user", ask)]));
+        let out = self.ask(&request(name, &[said("user", ask)]));
         let passed = out.as_ref().is_ok_and(ok);
         self.check(name, required, &out, passed);
     }
@@ -197,7 +198,7 @@ fn main() {
     let filler = "This line is filler text that makes the file longer. ".repeat(12);
     let (mut cached, mut total) = (0, 0);
     for (i, path) in chain.iter().enumerate() {
-        let out = run.ask(&request("chain", i, &history));
+        let out = run.ask(&request("chain", &history));
         let next = chain.get(i + 1);
         if i > 0 {
             let passed = out.as_ref().is_ok_and(|o| read(o, path));
@@ -213,7 +214,7 @@ fn main() {
         };
         step(&mut history, &model, &format!("call0000{i}"), path, &result);
     }
-    let out = run.ask(&request("chain", chain.len(), &history));
+    let out = run.ask(&request("chain", &history));
     if let Ok(o) = &out {
         cached += o.usage.cached_tokens;
         total += o.usage.input_tokens;

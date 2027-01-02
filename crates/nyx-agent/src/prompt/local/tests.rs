@@ -1352,9 +1352,19 @@ fn every_catalog_family_replays_its_fixture() {
             assert_eq!(system, lead, "{key}");
             assert_eq!(body["tools"][0]["function"]["name"], "edit_file", "{key}");
         }
-        if case["context"] == "joined" {
+        if constrained || case["context"] == "joined" {
             assert_eq!(messages.len(), 4, "{key}");
-            assert_eq!(messages[3]["content"], format!("ok\n\n{CONTEXT}"), "{key}");
+            assert_eq!(
+                messages[1]["content"],
+                format!("{STANDARD_ASK}\n\n{CONTEXT}"),
+                "{key}"
+            );
+            let result = if constrained {
+                "<tool_response>\nok\n</tool_response>"
+            } else {
+                "ok"
+            };
+            assert_eq!(messages[3]["content"], result, "{key}");
         } else {
             assert_eq!(messages.len(), 5, "{key}");
             assert_eq!(messages[4]["content"], CONTEXT, "{key}");
@@ -1372,6 +1382,13 @@ fn every_catalog_family_replays_its_fixture() {
             "{key}"
         );
         let step = &messages[2];
+        if constrained {
+            assert_eq!(
+                step["content"],
+                r#"{"calls":[{"name":"edit_file","arguments":{"content":"x","line":1,"path":"a.rs"}}]}"#,
+                "{key}"
+            );
+        }
         match case["thinking"].as_str().unwrap() {
             "field" => assert_eq!(step["reasoning_content"], "Read it first.", "{key}"),
             "inline" => {
@@ -1537,22 +1554,22 @@ fn constrained_calls_follow_the_recorded_standing() {
 }
 
 #[test]
-fn joined_context_stays_out_of_saved_tool_results() {
+fn joined_context_leaves_the_cached_prompt_unchanged_across_steps() {
     let caps = Caps::from_props(
         &json!({"chat_template": "<|im_start|>{{ last_query_index }}"}),
         "local",
     );
     let mut messages = history();
     messages[0]["content"] = json!(format!("Be brief.\n\n{CONTEXT}"));
-    let mut body = json!({"messages": messages});
-    let saved = restore_tool_results(&mut body, "joined-test", "one");
-    let mut prepared = prepare(&mut body, &caps, info()).unwrap();
-    prepared.saved = saved;
-    prepared.original = messages.clone();
-    prepared.without_context(&mut body, |b| b["messages"][3]["content"] = json!("fn"));
-    assert_eq!(body["messages"][3]["content"], format!("fn\n\n{CONTEXT}"));
-    update_tool_results(&body, &prepared);
+    let mut first = json!({"messages": messages[..2]});
+    prepare(&mut first, &caps, info()).unwrap();
     let mut next = json!({"messages": messages});
-    restore_tool_results(&mut next, "joined-test", "one");
-    assert_eq!(next["messages"][3]["content"], "fn");
+    prepare(&mut next, &caps, info()).unwrap();
+    assert_eq!(
+        first["messages"][1]["content"],
+        format!("Read main.rs\n\n{CONTEXT}")
+    );
+    assert_eq!(next["messages"][1], first["messages"][1]);
+    assert_eq!(next["messages"][3]["content"], "fn main() {}");
+    assert_eq!(next["messages"].as_array().unwrap().len(), 4);
 }

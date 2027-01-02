@@ -536,9 +536,7 @@ pub(crate) struct Prepared {
     pub(crate) server: String,
     pub(crate) conversation: String,
     pub(crate) moved_context: bool,
-    /// The turn context joined to the last message.
-    pub(crate) joined_context: Option<String>,
-    /// The turn context stays beside the last message, and so do later notes.
+    /// The turn context and later notes join a message already there.
     pub(crate) joins: bool,
     pub(crate) constrain: Constrain,
     pub(crate) saved: SavedResults,
@@ -732,7 +730,7 @@ pub(crate) fn compact_context(text: &str, stable: &str) -> String {
 }
 
 /// Keep the system prefix stable by taking generated per-turn context out of
-/// it, to go after the latest message, including the latest tool result.
+/// it, to go later in the conversation.
 fn take_dynamic_context(messages: &mut [Value]) -> Option<String> {
     let first = messages.first()?;
     if first["role"] != "system" || messages.len() < 2 {
@@ -782,6 +780,7 @@ fn constrain_calls(body: &mut Value, tools: &[Value], required: bool, system_rol
     }
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
         add_instruction(messages, &instruction, system_role);
+        shape::constrained_history(messages);
     }
     body["response_format"] = if required {
         compiled.listed_required.clone()
@@ -851,26 +850,6 @@ impl Prepared {
             );
             self.mode = Mode::Constrained;
         }
-    }
-
-    /// Run `change` on `body` with the joined turn context set aside.
-    pub(crate) fn without_context<T>(
-        &self,
-        body: &mut Value,
-        change: impl FnOnce(&mut Value) -> T,
-    ) -> T {
-        let taken = self.joined_context.as_deref().filter(|text| {
-            body.get_mut("messages")
-                .and_then(Value::as_array_mut)
-                .is_some_and(|m| shape::split_last(m, text))
-        });
-        let out = change(body);
-        if let Some(text) = taken
-            && let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut)
-        {
-            add_note(messages, text, true);
-        }
-        out
     }
 }
 
@@ -1057,18 +1036,23 @@ pub(crate) fn prepare_shaped(
     let require_tool = body["tool_choice"] == "required";
     let mut mode = Mode::Native;
     let mut moved_context = false;
-    let mut joined_context = None;
     let template = caps.template.as_deref().unwrap_or("");
-    let joins = caps.llama && shape.joins_context(template, known);
+    let constrained = caps.llama
+        && shape.constrain == Constrain::Always
+        && body["tool_choice"] != "none"
+        && can_constrain(&tools)
+        && caps.native_tools != Some(false)
+        && !crate::route::local_worker::jinja_stripped();
+    // A trailing context message reads as the next question to a model that
+    // answers in constrained JSON.
+    let joins = caps.llama && (constrained || shape.joins_context(template, known));
     let thinking_limit = thinking_limit(info.effort);
 
     if caps.llama {
         body["cache_prompt"] = json!(true);
         if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
             if let Some(context) = take_dynamic_context(messages) {
-                if joins && shape::join_last(messages, &context) {
-                    joined_context = Some(context);
-                } else {
+                if !(joins && shape::join_question(messages, &context)) {
                     // A separate final message leaves every earlier message
                     // unchanged when the next tool result is appended.
                     messages.push(json!({"role": "user", "content": context}));
@@ -1144,7 +1128,7 @@ pub(crate) fn prepare_shaped(
                         compiled.optional.clone()
                     };
                 }
-            } else if shape.constrain == Constrain::Always && can_constrain(&tools) {
+            } else if constrained {
                 mode = Mode::Constrained;
                 constrain_calls(body, &tools, require_tool, caps.system_role != Some(false));
             } else {
@@ -1183,7 +1167,6 @@ pub(crate) fn prepare_shaped(
         server: info.server,
         conversation: info.conversation.to_string(),
         moved_context,
-        joined_context,
         joins,
         constrain: shape.constrain,
         saved: SavedResults::default(),
@@ -1354,14 +1337,10 @@ pub(crate) fn decode_fallback(turn: &mut TurnOutput, prepared: &Prepared) {
 
 /// Remember further shortening after the server reports a context overflow.
 pub(crate) fn update_tool_results(body: &Value, prepared: &Prepared) {
-    if body["messages"].as_array().map(Vec::len) == Some(prepared.original.len()) {
-        if prepared.joined_context.is_some() {
-            prepared.without_context(&mut body.clone(), |body| {
-                save_tool_results(body, &prepared.original, &prepared.saved)
-            });
-        } else {
-            save_tool_results(body, &prepared.original, &prepared.saved);
-        }
+    if prepared.mode != Mode::Constrained
+        && body["messages"].as_array().map(Vec::len) == Some(prepared.original.len())
+    {
+        save_tool_results(body, &prepared.original, &prepared.saved);
     }
 }
 
