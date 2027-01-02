@@ -259,6 +259,7 @@ import {
   visibleReplyText,
 } from "./features/chat/visibleReply";
 import { projectRunRows } from "./features/chat/runGroups";
+import { scrubToolIds } from "./features/chat/scrubToolIds";
 import { applyDoneReply } from "./features/chat/doneReply";
 import { loadPrefillHistory, mayHaveHistory, withHistory } from "./features/chat/prefillHistory";
 import { resendFor, withHint } from "./features/chat/resend";
@@ -573,19 +574,7 @@ function scrubAssistantText(text: string): string {
       .trim();
     return kept || FRIENDLY_BLOCKED;
   }
-  return next.replace(
-    /\b([a-z][a-z0-9_-]*__[a-z][a-z0-9_-]*)\b/g,
-    (id) => {
-      const parts = id.split("__");
-      const rest = parts.slice(1).join("__");
-      const server = parts[0] ?? "";
-      let body = rest;
-      if (server && rest.startsWith(`${server}-`)) body = rest.slice(server.length + 1);
-      else if (server && rest.startsWith(`${server}_`)) body = rest.slice(server.length + 1);
-      const words = body.replace(/[_-]+/g, " ").trim();
-      return words ? words.charAt(0).toUpperCase() + words.slice(1) : id;
-    },
-  );
+  return scrubToolIds(next);
 }
 
 function lastUserAsk(items: Item[]): string {

@@ -76,4 +76,43 @@ describe("MessageBubble", () => {
     expect(screen.queryByText("Steered")).toBeNull();
     expect(document.querySelector(".steer-badge")).toBeNull();
   });
+
+  it("renders code and links inside bold", () => {
+    const { container } = render(
+      <AssistantBubble text="Run **`npm install`** and read **[the docs](https://example.com)**." streaming={false} />,
+    );
+    expect(container.querySelector("strong code")?.textContent).toBe("npm install");
+    expect(container.querySelector("strong a")?.getAttribute("href")).toBe("https://example.com");
+    expect(container.querySelector('[data-role="assistant"]')?.textContent).toBe(
+      "Run npm install and read the docs.",
+    );
+  });
+
+  it("copies a long reply in full and expands it on request", async () => {
+    const long = `${"word ".repeat(14_000)}\n\nThe very end.`;
+    const onCopy = vi.fn();
+    const { container } = render(
+      <AssistantBubble
+        text={long}
+        streaming={false}
+        msgId="a1"
+        onReply={() => {}}
+        onToggleReaction={() => {}}
+        onCopy={onCopy}
+      />,
+    );
+    const bubble = container.querySelector('[data-role="assistant"]')!;
+    expect(bubble.textContent).not.toContain("The very end.");
+    fireEvent.click(await screen.findByRole("button", { name: "Copy reply" }));
+    expect(onCopy).toHaveBeenCalledWith("a1", long);
+    fireEvent.click(screen.getByRole("button", { name: "Show full reply" }));
+    expect(bubble.textContent).toContain("The very end.");
+    fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+    expect(bubble.textContent).not.toContain("The very end.");
+  });
+
+  it("offers no expansion for a short reply", () => {
+    render(<AssistantBubble text="Short." streaming={false} />);
+    expect(screen.queryByRole("button", { name: "Show full reply" })).toBeNull();
+  });
 });

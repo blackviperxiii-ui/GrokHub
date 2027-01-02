@@ -190,26 +190,149 @@ pub fn plain_tool_words(id: &str) -> String {
     }
 }
 
-/// Rewrite raw tool ids in assistant-visible prose to plain words.
+/// Rewrite raw tool ids in assistant-visible prose to plain words. Code keeps
+/// its identifiers. `ui/src/features/chat/scrubToolIds.ts` has the same rules.
 pub fn scrub_assistant_tool_ids(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(|c: char| c.is_ascii_lowercase()) {
-        out.push_str(&rest[..start]);
-        let tail = &rest[start..];
-        let end = tail
-            .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'))
-            .unwrap_or(tail.len());
-        let token = &tail[..end];
-        if looks_like_tool_id(token) && token.contains("__") {
-            out.push_str(&plain_tool_words(token));
-        } else {
-            out.push_str(token);
-        }
-        rest = &tail[end..];
+    scrub_tool_ids_from(text, 0)
+}
+
+/// Scrub `text[from..]`, reading the part before `from` only for context.
+fn scrub_tool_ids_from(text: &str, from: usize) -> String {
+    if !text[from..].contains("__") {
+        return text[from..].to_string();
     }
-    out.push_str(rest);
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() - from);
+    let mut kept = from;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'`' | b'~') {
+            i += 1;
+            continue;
+        }
+        let Some(end) = code_end(text, i) else {
+            i += mark_run(bytes, i);
+            continue;
+        };
+        if end > kept {
+            let start = i.max(kept);
+            scrub_prose(text, kept, start, &mut out);
+            out.push_str(&text[start..end]);
+            kept = end;
+        }
+        i = end;
+    }
+    scrub_prose(text, kept, text.len(), &mut out);
     out
+}
+
+fn scrub_prose(text: &str, from: usize, to: usize, out: &mut String) {
+    let bytes = text.as_bytes();
+    let mut kept = from;
+    let mut i = from;
+    while i < to {
+        if !id_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < to && id_byte(bytes[end]) {
+            end += 1;
+        }
+        let token = &text[i..end];
+        if token.contains("__") && looks_like_tool_id(token) && stands_in_prose(text, i, end) {
+            out.push_str(&text[kept..i]);
+            out.push_str(&plain_tool_words(token));
+            kept = end;
+        }
+        i = end;
+    }
+    out.push_str(&text[kept..to]);
+}
+
+fn id_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// True when the token stands alone in a sentence, outside calls, paths and
+/// assignments.
+fn stands_in_prose(text: &str, start: usize, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    let at = |i: usize| bytes.get(i).copied();
+    if let Some(before) = text[..start].chars().next_back() {
+        let prior = start.checked_sub(2).and_then(at);
+        if before.is_alphanumeric() || ".=/\\#$@".contains(before) {
+            return false;
+        }
+        if before == ':' && prior == Some(b':') {
+            return false;
+        }
+        // `filter(author__name)` is a call; `(notion__fetch)` is an aside.
+        if before == '(' && prior.is_some_and(id_byte) {
+            return false;
+        }
+    }
+    if let Some(after) = text[end..].chars().next() {
+        let next = at(end + 1);
+        if after.is_alphanumeric() || "(=[/\\".contains(after) {
+            return false;
+        }
+        if after == ':' && next == Some(b':') {
+            return false;
+        }
+        if after == '.' && next.is_some_and(id_byte) {
+            return false;
+        }
+    }
+    true
+}
+
+fn mark_run(bytes: &[u8], at: usize) -> usize {
+    bytes[at..].iter().take_while(|&&b| b == bytes[at]).count()
+}
+
+fn line_end(text: &str, at: usize) -> usize {
+    text[at..].find('\n').map_or(text.len(), |n| at + n)
+}
+
+/// End of the code that opens at `at`, when the marks there open any.
+fn code_end(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mark = bytes[at];
+    let n = mark_run(bytes, at);
+    let eol = line_end(text, at);
+    if n >= 3 {
+        let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let opens_line = text[line_start..at].trim().is_empty();
+        if opens_line && !(mark == b'`' && text[at + n..eol].contains('`')) {
+            let mut next = eol + 1;
+            while next < text.len() {
+                let end = line_end(text, next);
+                let line = text[next..end].trim().as_bytes();
+                if line.len() >= n && line[0] == mark && mark_run(line, 0) == line.len() {
+                    return Some(end);
+                }
+                next = end + 1;
+            }
+            return Some(text.len());
+        }
+    }
+    if mark != b'`' {
+        return None;
+    }
+    let mut i = at + n;
+    while i < eol {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let close = mark_run(bytes, i);
+        if close == n {
+            return Some(i + close);
+        }
+        i += close;
+    }
+    None
 }
 
 /// Defense in depth for anything about to show as assistant chat text.
@@ -220,12 +343,22 @@ pub fn scrub_visible_assistant_text(text: &str) -> String {
 /// Like [`scrub_visible_assistant_text`], carrying `requested_writing` so a
 /// later pass cannot strip a user-asked draft the first pass kept.
 pub fn scrub_visible_assistant_text_for(text: &str, requested_writing: bool) -> String {
+    scrub_visible_assistant_delta("", text, requested_writing)
+}
+
+/// [`scrub_visible_assistant_text_for`] for the next piece of a streamed
+/// reply. `shown` is the reply so far, so code opened earlier stays code.
+pub fn scrub_visible_assistant_delta(shown: &str, text: &str, requested_writing: bool) -> String {
     let stripped = strip_harness_steering(text);
     if is_discarded_attempt_text(&stripped) {
         return String::new();
     }
     let scrubbed = scrub_blocked_harness_instruction(&stripped);
-    let scrubbed = scrub_assistant_tool_ids(&scrubbed);
+    let scrubbed = if shown.is_empty() || !scrubbed.contains("__") {
+        scrub_assistant_tool_ids(&scrubbed)
+    } else {
+        scrub_tool_ids_from(&format!("{shown}{scrubbed}"), shown.len())
+    };
     // Untagged reasoning leaks: keep only the clean answer (empty when the
     // whole block was self-talk). Does not rewrite saved session files.
     crate::visible_reply::visible_reply_text_for(&scrubbed, requested_writing)
@@ -381,5 +514,37 @@ mod tests {
         assert_eq!(scrub_visible_assistant_text(raw), FRIENDLY_BLOCKED);
         assert!(!scrub_visible_assistant_text(raw).contains("Tell the user exactly"));
         assert!(!scrub_visible_assistant_text(raw).contains("Blocked after 5"));
+    }
+
+    #[test]
+    fn tool_id_filter_leaves_code_alone() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ui/src/features/chat/fixtures/replyFilters.json"
+        ))
+        .expect("shared cases");
+        let cases = cases["toolIds"].as_array().expect("tool id cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let input = case["input"].as_str().expect("input");
+            let output = case["output"].as_str().expect("output");
+            assert_eq!(scrub_assistant_tool_ids(input), output, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_stream_piece_inside_open_code_is_left_alone() {
+        let shown = "Look:\n```py\n";
+        assert_eq!(
+            scrub_visible_assistant_delta(shown, "author__name\n", false),
+            "author__name\n"
+        );
+        assert_eq!(
+            scrub_visible_assistant_delta("Look:\n```py\nx\n```\n", "notion__fetch", false),
+            "Fetch"
+        );
+        assert_eq!(
+            scrub_visible_assistant_delta("x.", "card__title", false),
+            "card__title"
+        );
     }
 }

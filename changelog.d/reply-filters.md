@@ -1,0 +1,4 @@
+- Chat replies keep identifiers such as `author__name` inside code, including while the reply streams in.
+- Technical replies that repeat "count:" or mention a tool are no longer replaced by "I couldn't finish that reply."
+- Code, links and emphasis nested inside bold or italic text now render formatted in chat and in exported chats.
+- Replies over 64 KB say that only the start is shown, can be expanded, and copy in full.
