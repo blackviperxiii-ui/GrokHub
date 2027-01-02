@@ -274,6 +274,9 @@ mod tests {
         assert_eq!(sessions.len(), 12);
         for s in &sessions {
             assert!(s.turns.len() >= 30, "{}", s.name);
+            if s.kind == "healthy" {
+                assert!(s.turns.iter().all(|t| t.doc <= 20_000), "{}", s.name);
+            }
         }
         let names: Vec<String> = machines().into_iter().map(|m| m.name).collect();
         assert_eq!(

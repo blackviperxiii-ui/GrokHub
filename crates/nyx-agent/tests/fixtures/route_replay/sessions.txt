@@ -5,6 +5,8 @@
 # Flags: gap=<idle seconds before>, steps=<tool steps>, tools, img=<n>,
 # ctx=<tokens of earlier history>, doc=<tokens in an attached file the agent reads>,
 # fail=once|all, strike, verify, dead, game, busy, cpu=<pct>, lowmem, online
+# No single document in a healthy session is over 20000 tokens, so each fits
+# a 32k window. Larger ones are in asks.txt.
 
 == mixed healthy
 chat light | hey, how's it going?
@@ -323,7 +325,7 @@ code light gap=300 | write a SQL query that counts rows per country
 long_context heavy gap=60 | go back over our whole conversation and find every place where my requirements contradict each other
 cont gap=40 | propose a resolution for each
 ack | agreed
-long_context extreme gap=120 doc=100000 | compare all twelve quarterly filings in this document and identify every change in accounting policy and its effect
+long_context extreme gap=120 doc=20000 | compare all four quarterly filings in this document and identify every change in accounting policy and its effect
 cont gap=90 | which change had the largest effect on operating income?
 ack | thank you
 long_context light gap=60 | what did we decide earlier in this conversation?
