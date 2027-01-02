@@ -66,8 +66,12 @@ pub fn is_demoted(name: &str) -> bool {
     TALK_DEMOTED.contains(&name)
 }
 
-/// The chat's profile; a chat with no Brief yet is Full.
+/// The chat's profile; a chat with no Brief yet is Full, and so is every
+/// project chat, where a plain question still needs the workspace tools.
 pub fn profile(session: &str) -> Profile {
+    if crate::compact::is_coding_session(session) {
+        return Profile::Full;
+    }
     profiles()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -82,7 +86,12 @@ pub fn note_brief(session: &str, brief: &Brief) -> bool {
     if session.is_empty() {
         return false;
     }
+    let coding = crate::compact::is_coding_session(session);
     let mut map = profiles().lock().unwrap_or_else(|e| e.into_inner());
+    if coding {
+        map.insert(session.to_string(), Profile::Full);
+        return false;
+    }
     match map.get(session) {
         None => {
             let first = if wants_talk(brief) {

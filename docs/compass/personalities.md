@@ -12,7 +12,7 @@
 - `crates/nyx-core/src/personality.rs`: `nyx`, `Heat`, `prompt_block_for`, `ADULT_HUMOR`, `unlocked_for_local`.
 - `crates/nyx-core/src/voice_flow.rs`: `depth_note` and `LOW_MOOD_TONE`; a chat never hands off to another voice.
 - `crates/nyx-core/src/quips.rs`: `Planner::step`, `Trigger::detect`, `nudge`.
-- `crates/nyx-agent/src/voice_session.rs`: `register`, `step` (called from `write_brief`), `turn_block` (read by the run into the volatile block). A Chat with a project attached (`code_guard::is_set`) keeps its work voice when the user is frustrated or urgent: `conversation::cue` returns `None`. A go-on line adds a resume note (the earlier ask plus the chat's open to-do rows).
+- `crates/nyx-agent/src/voice_session.rs`: `register`, `step` (called from `write_brief`), `turn_block` (read by the run into the volatile block). A Chat with a project attached (`compact::is_coding_session`) keeps its work voice on every turn: `conversation::cue` gives no mood or length line, only a fix line for a slipped reply. A go-on line adds a resume note (the earlier ask plus the chat's open to-do rows).
 - Legacy picks read as empty: `ShellSettings::personality`, `app_json` (`single_voice`), wake routes (`WakeRoute::profile_id`).
 
 ## Change recipe
