@@ -353,6 +353,7 @@ fn run_one_arm(
     let _ = std::fs::create_dir_all(&ws);
     let _ = std::fs::create_dir_all(&cfg);
     let _cfg = ConfigGuard::set(cfg.clone());
+    let _on_device = crate::route::live::StepOnDeviceScope::preserve();
 
     let mut error = None;
     match arm {
@@ -493,6 +494,12 @@ pub fn run_skill_ablation_with(
     progress: &mut dyn FnMut(&SkillAblationReport, &SkillAttempt),
 ) -> SkillAblationReport {
     let _class = crate::route::live::ClassScope::enter(super::EVAL_CLASS);
+    let _on_device = match opts.provider {
+        Provider::Local => crate::route::live::StepOnDeviceScope::preserve(),
+        Provider::Grok | Provider::OpenRouter => {
+            crate::route::live::StepOnDeviceScope::enter(false)
+        }
+    };
     let cases = resolve_cases(opts);
     let k = opts.k.max(1);
     let limited: Arc<dyn ModelClient + Send + Sync> =

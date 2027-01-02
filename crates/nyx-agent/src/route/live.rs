@@ -3712,12 +3712,68 @@ pub fn current_class() -> &'static str {
 
 thread_local! {
     static STEP_ON_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLIENT_ON_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The newest model step on this thread ran on this computer's model, so
 /// the tools it called (a picture, say) run here too.
 pub fn step_on_device() -> bool {
     STEP_ON_DEVICE.with(std::cell::Cell::get)
+}
+
+/// Restores [`step_on_device`] on this thread when dropped, unless kept.
+pub(crate) struct StepOnDeviceScope {
+    prev: bool,
+    prev_client: bool,
+    restore: bool,
+}
+
+impl StepOnDeviceScope {
+    /// Sets [`step_on_device`] to `on` and restores the previous value on drop.
+    pub(crate) fn enter(on: bool) -> Self {
+        Self {
+            prev: STEP_ON_DEVICE.with(|s| s.replace(on)),
+            prev_client: CLIENT_ON_DEVICE.with(|c| c.replace(false)),
+            restore: true,
+        }
+    }
+
+    /// Saves the current [`step_on_device`] value without changing it and
+    /// restores it on drop.
+    pub(crate) fn preserve() -> Self {
+        Self {
+            prev: STEP_ON_DEVICE.with(std::cell::Cell::get),
+            prev_client: CLIENT_ON_DEVICE.with(std::cell::Cell::get),
+            restore: true,
+        }
+    }
+
+    /// Marks a direct on-device `ModelClient::stream` step (such as the live
+    /// eval's `LocalClient`) so both direct callers and `stream_routed_for_turn`
+    /// keep the mark after `stream` returns when [`Self::keep`] is called.
+    /// Errors, cancellations, and unwinds drop the guard and restore prior state.
+    pub(crate) fn enter_local_client() -> Self {
+        Self {
+            prev: STEP_ON_DEVICE.with(|s| s.replace(true)),
+            prev_client: CLIENT_ON_DEVICE.with(|c| c.replace(true)),
+            restore: true,
+        }
+    }
+
+    /// Keeps the current mark after this scope ends (used when a local
+    /// client call succeeds and the loop must read the mark after return).
+    pub(crate) fn keep(mut self) {
+        self.restore = false;
+    }
+}
+
+impl Drop for StepOnDeviceScope {
+    fn drop(&mut self) {
+        if self.restore {
+            STEP_ON_DEVICE.with(|s| s.set(self.prev));
+            CLIENT_ON_DEVICE.with(|c| c.set(self.prev_client));
+        }
+    }
 }
 
 /// Pins [`step_on_device`] on this thread until dropped.
@@ -4793,12 +4849,19 @@ pub(crate) fn stream_routed_for_turn(
             });
             match proxy_turn {
                 Some(res) => res,
-                None => client.stream(&sent, cancel, &mut |ev: StreamEvent| {
-                    if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
-                        streamed = true;
+                None => {
+                    CLIENT_ON_DEVICE.with(|c| c.set(false));
+                    let res = client.stream(&sent, cancel, &mut |ev: StreamEvent| {
+                        if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
+                            streamed = true;
+                        }
+                        super::adult::guard(&mut reply, &mut *sink, ev)
+                    });
+                    if CLIENT_ON_DEVICE.with(|c| c.replace(false)) && res.is_ok() {
+                        active_on_device = true;
                     }
-                    super::adult::guard(&mut reply, &mut *sink, ev)
-                }),
+                    res
+                }
             }
         };
         // A free model the router picked gets one go. An answer that isn't

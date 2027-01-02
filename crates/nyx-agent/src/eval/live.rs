@@ -1322,6 +1322,7 @@ fn one_try(
     let cfg = dir.join("cfg");
     let _ = std::fs::create_dir_all(&ws);
     let _cfg = ConfigGuard::set(cfg.clone());
+    let _on_device = crate::route::live::StepOnDeviceScope::preserve();
     let mut error = None;
     if let Some((flag, on)) = arm {
         let set = if flag.name == DREAM_LESSONS {
@@ -1626,6 +1627,12 @@ pub fn run_live_with(
 ) -> LiveReport {
     let _class = crate::route::live::ClassScope::enter(super::EVAL_CLASS);
     let _fixed = FixedWireScope::enter(opts.fixed_grok_baseline());
+    let _on_device = match opts.provider {
+        Provider::Local => crate::route::live::StepOnDeviceScope::preserve(),
+        Provider::Grok | Provider::OpenRouter => {
+            crate::route::live::StepOnDeviceScope::enter(false)
+        }
+    };
     let source = match opts.suite {
         EvalSuite::Default => tasks(),
         EvalSuite::Coding => coding_tasks(),

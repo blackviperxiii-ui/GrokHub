@@ -308,13 +308,21 @@ impl ModelClient for LocalClient {
         cancel: &CancelToken,
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, ClientError> {
-        let turn = self
-            .runtime
-            .chat_tools(req, cancel)
-            .map_err(ClientError::Transport)?;
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
+        let step_mark = crate::route::live::StepOnDeviceScope::enter_local_client();
+        let turn = self.runtime.chat_tools(req, cancel).map_err(|err| {
+            if cancel.is_cancelled() {
+                ClientError::Cancelled
+            } else {
+                ClientError::Transport(err)
+            }
+        })?;
         if !turn.text.is_empty() {
             sink(StreamEvent::TextDelta(turn.text.clone()));
         }
+        step_mark.keep();
         Ok(turn)
     }
 }
@@ -323,6 +331,7 @@ impl ModelClient for LocalClient {
 /// A local server that can't parse its model's tool calls fails every coding
 /// task after one call; this names that before a run spends its time.
 pub fn check_tool_calls(client: &dyn ModelClient, model: &str) -> Result<(), String> {
+    let _on_device = crate::route::live::StepOnDeviceScope::preserve();
     let text = |role: &str, body: &str| InputItem::Message {
         role: role.into(),
         content: vec![ContentPart::InputText(body.into())],
