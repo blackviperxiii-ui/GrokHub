@@ -162,6 +162,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-core/src/game_watch_league.rs", 1, "League live client API on 127.0.0.1 (facade agent, loopback-only resolver)"),
     ("crates/nyx-core/src/game_watch_rl.rs", 1, "Rocket League Stats API on 127.0.0.1, read only"),
     ("crates/nyx-core/src/game_watch_gsi.rs", 1, "game state integration listener's self-wake on 127.0.0.1"),
+    ("crates/nyx-agent/src/eval/repo_coding/scripted.rs", 1, "test-only scripted suite: loopback self-wake of its fake server"),
 ];
 
 /// Scanners name every exit pattern themselves.
