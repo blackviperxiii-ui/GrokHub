@@ -96,11 +96,11 @@ pub fn snapshot(config_dir: &Path) -> LocalLive {
             refusal: None,
         };
     };
-    let file = l
-        .model
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let file = if l.model.file_name().is_some() {
+        local_sidecar::file_label(&l.model)
+    } else {
+        String::new()
+    };
     let row = super::local_swap::catalog_for(&l.model);
     let (tok_s, kept) = local_spec::reply_stats();
     let busy = local_sidecar::in_flight() > 0;
