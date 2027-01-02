@@ -11,10 +11,10 @@
 //! [`BotDesktop::stop`].
 //!
 //! The app keeps one shared screen ([`start_shared`], [`shared`],
-//! [`stop_shared`]); while it runs, [`crate::AppDesktop`] sends the desktop
-//! tools there. Its folder holds a [`CURRENT`] file naming its display, so a
-//! program another process starts (the Cua child) can join it through
-//! [`current_env`].
+//! [`stop_shared`]); while it is wanted, [`crate::AppDesktop`] sends the
+//! desktop tools there and nowhere else. Its folder holds a [`CURRENT`] file
+//! naming its display, so a program another process starts (the Cua child)
+//! can join it through [`current_env`].
 
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -42,7 +42,37 @@ const READY_WITHIN: Duration = Duration::from_secs(10);
 /// The shared screen's size.
 pub const SHARED_SIZE: (u32, u32) = (1280, 800);
 
-static SHARED: Mutex<Option<Arc<BotDesktop>>> = Mutex::new(None);
+static SHARED: Mutex<Shared> = Mutex::new(Shared {
+    wanted: None,
+    desk: None,
+    error: None,
+    closed: false,
+});
+/// One start at a time. [`SHARED`] stays free meanwhile, so Settings can read it.
+static STARTING: Mutex<()> = Mutex::new(());
+
+struct Shared {
+    /// The folder of the screen the user asked for, up or not.
+    wanted: Option<PathBuf>,
+    desk: Option<Arc<BotDesktop>>,
+    /// Why the last start failed.
+    error: Option<String>,
+    /// The app is quitting: nothing starts again.
+    closed: bool,
+}
+
+impl Shared {
+    fn live(&mut self) -> Option<Arc<BotDesktop>> {
+        if let Some(dead) = self.desk.take_if(|desk| !desk.running()) {
+            dead.stop();
+        }
+        self.desk.clone()
+    }
+}
+
+fn state() -> std::sync::MutexGuard<'static, Shared> {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// In the shared screen's folder while it runs: its display number.
 pub const CURRENT: &str = "current";
@@ -82,33 +112,99 @@ fn screen_env(n: u32, auth: &Path) -> Vec<(&'static str, Option<String>)> {
 
 /// The app's Bot Desktop while it runs.
 pub fn shared() -> Option<Arc<BotDesktop>> {
-    let mut slot = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().is_some_and(|desk| !desk.running()) {
-        *slot = None;
+    state().live()
+}
+
+/// Why the wanted screen isn't up, when its last start failed.
+pub fn shared_error() -> Option<String> {
+    state().error.clone()
+}
+
+/// Marks the app's Bot Desktop as wanted without starting it. From here on
+/// the desktop tools wait for it and never use the user's screen.
+pub fn want_shared(dir: &Path) {
+    state().wanted = Some(dir.to_path_buf());
+}
+
+/// The screen the desktop tools must use: `None` when no Bot Desktop is
+/// wanted, else the running one, started once more when it is down. An
+/// error means the step must not run anywhere.
+pub fn wanted_shared() -> Result<Option<Arc<BotDesktop>>, String> {
+    {
+        let mut now = state();
+        if now.wanted.is_none() {
+            return Ok(None);
+        }
+        if let Some(desk) = now.live() {
+            return Ok(Some(desk));
+        }
     }
-    slot.clone()
+    let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = {
+        let mut now = state();
+        let Some(dir) = now.wanted.clone() else {
+            return Ok(None);
+        };
+        if let Some(desk) = now.live() {
+            return Ok(Some(desk));
+        }
+        if now.closed {
+            return Err("the app is closing".into());
+        }
+        dir
+    };
+    bring_up(&dir).map(Some)
 }
 
 /// Starts the app's Bot Desktop, keeping its files under `dir`, or hands back
-/// the one already running.
+/// the one already running. It stays wanted even when the start fails.
 pub fn start_shared(dir: &Path) -> Result<Arc<BotDesktop>, String> {
-    if let Some(desk) = shared() {
-        return Ok(desk);
-    }
-    let desk = Arc::new(BotDesktop::start(dir, SHARED_SIZE)?);
-    let mut slot = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    // Two starts at once: keep the first, and this one stops as it drops.
-    if let Some(first) = slot.as_ref().filter(|d| d.running()) {
-        return Ok(first.clone());
-    }
-    let _ = std::fs::write(dir.join(CURRENT), desk.display.to_string());
-    *slot = Some(desk.clone());
-    Ok(desk)
+    want_shared(dir);
+    wanted_shared()?.ok_or_else(|| "Bot Desktop was turned off".to_string())
 }
 
-/// Stops the app's Bot Desktop. True when one was running.
+fn bring_up(dir: &Path) -> Result<Arc<BotDesktop>, String> {
+    let started = BotDesktop::start(dir, SHARED_SIZE).map(Arc::new);
+    let mut now = state();
+    if now.wanted.is_none() || now.closed {
+        return Err("Bot Desktop was turned off".into());
+    }
+    match started {
+        Ok(desk) => {
+            let _ = std::fs::write(dir.join(CURRENT), desk.display.to_string());
+            now.desk = Some(desk.clone());
+            now.error = None;
+            Ok(desk)
+        }
+        Err(e) => {
+            now.error = Some(e.clone());
+            Err(e)
+        }
+    }
+}
+
+/// Stops the app's Bot Desktop for good while the app quits. It stays
+/// wanted, so a late step fails and starts nothing.
+pub fn close_shared() {
+    let desk = {
+        let mut now = state();
+        now.closed = true;
+        now.desk.take()
+    };
+    if let Some(desk) = desk {
+        desk.stop();
+    }
+}
+
+/// Stops the app's Bot Desktop and gives the tools back to the user's
+/// screen. True when one was running.
 pub fn stop_shared() -> bool {
-    let desk = SHARED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let desk = {
+        let mut now = state();
+        now.wanted = None;
+        now.error = None;
+        now.desk.take()
+    };
     desk.is_some_and(|desk| {
         let was = desk.running();
         desk.stop();
@@ -221,6 +317,7 @@ pub fn free_display(
 /// A running Bot Desktop.
 pub struct BotDesktop {
     child: Mutex<Child>,
+    stopped: std::sync::atomic::AtomicBool,
     server: Server,
     display: u32,
     auth: PathBuf,
@@ -290,6 +387,7 @@ impl BotDesktop {
             .map_err(|e| format!("couldn't start {}: {e}", server.program()))?;
         Ok(Self {
             child: Mutex::new(child),
+            stopped: Default::default(),
             server,
             display,
             auth,
@@ -331,6 +429,10 @@ impl BotDesktop {
     /// Stops the X server and removes its cookie and socket files. Programs
     /// on the screen lose their display and end. Safe to call twice.
     pub fn stop(&self) {
+        // A later screen may hold the same number and files by now.
+        if self.stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let mut child = self.child();
         let pid = child.id();
         if matches!(child.try_wait(), Ok(None)) {
@@ -763,6 +865,96 @@ mod tests {
         let after = app.call("focus_window", &serde_json::json!({"title": "Files"}));
         assert_ne!(after.text, crate::BOT_NO_WINDOWS);
         drop(desk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pointer(desk: &BotDesktop) -> (i16, i16) {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::ConnectionExt;
+        let (conn, screen) = desk.connect().unwrap();
+        let root = conn.setup().roots[screen].root;
+        let at = conn.query_pointer(root).unwrap().reply().unwrap();
+        (at.root_x, at.root_y)
+    }
+
+    fn kill_server(desk: &BotDesktop) {
+        let mut child = desk.child();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_dead_shared_screen_restarts_and_never_hands_input_to_the_user() {
+        if crate::resolve_bin("Xvfb").is_none() {
+            eprintln!("skipped: no Xvfb");
+            return;
+        }
+        use nyx_agent::DesktopOps;
+        let root = crate::test_root("botdesk-dead");
+        let dir = root.join("shared");
+        let user = BotDesktop::start_with(Server::Xvfb, &root.join("user"), (800, 600)).unwrap();
+        user.backend().unwrap().move_abs(10, 20).unwrap();
+        let app = crate::AppDesktop::with_user(user.backend().unwrap());
+        let to = |x: i32, y: i32| app.call("move", &serde_json::json!({"x": x, "y": y}));
+
+        let first = start_shared(&dir).expect("starts");
+        assert!(!to(100, 100).failed);
+        kill_server(&first);
+
+        let moved = to(300, 200);
+        assert_eq!(pointer(&user), (10, 20), "input reached the user's screen");
+        assert!(!moved.failed, "{}", moved.text);
+        let second = shared().expect("restarted");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(pointer(&second), (300, 200));
+        drop(first);
+        assert!(
+            current_env(&dir).is_some(),
+            "an old handle keeps the new name"
+        );
+
+        // The restart fails too: the step fails and the user's screen is left alone.
+        kill_server(&second);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        let refused = to(400, 300);
+        assert!(refused.failed);
+        assert!(
+            refused.text.contains("Bot Desktop isn't running"),
+            "{}",
+            refused.text
+        );
+        assert_eq!(
+            app.hint("click", &serde_json::json!({"x": 1, "y": 1})),
+            serde_json::json!({"x": 1, "y": 1})
+        );
+        assert_eq!(pointer(&user), (10, 20));
+
+        assert!(!stop_shared());
+        let back = to(50, 60);
+        assert!(!back.failed, "{}", back.text);
+        assert_eq!(pointer(&user), (50, 60));
+        drop(app);
+        drop(user);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_screen_wanted_at_launch_is_up_for_the_first_step() {
+        if crate::resolve_bin("Xvfb").is_none() {
+            eprintln!("skipped: no Xvfb");
+            return;
+        }
+        use nyx_agent::DesktopOps;
+        let dir = crate::test_root("botdesk-wanted");
+        want_shared(&dir);
+        assert!(shared().is_none());
+        let app = crate::AppDesktop::new();
+        let moved = app.call("move", &serde_json::json!({"x": 120, "y": 80}));
+        let desk = shared().expect("started for the first step");
+        assert!(!moved.failed, "{}", moved.text);
+        assert_eq!(pointer(&desk), (120, 80));
+        assert!(stop_shared());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

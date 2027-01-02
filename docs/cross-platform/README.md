@@ -380,8 +380,8 @@ the same hard gate as the cabin (`src-tauri/src/agent.rs`).
   as the engine's native Cua server (`episode::sync_cua`), and the panel says
   "Using the Cua driver". The shell has no Cua switch of its own; it reads the
   one the cabin saved in `app.json`. Without the hub binary it stays off.
-  macOS has no desktop backend yet, so desktop calls fail there with the
-  no-display error.
+  macOS has no desktop backend yet, so the switch is offered there only
+  with the Cua driver on (`capabilities::for_host`).
 - Rust tests cover the switch, a refused call while it's off, a typed delete
   that waits in Always and is denied, and an allowed step that runs. The
   smoke test turns the switch on with approvals at Always, has the model

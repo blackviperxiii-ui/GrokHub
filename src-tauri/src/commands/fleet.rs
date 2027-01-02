@@ -126,32 +126,50 @@ pub(crate) async fn set_web_access(
 }
 
 /// The Devices page (desktop only; not a web command): this computer, web
-/// access, and the browsers paired right now. Kept in memory only.
+/// access, the browsers paired right now and the remembered phones.
 #[tauri::command]
 pub(crate) async fn get_devices(
+    state: State<'_, ShellState>,
     web: State<'_, Arc<remote::WebAccess>>,
 ) -> Result<remote_devices::DevicesView, String> {
     let web = Arc::clone(&web);
-    off_main(move || web.devices()).await
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        web.load_store(&dir);
+        web.devices()
+    })
+    .await
 }
 
 /// Devices → Forget one remembered phone immediately. Desktop only.
 #[tauri::command]
 pub(crate) async fn forget_device(
+    state: State<'_, ShellState>,
     web: State<'_, Arc<remote::WebAccess>>,
     id: String,
 ) -> Result<remote_devices::DevicesView, String> {
     let web = Arc::clone(&web);
-    off_main_in_turn(move || web.forget_device(&id)).await
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        web.load_store(&dir);
+        web.forget_device(&id)
+    })
+    .await
 }
 
 /// Devices → Sign out all browsers: a new pairing code ends every pairing.
 #[tauri::command]
 pub(crate) async fn forget_all_devices(
+    state: State<'_, ShellState>,
     web: State<'_, Arc<remote::WebAccess>>,
 ) -> Result<remote_devices::DevicesView, String> {
     let web = Arc::clone(&web);
-    off_main_in_turn(move || web.forget_all()).await
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        web.load_store(&dir);
+        web.forget_all()
+    })
+    .await
 }
 
 /// Devices → Start share: whether this computer's LAN hub is on, its pairing

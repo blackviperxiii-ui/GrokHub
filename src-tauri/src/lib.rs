@@ -452,7 +452,7 @@ fn view(settings: &ShellSettings) -> SettingsView {
         approvals: settings.approvals,
         always_collapse_thoughts: settings.always_collapse_thoughts,
         show_thinking: settings.show_thinking,
-        desktop_control: settings.desktop_control,
+        desktop_control: settings.desktop_control && capabilities::current().desktop_control,
         theme: settings.theme,
         version: shell_update::version(),
         summon_hotkey: settings.summon_hotkey,
@@ -605,6 +605,7 @@ async fn save_settings(
 ) -> Result<SettingsView, String> {
     let caps = capabilities::current();
     let desktop_control = desktop_control && caps.desktop_control;
+    let keeps_choice = !caps.desktop_control && caps.desktop_app;
     let close_to_tray = close_to_tray && caps.tray;
     let writer = app.clone();
     let (was, out) = off_main_in_turn(move || -> Result<(bool, SettingsView), String> {
@@ -616,7 +617,8 @@ async fn save_settings(
                 close_to_tray,
                 workspace: workspace.trim().to_string(),
                 approvals,
-                desktop_control,
+                // Where the switch is hidden, saving another setting keeps it.
+                desktop_control: if keeps_choice { was } else { desktop_control },
                 ..now
             })
         })?;
@@ -630,7 +632,7 @@ async fn save_settings(
     })
     .await??;
     #[cfg(desktop)]
-    if was != desktop_control {
+    if was != desktop_control && !keeps_choice {
         nyx_desktop::set_desktop_enabled(desktop_control);
         desktop_switched(&app, &state, desktop_control);
     }
@@ -5500,10 +5502,7 @@ pub fn run() {
                 // The Bot Desktop comes back with the app; a failed start
                 // shows in Settings when the person looks.
                 if loaded.bot_desktop {
-                    let dir = config_dir.clone();
-                    std::thread::spawn(move || {
-                        let _ = bot_screen::apply(&dir, true);
-                    });
+                    bot_screen::resume(&config_dir);
                 }
                 // Connected Telegram and Discord bots listen again.
                 {
