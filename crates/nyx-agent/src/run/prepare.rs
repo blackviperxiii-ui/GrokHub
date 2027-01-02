@@ -631,19 +631,30 @@ pub(super) fn build_step_request(
         .as_deref()
         .unwrap_or(input.model)
         .to_string();
-    // Order 27: local coding turns get the lean code-tool set (and lean
-    // prompt). Hangout chat-only still wins with an empty list.
+    // Order 27: local coding turns get the lean prompt. Hangout chat-only
+    // still wins with an empty list.
     let lean_coding =
         !chat_only && tools::coding::wants(input.conversation_id, &model_now, turn_brief.as_ref());
+    // Where tools can be loaded, a local coding turn is handed the list an
+    // online turn gets, and the on-device step picks what to show.
+    let open_coding = lean_coding
+        && input.depth == 0
+        && tools::coding::opens(input.conversation_id, &model_now)
+        && !super::has_job_tool_set(input.conversation_id)
+        && crate::subagent::fork_tools(input.conversation_id).is_none();
+    crate::local_harness::disclosure::note_open_coding(input.conversation_id, open_coding);
     if chat_only {
         crate::prompt::apply_no_tool_prompt(&mut wire);
     } else if lean_coding {
         crate::slim_profile::apply_session_prompt(
-            if input.depth == 0 {
-                input.conversation_id
-            } else {
-                ""
-            },
+            (
+                if input.depth == 0 {
+                    input.conversation_id
+                } else {
+                    ""
+                },
+                &state.gate,
+            ),
             &mut wire,
             &mut state.nested_agents,
             workspace,
@@ -685,7 +696,7 @@ pub(super) fn build_step_request(
         ) {
             (Some(parents), _) => parents,
             (None, Some(set)) => tools::schemas_for_job(&state.gate, &set),
-            (None, None) if lean_coding => {
+            (None, None) if lean_coding && !open_coding => {
                 let mut list = crate::slim_profile::coding_tools(
                     &state.gate,
                     &(input.conversation_id, model_now.as_str(), user_text),
@@ -739,6 +750,11 @@ pub(super) fn build_step_request(
                     Some((name, blurb))
                 })
                 .collect();
+            let before_cap = if input.depth == 0 {
+                raw_tools.clone()
+            } else {
+                Vec::new()
+            };
             let ranked = tools::rank::rank_and_cap(
                 raw_tools,
                 &tools::rank::RankCtx {
@@ -759,9 +775,23 @@ pub(super) fn build_step_request(
                 })
                 .collect();
             tools::registry::note_parked_tools(input.conversation_id, parked_entries);
+            let mut parked: Vec<serde_json::Value> = before_cap
+                .into_iter()
+                .filter(|t| {
+                    t["name"]
+                        .as_str()
+                        .is_some_and(|n| ranked.parked.iter().any(|p| p == n))
+                })
+                .collect();
+            if local_only {
+                tools::search_route::strip_function_web_search(&mut parked);
+                tools::search_route::strip_function_web_fetch(&mut parked);
+            }
+            crate::local_harness::disclosure::note_parked(input.conversation_id, parked);
             ranked.kept
         } else {
             tools::registry::note_parked_tools(input.conversation_id, Vec::new());
+            crate::local_harness::disclosure::note_parked(input.conversation_id, Vec::new());
             raw_tools
         }
     };

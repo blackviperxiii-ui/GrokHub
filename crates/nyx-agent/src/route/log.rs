@@ -227,6 +227,10 @@ pub struct RouteRecord {
     pub comparison: Option<RouteComparison>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<RouteExecution>,
+    /// Turn outcome, swap cost and fallback reason, as telemetry keeps them.
+    /// Set by `route_log` on calls of a user turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<nyx_core::route_telemetry::TurnDetail>,
 }
 
 /// Policy-weighted alternatives evaluated with the same live eligibility

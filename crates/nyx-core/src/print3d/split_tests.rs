@@ -364,3 +364,100 @@ fn host_manifold_splits_oversized_bar_with_connectors() {
     assert_eq!(files_below(&job.output_dir), parts);
     assert!(!got.purchased);
 }
+
+/// A quarter turn about Z: X becomes Y.
+const QUARTER_TURN: [f64; 12] = [0., 1., 0., -1., 0., 0., 0., 0., 1., 100., 0., 0.];
+
+#[test]
+fn a_posed_model_is_measured_in_its_pose() {
+    let tmp = Scratch::new("posed-fit");
+    let stl = tmp.0.join("bar.stl");
+    ascii_box(&stl, 300.0, 40.0, 20.0);
+    let threemf = tmp.0.join("bar.3mf");
+    super::threemf::stl_to_3mf(&stl, &threemf).unwrap();
+    for input in [stl, threemf] {
+        let before = fs::read(&input).unwrap();
+        let mut job = SplitJob::new(
+            input.clone(),
+            tmp.0.join("out"),
+            tmp.0.join("config"),
+            [200.0, 320.0, 100.0],
+        );
+        let saved = split_oversized(&job, &mut HostDrivers).unwrap();
+        assert_eq!(saved.route, SplitRoute::CleaveCopilot);
+
+        job.pose = Some(QUARTER_TURN);
+        let posed = split_oversized(&job, &mut HostDrivers).unwrap();
+        assert_eq!(posed.route, SplitRoute::AlreadyFits);
+        assert_eq!(posed.parts[0].extents_mm, [40.0, 300.0, 20.0]);
+        assert_eq!(posed.parts[0].path, input);
+        assert_eq!(fs::read(&input).unwrap(), before);
+
+        job.pose = Some([0.0; 12]);
+        assert_eq!(
+            split_oversized(&job, &mut HostDrivers).unwrap_err(),
+            "The transform must keep the model's size and orientation valid."
+        );
+    }
+}
+
+#[test]
+fn a_posed_split_still_knows_where_the_model_is_saved() {
+    let tmp = Scratch::new("posed-saved");
+    let input = tmp.0.join("figure.stl");
+    ascii_box(&input, 400.0, 40.0, 40.0);
+    ascii_box(&tmp.0.join("figure_part1.stl"), 40.0, 40.0, 40.0);
+    ascii_box(&tmp.0.join("figure_part2.stl"), 40.0, 40.0, 40.0);
+    let mut job = SplitJob::new(input, tmp.0.join("out"), tmp.0.join("config"), TEST_BED_MM);
+    job.pose = Some(QUARTER_TURN);
+    let got = split_oversized(&job, &mut HostDrivers).unwrap();
+    assert_eq!(got.route, SplitRoute::DesignerPresplit);
+
+    let mut job = fake_worker_job(&tmp);
+    let out = job.output_dir.join("manifold");
+    fs::create_dir_all(&out).unwrap();
+    let input = out.join("manifold.stl");
+    fs::copy(&job.input, &input).unwrap();
+    job.input = input.clone();
+    job.pose = Some(QUARTER_TURN);
+    let got = split_oversized(&job, &mut HostDrivers).unwrap();
+    assert_eq!(got.route, SplitRoute::ManifoldPlane);
+    assert_eq!(
+        files_below(&job.output_dir),
+        vec![input, out.join("part_1.stl"), out.join("part_2.stl")]
+    );
+}
+
+#[test]
+fn host_manifold_cuts_the_model_in_its_pose() {
+    let Some(py) = python_with_mesh_packages() else {
+        eprintln!("skipped: no Python with trimesh, manifold3d and numpy on PATH");
+        return;
+    };
+    let tmp = Scratch::new("posed-manifold");
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let stl = tmp.0.join("bar.stl");
+    ascii_box(&stl, 200.0, 40.0, 30.0);
+    let threemf = tmp.0.join("bar.3mf");
+    super::threemf::stl_to_3mf(&stl, &threemf).unwrap();
+    for (n, input) in [stl, threemf].into_iter().enumerate() {
+        let mut job = SplitJob::new(
+            input,
+            tmp.0.join(format!("out{n}")),
+            tmp.0.join("config"),
+            TEST_BED_MM,
+        );
+        job.mesh_launch = Some(WorkerLaunch::python_dev(&py, &repo));
+        // Twice the size, turned a quarter: 80 x 400 x 60 mm.
+        job.pose = Some([0., 2., 0., -2., 0., 0., 0., 0., 2., 0., 0., 0.]);
+        let got = split_oversized(&job, &mut HostDrivers).unwrap();
+        assert_eq!(got.route, SplitRoute::ManifoldPlane);
+        assert_eq!(got.parts.len(), 2);
+        for part in &got.parts {
+            let [x, y, z] = part.extents_mm;
+            assert!((x - 80.0).abs() < 0.01, "{x}");
+            assert!((z - 60.0).abs() < 0.01, "{z}");
+            assert!((199.0..220.0).contains(&y), "{y}");
+        }
+    }
+}

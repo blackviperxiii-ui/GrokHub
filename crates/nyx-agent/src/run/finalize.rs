@@ -171,7 +171,13 @@ pub(super) fn handle_empty_reply(
         if let Some(lint) = state.edit_verify.lint_banner() {
             banner = format!("{banner}\n\n{lint}");
         }
-        prepend_banner(history, on_event, last_assistant, banner, &mut state.overlap_prior);
+        prepend_banner(
+            history,
+            on_event,
+            last_assistant,
+            banner,
+            &mut state.overlap_prior,
+        );
         on_event(LoopEvent::Findings(
             crate::edit_verify::exhausted_findings_card(
                 &command,
@@ -222,7 +228,13 @@ pub(super) fn handle_empty_reply(
             Some(crate::route::refusal_retry::Plan::RetryLocal) => {
                 state.refusal_retried = true;
                 crate::route::refusal_retry::hold(input.conversation_id);
-                drop_refused_draft(history, state.step_start, on_event, last_assistant, &mut state.overlap_prior);
+                drop_refused_draft(
+                    history,
+                    state.step_start,
+                    on_event,
+                    last_assistant,
+                    &mut state.overlap_prior,
+                );
                 return EmptyReplyOutcome::ContinueStep;
             }
             Some(crate::route::refusal_retry::Plan::NoLocal) => {
@@ -434,7 +446,12 @@ pub(super) fn handle_empty_reply(
                     if !state.unbacked_noted && kept.ran.iter().all(|r| r.ok) {
                         state.unbacked_noted = true;
                         crate::route::ladder::note_low_check();
-                        drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
+                        drop_failed_draft(
+                            history,
+                            on_event,
+                            last_assistant,
+                            &mut state.overlap_prior,
+                        );
                         history.push(cabin_note(crate::drive::UNBACKED_DONE_NOTE));
                         return EmptyReplyOutcome::ContinueStep;
                     }
@@ -649,9 +666,12 @@ pub(super) fn handle_empty_reply(
     }
     if !state.stop_hook_active {
         let workspace_buf = state.workspace(input.workspace).to_path_buf();
-        if let Some(reason) =
-            crate::hooks::on_stop(input.conversation_id, workspace_buf.as_path(), "Stop", false)
-        {
+        if let Some(reason) = crate::hooks::on_stop(
+            input.conversation_id,
+            workspace_buf.as_path(),
+            "Stop",
+            false,
+        ) {
             state.stop_hook_active = true;
             drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
             history.push(cabin_note(&format!("Stop hook blocked the turn: {reason}")));
@@ -705,7 +725,13 @@ pub(super) fn handle_empty_reply(
         .collect();
     if !unverified.is_empty() {
         let banner = unverified.join("\n");
-        prepend_banner(history, on_event, last_assistant, banner.clone(), &mut state.overlap_prior);
+        prepend_banner(
+            history,
+            on_event,
+            last_assistant,
+            banner.clone(),
+            &mut state.overlap_prior,
+        );
         if !last_assistant.trim_start().starts_with(&banner) {
             let trimmed = last_assistant.trim();
             final_reply = if trimmed.is_empty() {
@@ -772,7 +798,13 @@ pub(super) fn handle_empty_reply(
         }
         banners.extend(state.edit_verify.lint_banner());
         if !banners.is_empty() {
-            prepend_banner(history, on_event, &final_reply, banners.join("\n\n"), &mut state.overlap_prior);
+            prepend_banner(
+                history,
+                on_event,
+                &final_reply,
+                banners.join("\n\n"),
+                &mut state.overlap_prior,
+            );
         }
     }
     visible_stream::polish_final_assistant(
@@ -871,7 +903,13 @@ fn run_judge(
             state.judge_done = true;
             state.completion_failed = true;
             let banner = crate::judge::unmet_banner(&unmet, state.judge_rounds);
-            prepend_banner(history, on_event, last_assistant, banner, &mut state.overlap_prior);
+            prepend_banner(
+                history,
+                on_event,
+                last_assistant,
+                banner,
+                &mut state.overlap_prior,
+            );
             None
         }
         crate::judge::Verdict::Unmet(unmet) => {
@@ -1136,6 +1174,7 @@ fn note_check(
     cmd: &crate::edit_verify::VerifyCommand,
     out: &crate::tools::ToolOutput,
 ) {
+    crate::route::telemetry::note_check(!out.failed);
     ran.push(crate::post_check::Ran::new(
         "run_terminal_command",
         &serde_json::json!({ "command": cmd.command }).to_string(),

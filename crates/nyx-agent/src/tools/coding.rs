@@ -1,9 +1,11 @@
-//! Lean coding tool profile for local models (Order 27 / local-first item 8).
+//! Coding tool profile for local models (Order 27 / local-first item 8).
 //!
-//! A local coding turn (project-bound Chat, or a Task / Repair Brief) sends only the
-//! code tools below and a lean fixed prompt. Frontier and Hangout chat-only
-//! turns are unchanged. `repo_map` is allowlisted so it appears once that
-//! tool is registered; until then schemas simply omit it.
+//! A local coding turn (project-bound Chat, or a Task / Repair Brief) starts
+//! with the code tools in [`STARTING_SET`] and can load every other tool its
+//! session permits through `tool_search` and `load_tool_schema`. Where tools
+//! can't be loaded (deferred tools off, helpers, a scoped hybrid step) the
+//! fixed [`CODING_TOOLS`] list applies. Frontier and Hangout chat-only turns
+//! are unchanged.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -36,7 +38,167 @@ impl Drop for ForceGuard {
     }
 }
 
-/// Code tools a local coding turn offers, in stable-prefix order.
+/// Code tools a local coding turn starts with, most needed first. The
+/// model's budget decides how many are shown; the rest wait to be loaded.
+pub const STARTING_SET: &[&str] = &[
+    "read_file",
+    "search_replace",
+    "run_terminal_command",
+    "grep",
+    "write",
+    "todo_write",
+    "multi_edit",
+    "repo_map",
+    "code_explore",
+    "get_command_or_subagent_output",
+    "list_dir",
+    "apply_patch",
+    "glob",
+    "lsp",
+];
+
+/// How many of [`STARTING_SET`] come before tools the ask itself names.
+pub const STARTING_CORE: usize = 5;
+
+/// Whether a local coding turn in `session` on `model` reaches every tool
+/// the session permits. False keeps the fixed list: nothing held back could
+/// be loaded there, or the step was scoped on purpose.
+pub(crate) fn opens(session: &str, model: &str) -> bool {
+    !session.is_empty()
+        && !crate::route::local_scale::helper_turn("", session)
+        && model.trim() != crate::route::local::FLEET_GPU_ROUTE_ID
+        && super::registry::settings(&crate::perm::config_dir()).enabled
+        && !crate::route::hybrid::active_step_for_session(session)
+            .is_some_and(|step| !step.allowed_tools.is_empty())
+}
+
+/// Tools a coding turn goes without while it must stay on this computer or
+/// the network is down.
+const NETWORK_TOOLS: &[&str] = &[
+    "web_search",
+    "web_fetch",
+    "models_check",
+    "image_edit",
+    "video_generate",
+    "video_edit",
+    "video_extend",
+    "mods_search",
+    "mods_detail",
+    "mods_prepare_install",
+];
+
+fn needs_network(name: &str) -> bool {
+    NETWORK_TOOLS.contains(&name) || name == super::registry::IMAGE_GENERATE
+}
+
+/// The tools one coding turn withholds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Withheld {
+    network: bool,
+    /// Pictures can't be drawn here, so drawing one would go online.
+    no_drawing: bool,
+    /// The connector tools that still answer with the network down.
+    local_mcp: Option<Vec<String>>,
+}
+
+impl Withheld {
+    pub(crate) fn of(session: &str) -> Self {
+        let offline = offline();
+        let network = offline || stays_here(session);
+        Self {
+            network,
+            no_drawing: network && !crate::route::local_image::can_draw_here(),
+            local_mcp: offline.then(crate::mcp::local_tool_names),
+        }
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        self.network
+    }
+
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        if self.network && NETWORK_TOOLS.contains(&name) {
+            return true;
+        }
+        if self.no_drawing && name == super::registry::IMAGE_GENERATE {
+            return true;
+        }
+        self.local_mcp.as_ref().is_some_and(|local| {
+            (name == "search_tool" || name == "use_tool" || name.contains("__"))
+                && !super::set::mcp_reachable_offline(name, local)
+        })
+    }
+
+    pub(crate) fn drop_from(&self, tools: &mut Vec<serde_json::Value>) {
+        if self.any() {
+            tools.retain(|t| !t["name"].as_str().is_some_and(|n| self.holds(n)));
+        }
+    }
+}
+
+/// Offline only, Local only, Always Local, Keep Local or an 18+ voice.
+fn stays_here(session: &str) -> bool {
+    use crate::route::route_mode::{self, RouteMode, TurnOverride};
+    let dir = crate::perm::app_config_dir();
+    nyx_core::offline::enabled()
+        || crate::code_panel::call_code_local_only(session, "")
+        || crate::code_panel::app_wide_local_only(&dir)
+        || route_mode::load(&dir) == RouteMode::AlwaysLocal
+        || route_mode::last_steer(session).override_kind == Some(TurnOverride::KeepLocal)
+        || crate::route::local_live::must_stay_here(session)
+}
+
+/// Why a coding turn that must stay on this computer refuses `name`.
+pub(crate) fn refusal(session: &str, name: &str) -> Option<String> {
+    let network = needs_network(name);
+    let connector = name == "search_tool" || name == "use_tool" || name.contains("__");
+    if !(network || (connector && offline())) {
+        return None;
+    }
+    let root = session.split('/').next().unwrap_or(session);
+    if !crate::local_harness::disclosure::open_coding(root) {
+        return None;
+    }
+    Withheld::of(root).holds(name).then(|| {
+        format!("`{name}` needs the network, and this turn stays on this computer. Continue without it.")
+    })
+}
+
+/// Drop the index lines of tools `session`'s coding turn withholds.
+pub(crate) fn drop_withheld_lines(session: &str, lines: &mut Vec<String>) {
+    if !crate::local_harness::disclosure::open_coding(session) {
+        return;
+    }
+    let withheld = Withheld::of(session);
+    if withheld.any() {
+        lines.retain(|l| !withheld.holds(l.split(" — ").next().unwrap_or("").trim()));
+    }
+}
+
+/// The connector tools an ask in a coding turn wants shown up front.
+pub(crate) fn connector_tools(ask: &str, readonly: bool) -> Vec<String> {
+    let services = crate::mcp::connected_service_names();
+    if services.is_empty()
+        || !(asks_notion_board(ask) || crate::route::is_connector_ask(ask, &services))
+    {
+        return Vec::new();
+    }
+    let intent = crate::route::read_intent(
+        ask,
+        &crate::route::IntentCtx {
+            connected_services: &services,
+            board_connector: None,
+        },
+    );
+    let conn = intent
+        .named_connector()
+        .or_else(|| asks_notion_board(ask).then_some("notion"));
+    conn.map(|c| crate::mcp::matching_tool_names(c, readonly))
+        .unwrap_or_default()
+}
+
+/// Code tools a local coding turn offers where tools can't be loaded, in
+/// stable-prefix order.
 ///
 /// Canvas item 8: read, grep, glob, edit, shell, tests, repo_map.
 /// `list_dir` stays with the read/find set; `get_command_or_subagent_output`
