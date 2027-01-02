@@ -699,7 +699,10 @@ impl Sidecar {
             unified: slots.is_some_and(|s| s.kv_unified == Some(true)),
             in_flight: self.in_flight.clone(),
             sees_pictures: self.sees_pictures(),
-            drafting: self.drafting(),
+            drafting: self
+                .launch
+                .as_ref()
+                .is_some_and(super::local_spec::drafts_unchecked),
             routed: self.routed,
             model_name,
         }
@@ -3748,7 +3751,10 @@ pub(crate) const DROPPING_DRAFT: &str = "the on-device model is restarting witho
 /// `side` drafts and chats now use tools, so it must restart without its
 /// drafter before it answers.
 fn must_drop_draft(side: &Sidecar) -> bool {
-    side.drafting() && super::local_spec::tools_in_use()
+    side.launch
+        .as_ref()
+        .is_some_and(super::local_spec::drafts_unchecked)
+        && super::local_spec::tools_in_use()
 }
 
 /// A reply is running on a server that drafts.
@@ -3758,7 +3764,8 @@ pub(super) fn drafting_a_reply() -> bool {
             .lock()
             .expect("sidecar global")
             .as_ref()
-            .is_some_and(Sidecar::drafting)
+            .and_then(|s| s.launch.as_ref())
+            .is_some_and(super::local_spec::drafts_unchecked)
 }
 
 enum PromotedPlan {
@@ -4952,10 +4959,16 @@ pub fn wait_for_vision(
                     .iter()
                     .any(|p| super::local_swap::catalog_for(p).is_some_and(|m| m.id == *id))
             };
+            let added = || {
+                super::local_swap::catalog_for(&s.model).is_none()
+                    && !held.contains(&s.model)
+                    && autoconfig::projector_args(&s.binary, &s.model).is_ok()
+            };
             !s.sees_pictures()
-                && autoconfig::vision_view(&s.binary, &on_disk(config_dir))
+                && (autoconfig::vision_view(&s.binary, &on_disk(config_dir))
                     .iter()
                     .any(free)
+                    || added())
         })
     };
     if !needed {
@@ -5149,7 +5162,13 @@ fn swap_plan_for(
                         .any(|p| super::local_swap::catalog_for(p).is_some_and(|m| m.id == *id))
                 })
                 .collect();
-            let Some(p) = super::local_swap::vision_plan(&vnow, &seeing) else {
+            let added = |a: &Path| {
+                !held.iter().any(|h| h == a)
+                    && binary
+                        .as_deref()
+                        .is_some_and(|b| autoconfig::projector_args(b, a).is_ok())
+            };
+            let Some(p) = super::local_swap::vision_plan_added(&vnow, &seeing, &added) else {
                 break;
             };
             // With nothing running, the start walks down by itself.
@@ -5861,7 +5880,7 @@ pub struct Endpoint {
     pub in_flight: Arc<AtomicUsize>,
     /// [`Sidecar::sees_pictures`].
     pub sees_pictures: bool,
-    /// [`Sidecar::drafting`].
+    /// [`Sidecar::drafting`] with a pair that hasn't passed the tool check.
     pub drafting: bool,
     /// True when launched in router mode (`--models-preset`).
     pub routed: bool,
