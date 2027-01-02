@@ -1,0 +1,1 @@
+- Memory reflection and routine decisions now work when the on-device model answers them: it gets the real instructions and reply format, long reflections start right away and fit its window, and an unrelated reply falls back to the built-in rules.

@@ -1381,3 +1381,43 @@ fn reflection_after_a_wipe_reads_only_later_turns() {
     assert!(prompt.contains("put the code sample above"), "{prompt}");
     assert_eq!(rows(), ["Prefers code samples before explanations."]);
 }
+
+#[test]
+fn a_reply_with_none_of_the_expected_keys_is_refused_and_the_rules_still_run() {
+    let dir = crate::harness::test_dir("dr-label-only");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let info = seed_chat(
+        "chat-coffee",
+        &[("I prefer black coffee", "Noted, black coffee it is.")],
+    );
+    let reflect = |reply: &str| {
+        reflect_session(
+            &dir,
+            &info,
+            ReflectTrigger::TurnIdle,
+            &ScriptedClient::new(reply),
+            "grok-4.7",
+            &CancelToken::new(),
+            T0,
+        )
+    };
+
+    let err = reflect(r#"{"label":"routine","score":0.9}"#).unwrap_err();
+
+    assert_eq!(
+        err,
+        "dialogue_reflect reply had none of the expected fields"
+    );
+    assert!(read_recent_outcomes(&dir, 5).is_empty());
+    let facts: Vec<String> = crate::temporal_memory::saved_facts(&dir, "", T0 + 1)
+        .unwrap()
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    assert_eq!(facts, ["Prefers black coffee."]);
+    // One expected key is enough, even when it is null.
+    assert!(matches!(
+        reflect(r#"{"desired_output_met":null}"#),
+        Ok(DialogueReflectOutcome::Completed(_))
+    ));
+}
