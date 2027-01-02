@@ -1528,7 +1528,7 @@ fn validate_completion(
             EvidenceKind::Other => true,
         }
     };
-    let ordered = evidence.project && single_use;
+    let ordered = evidence.project;
     let pick = if ordered {
         let pick = code_evidence::pick(evidence, required, matches_kind);
         let seq = pick.map(|i| evidence.records[i].seq);

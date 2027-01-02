@@ -171,6 +171,17 @@ pub(super) fn pick(
         Some(wrote) if evidence.batch.tests_left > 1 => wrote,
         _ => evidence.latest_write_seq,
     };
+    let free = |r: &EvidenceRecord| r.ok && r.consumed_by.is_none();
+    if required == EvidenceKind::Other {
+        // The next unused work after the step closed before it.
+        let last = evidence.batch.last;
+        let records = || evidence.records.iter().enumerate();
+        return records()
+            .find(|(_, r)| free(r) && r.seq > last)
+            .or_else(|| records().find(|(_, r)| free(r)))
+            .or_else(|| records().find(|(_, r)| usable(r)))
+            .map(|(i, _)| i);
+    }
     evidence.records.iter().position(|r| {
         r.ok && r.consumed_by.is_none()
             && r.kind == required
@@ -185,6 +196,7 @@ pub(super) fn pick(
 #[derive(Debug, Default)]
 pub(super) struct Batch {
     wrote: Option<u64>,
+    last: u64,
     tests_left: usize,
 }
 
@@ -202,11 +214,15 @@ impl Batch {
             .count();
         Self {
             wrote: None,
+            last: 0,
             tests_left,
         }
     }
 
     pub(super) fn closed(&mut self, required: EvidenceKind, seq: Option<u64>) {
+        if let Some(seq) = seq {
+            self.last = seq;
+        }
         match required {
             EvidenceKind::CreateWrite if seq.is_some() => self.wrote = seq,
             EvidenceKind::TestBuild => self.tests_left = self.tests_left.saturating_sub(1),
