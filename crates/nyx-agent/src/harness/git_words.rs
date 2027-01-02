@@ -19,6 +19,10 @@
 //! `watch`, `ssh`, `alias`), text that holds
 //! git fed to such a program (`echo … | sh`, a here-document) or written to
 //! a file (`> x.sh`, `ln -s /usr/bin/git g`), and a command it can't read.
+//! Some text is data all the same ([`data`]): a lone `*` in quoted `echo`,
+//! `printf` or `sed` text, a quoted here-document `cat` writes to a file
+//! when nothing else in the command can run it, an inline script that
+//! starts no process, and the output of `git rev-parse`.
 //!
 //! [`git_may_push`] then says a git command can't push only when its verb is
 //! one of git's own built-in commands that can't push, it has no alias and
@@ -100,6 +104,8 @@ struct Word {
     arith: Vec<String>,
     /// Names it sets as it expands: `${NAME:=…}`, `${NAME=…}`.
     assigns: Vec<String>,
+    /// The body of a here-document with a quoted end line.
+    doc: bool,
 }
 
 enum Tok {
@@ -411,6 +417,7 @@ impl Lexer {
                 Word {
                     text: body,
                     quoted: true,
+                    doc: true,
                     ..Word::default()
                 }
             };
@@ -983,7 +990,22 @@ pub fn read_shell(command: &str) -> ShellRead {
     read_shell_as(command, cfg!(windows))
 }
 
+/// `command` as [`command_may_push`]'s caller reads its other parts: on
+/// sh, without the text here-documents only write to files.
+pub(super) fn without_data(command: &str) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
+    data::without_data_bodies(command)
+}
+
 fn read_shell_as(command: &str, ps: bool) -> ShellRead {
+    let stripped = if ps {
+        None
+    } else {
+        data::without_data_bodies(command)
+    };
+    let command = stripped.as_deref().unwrap_or(command);
     // The shell uses words out of text order (a loop, a function, `sh -c`'s
     // `$0`), so the text the command holds is gathered over all of it
     // first, and each part is then read with all of it in view.
@@ -1443,20 +1465,80 @@ impl Reader {
         // Text a command reads on its stdin is text the command holds,
         // whatever reads it: `done <<< git` feeds a loop's body, `exec
         // 3<<< git` the commands after it.
+        let data_doc = writes_doc(&cmd);
+        let script = self.script(&cmd, ctx);
         for (w, text) in &cmd.reads {
-            if *text {
-                self.note(w);
+            if *text && script.is_none() {
+                if data_doc {
+                    self.note_data(w);
+                } else {
+                    self.note(w);
+                }
             }
         }
         if cmd.writes.iter().any(|w| self.git_file_target(w)) {
             self.hide(GIT_FILE);
         }
         let feeds: Vec<String> = words.iter().flat_map(|w| w.feeds.clone()).collect();
+        if let Some((run, found)) = script {
+            self.out.runs.push(run.clone());
+            for words in found.git {
+                self.out.runs.push(Run {
+                    env: run.env.clone(),
+                    words,
+                    nested: true,
+                    more_args: false,
+                });
+                self.git_ran = true;
+                self.wrote |= !cmd.writes.is_empty();
+            }
+            if names_git(&found.rest, self.ps) {
+                self.git_text = true;
+            }
+            self.wrote |= !cmd.writes.is_empty();
+            return;
+        }
         self.simple(&cmd, 0, ctx, false);
         // `>(…)` reads what the command writes.
         for feed in feeds {
             self.fed_list(&feed, &inner);
         }
+    }
+
+    /// `cmd` as an inline script read as data, when it is one.
+    fn script(&self, cmd: &Cmd, ctx: &Ctx) -> Option<(Run, super::py_script::Inert)> {
+        let (head, args) = cmd.words.split_first()?;
+        if ctx.more_args || !cmd.words.iter().all(|w| w.feeds.is_empty()) {
+            return None;
+        }
+        let prog = program_name(leaf_of(&head.text));
+        let found = data::inline_script(&prog, cmd, args)?;
+        let git_files = args.iter().any(|w| git_file(&w.text, false))
+            || cmd.reads.iter().any(|(w, _)| git_file(&w.text, false));
+        let installed = !head.text.contains(['/', '\\'])
+            || head.text.starts_with("/usr/bin/")
+            || head.text.starts_with("/usr/local/bin/")
+            || head.text.starts_with("/bin/");
+        let writes = found.writes || !cmd.writes.is_empty();
+        if !installed || git_files || (writes && names_git(&found.rest, self.ps)) {
+            return None;
+        }
+        let run = Run {
+            env: ctx.env.clone(),
+            words: cmd.words.iter().map(|w| w.text.clone()).collect(),
+            nested: ctx.nested,
+            more_args: false,
+        };
+        let pushes = found.git.iter().any(|words| {
+            git_may_push(
+                &Run {
+                    words: words.clone(),
+                    ..run.clone()
+                },
+                &self.out.sets,
+            )
+        });
+        (!pushes).then_some((run, found))
     }
 
     /// A list that reads the output of the command before it.
@@ -1734,13 +1816,23 @@ impl Reader {
         let writes = !cmd.writes.is_empty() || FILE_WRITERS.contains(&prog) || !targets.is_empty();
         let piped = cmd.pipe_in || ctx.more_args;
         self.setters(prog, args);
+        let prints = matches!(prog, "echo" | "printf" | "sed" | "write-output");
+        let data_doc = writes_doc(cmd);
         if writes
-            && (args.iter().any(|w| self.could_be_git(w))
-                || cmd
-                    .reads
-                    .iter()
-                    .any(|(w, text)| *text && self.could_be_git(w))
-                || (prog == "tee" && piped && self.git_text))
+            && (args.iter().any(|w| {
+                if prints {
+                    self.data_could_be_git(w)
+                } else {
+                    self.could_be_git(w)
+                }
+            }) || cmd.reads.iter().any(|(w, text)| {
+                *text
+                    && if data_doc {
+                        self.data_could_be_git(w)
+                    } else {
+                        self.could_be_git(w)
+                    }
+            }) || (prog == "tee" && piped && self.git_text))
         {
             self.hide(WRITTEN);
         }
@@ -1765,13 +1857,51 @@ impl Reader {
             self.built = true;
         }
         for w in args {
-            self.note(w);
-        }
-        for (w, text) in &cmd.reads {
-            if *text {
+            if prints {
+                self.note_data(w);
+            } else {
                 self.note(w);
             }
         }
+        for (w, text) in &cmd.reads {
+            if *text {
+                if data_doc {
+                    self.note_data(w);
+                } else {
+                    self.note(w);
+                }
+            }
+        }
+    }
+
+    fn note_data(&mut self, w: &Word) {
+        if self.data_could_be_git(w) {
+            self.git_text = true;
+        }
+        if git_file(&w.text, false) {
+            self.git_path = true;
+        }
+    }
+
+    /// [`Reader::could_be_git`] for text a program prints or edits: a lone
+    /// `*` in quotes is a character, and `git rev-parse` gives a hash, a
+    /// ref or a path.
+    fn data_could_be_git(&self, w: &Word) -> bool {
+        let fixed = !w.subs.is_empty()
+            && w.vars.is_empty()
+            && !w.ops
+            && w.feeds.is_empty()
+            && w.text.matches(HIDDEN).count() == w.subs.len()
+            && w.subs.iter().all(|s| data::rev_parse_output(s))
+            && !self.ifs;
+        if !fixed && w.text.contains(HIDDEN) && !self.exempt(w) && self.may_expand_to_git(w) {
+            return true;
+        }
+        let stars = !(w.quoted && !w.glob);
+        if scan_git_with(&w.text, self.ps, 0, stars) {
+            return true;
+        }
+        w.glob && glob_may_be_git(leaf_of(&w.text))
     }
 
     /// The variables a data program sets that no `NAME=value` word shows:
@@ -2090,7 +2220,34 @@ fn text_may_run_git(text: &str, ps: bool) -> bool {
     scan_git(text, ps, 0)
 }
 
+/// `cat` writing one quoted here-document to a file.
+fn writes_doc(cmd: &Cmd) -> bool {
+    matches!(cmd.words.as_slice(), [w] if w.text == "cat")
+        && matches!(cmd.reads.as_slice(), [(w, true)] if w.doc)
+        && !cmd.writes.is_empty()
+        && !cmd.pipe_in
+}
+
+/// `text` names git outright, as written or with quotes and escapes read.
+fn names_git(text: &str, ps: bool) -> bool {
+    let bare = |t: &str| -> String {
+        t.chars()
+            .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+            .collect()
+    };
+    [text.to_string(), decode_escapes(text, true)]
+        .iter()
+        .any(|form| {
+            holds_git(form) || holds_git(&bare(form)) || (ps && holds_git(&form.replace('`', "")))
+        })
+}
+
 fn scan_git(text: &str, ps: bool, depth: u8) -> bool {
+    scan_git_with(text, ps, depth, true)
+}
+
+/// [`scan_git`]; without `stars`, a glob of stars alone names nothing.
+fn scan_git_with(text: &str, ps: bool, depth: u8, stars: bool) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
@@ -2115,12 +2272,14 @@ fn scan_git(text: &str, ps: bool, depth: u8) -> bool {
         toks.iter().any(|tok| match tok {
             Tok::Word(w) | Tok::Writes(w) | Tok::Reads(w, _) => {
                 word_may_name_git(&w.text)
-                    || (w.glob && glob_may_be_git(leaf_of(&w.text)))
+                    || (w.glob
+                        && (stars || !w.text.chars().all(|c| c == '*' || c == '/'))
+                        && glob_may_be_git(leaf_of(&w.text)))
                     || w.subs
                         .iter()
                         .chain(&w.feeds)
-                        .any(|s| scan_git(s, ps, depth + 1))
-                    || (w.quoted && w.text != *form && scan_git(&w.text, ps, depth + 1))
+                        .any(|s| scan_git_with(s, ps, depth + 1, stars))
+                    || (w.quoted && w.text != *form && scan_git_with(&w.text, ps, depth + 1, stars))
             }
             _ => false,
         })
@@ -3760,7 +3919,13 @@ fn command_may_push_as(command: &str, ps: bool) -> bool {
 /// doc). `sets` are the variables the command sets before it
 /// ([`ShellRead::sets`]). `false` when `run` isn't git.
 pub fn git_may_push(run: &Run, sets: &[String]) -> bool {
-    may_push(run, sets, &git_compiled_in)
+    may_push(run, sets, &|verb| {
+        if verb == "lfs" {
+            git_runs_own(verb)
+        } else {
+            git_compiled_in(verb)
+        }
+    })
 }
 
 fn may_push(run: &Run, sets: &[String], compiled_in: &dyn Fn(&str) -> bool) -> bool {
@@ -3787,11 +3952,20 @@ fn may_push(run: &Run, sets: &[String], compiled_in: &dyn Fn(&str) -> bool) -> b
         // `xargs git`: the verb comes when it runs.
         return run.more_args;
     };
+    let args = call.args;
+    let unread = run.more_args || args.iter().any(|a| a.contains(HIDDEN));
+    match verb {
+        // Installed git-lfs runs before any alias of that name.
+        "lfs" => return unread || call.dashed || !data::lfs_reads(args) || !compiled_in(verb),
+        "maintenance" => {
+            return unread || !data::maintenance_help(args) || !compiled_in(verb);
+        }
+        _ => {}
+    }
     let known = CANT_PUSH.contains(&verb) || (CANT_PUSH_NEWER.contains(&verb) && compiled_in(verb));
     if !known {
         return true;
     }
-    let args = call.args;
     if args.iter().any(|a| {
         let lower = a.to_ascii_lowercase();
         lower.starts_with("ext::") || lower.starts_with("fd::")
@@ -3803,10 +3977,27 @@ fn may_push(run: &Run, sets: &[String], compiled_in: &dyn Fn(&str) -> bool) -> b
     match verb {
         "config" => hidden || config_writes(args),
         "rebase" => hidden || has_option(args, &["-x", "--exec"]),
-        "bisect" => hidden || first_word(args) == Some("run"),
+        "bisect" => {
+            hidden
+                || (first_word(args) == Some("run")
+                    && data::bisect_may_push(run, args, sets, compiled_in))
+        }
         "grep" => hidden || has_option(args, &["-O", "--open-files-in-pager"]),
         _ => match TRANSPORT.iter().find(|(name, _)| *name == verb) {
             Some((_, opts)) => {
+                let hidden = if matches!(verb, "clone" | "init" | "fetch" | "pull" | "ls-remote") {
+                    run.more_args
+                        || args.iter().enumerate().any(|(k, a)| {
+                            a.contains(HIDDEN)
+                                && (!data::path_with_expansion(a)
+                                    // The word after an option may be its value.
+                                    || (k > 0
+                                        && args[k - 1].starts_with('-')
+                                        && args[k - 1] != "--"))
+                        })
+                } else {
+                    hidden
+                };
                 hidden
                     || args.iter().any(|a| a.contains("::"))
                     || has_option(args, opts)
@@ -4098,6 +4289,13 @@ pub fn git_runs_own(verb: &str) -> bool {
     list_cmds("main,others").is_some_and(|list| list.iter().any(|c| c == verb))
 }
 
+#[path = "git_data.rs"]
+mod data;
+
 #[cfg(test)]
 #[path = "git_words_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "git_data_tests.rs"]
+mod data_tests;
