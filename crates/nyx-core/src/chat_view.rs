@@ -2444,7 +2444,7 @@ mod tests {
         ] {
             assert!(
                 is_prompt_paraphrase(echo, ask, &[sys_ctx]),
-                "echo missed on: {ask:?}"
+                "paraphrase missed on: {ask:?}"
             );
         }
         assert!(is_prompt_paraphrase(
