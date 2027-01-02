@@ -346,6 +346,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Generation UUIDs for a peer's two sync logs (`amr/sync-meta` and the item
 /// log). Optional for backwards compatibility with legacy peers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -524,6 +528,17 @@ pub struct AmrDelta {
     pub collections: Vec<CollectionSyncRecord>,
     #[serde(default)]
     pub cursor_expired: bool,
+    /// True on the first page of a `cursor_expired` snapshot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub snapshot_start: bool,
+    /// True when every page of this `cursor_expired` snapshot so far listed
+    /// all of the sender's live skills. Receivers reconcile skills only then.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub snapshot_covers_skills: bool,
+    /// Sum of the sender's category resume generations. Growth tells the
+    /// peer to replay both logs so newly enabled categories fill in.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resume_generation: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_docs: Vec<MemoryDocSyncRecord>,
 }
