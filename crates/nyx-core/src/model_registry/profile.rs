@@ -194,7 +194,14 @@ impl RuntimeSettings {
         let menu = p.metadata.efforts.clone().unwrap_or_default();
         let effort_map = EFFORT_LADDER
             .iter()
-            .map(|e| (e.to_string(), clamp_effort(e, &menu)))
+            .map(|e| {
+                let to = if super::grok5::is_grok5(&p.model) {
+                    super::grok5::clamp(e, &menu)
+                } else {
+                    clamp_effort(e, &menu)
+                };
+                (e.to_string(), to)
+            })
             .collect();
         let tools_off = p.metadata.tool_calling == Some(false) || p.probe.tool_call == Some(false);
         let tool_adapter = if !p.usable && tools_off {

@@ -10,6 +10,7 @@ pub mod discover;
 pub mod entitlement;
 pub mod free_budget;
 pub mod free_roster;
+pub mod grok5;
 pub mod health;
 pub mod probation;
 pub mod probe;

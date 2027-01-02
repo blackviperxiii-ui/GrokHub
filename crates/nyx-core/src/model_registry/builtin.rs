@@ -20,6 +20,8 @@ use serde::Deserialize;
 use super::record::{model_id_stem, CapabilityScores, DataPolicy, ModelCard, Prices};
 
 const BUNDLED: &str = include_str!("../../data/model_profiles.toml");
+/// The Grok 5 beta row, kept apart from the file the weekly updater rewrites.
+const BUNDLED_GROK5: &str = include_str!("../../data/model_profiles_grok5.toml");
 pub const SCHEMA: u32 = 1;
 /// The user's override file, under `{config}/models/`.
 pub const OVERRIDE_FILE: &str = "profile_overrides.toml";
@@ -160,10 +162,14 @@ fn parse_doc(text: &str) -> Result<Doc, String> {
 fn bundled_doc() -> &'static Doc {
     static DOC: OnceLock<Doc> = OnceLock::new();
     DOC.get_or_init(|| {
-        toml::from_str::<Doc>(BUNDLED)
-            .ok()
-            .filter(|doc| doc.schema == SCHEMA)
-            .unwrap_or_default()
+        let mut doc = parse_doc(BUNDLED).unwrap_or_default();
+        for row in parse(BUNDLED_GROK5).unwrap_or_default() {
+            // A row the main file carries itself stands.
+            if !doc.model.iter().any(|p| p.key == row.key) {
+                doc.model.push(row);
+            }
+        }
+        doc
     })
 }
 
@@ -424,6 +430,9 @@ fn find_in<'a>(rows: &'a [Profile], id: &str) -> Option<&'a Profile> {
         if hit.is_some() {
             return hit;
         }
+    }
+    if super::grok5::is_grok5(id) {
+        return rows.iter().find(|p| p.key == super::grok5::ID);
     }
     if let Some(fam) = openai_family_key(id) {
         return rows.iter().find(|p| p.key.eq_ignore_ascii_case(&fam));
@@ -871,7 +880,12 @@ mod tests {
                 "{}: caps and roles required",
                 p.key
             );
-            assert!(p.intelligence.is_some(), "{}: intelligence required", p.key);
+            // No Artificial Analysis index is published for the Grok 5 beta.
+            if p.key == super::super::grok5::ID {
+                assert_eq!(p.intelligence, None, "{}", p.key);
+            } else {
+                assert!(p.intelligence.is_some(), "{}: intelligence required", p.key);
+            }
             assert!(
                 p.best_for.as_ref().is_some_and(|v| !v.is_empty()),
                 "{}: best_for required",

@@ -94,7 +94,7 @@ pub fn fold_health(config_dir: &Path) -> (Vec<RegistryEvent>, bool) {
         return (Vec::new(), false);
     }
     let mut reg = load_registry(config_dir);
-    let (events, signal) = reg.fold(&obs);
+    let (events, signal) = nyx_core::model_registry::grok5::fold(&mut reg, &obs);
     let _ = save_registry(config_dir, &reg);
     for ev in &events {
         let _ = append_span(config_dir, &event_span(ev));
@@ -251,7 +251,8 @@ pub fn run_refresh(job: &RefreshJob<'_>) -> RefreshDone {
     if job.credential != Credential::None {
         reg.entitlement.credential = job.credential;
     }
-    let (mut events, signal) = reg.fold(&take_observations(dir));
+    let (mut events, signal) =
+        nyx_core::model_registry::grok5::fold(&mut reg, &take_observations(dir));
     events.extend(reg.apply_refresh(&listings, &job.named, job.now_ms));
     for ev in &events {
         let _ = append_span(dir, &event_span(ev));
