@@ -1,0 +1,1 @@
+- Routing: a replay suite now measures how often the router switches models, falls back online and picks an under-powered local model.

@@ -299,6 +299,10 @@ fn unix_secs() -> u64 {
 }
 
 pub(crate) fn unix_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = replay::clock() {
+        return ms;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1993,6 +1997,10 @@ pub fn start(paths: &SidecarPaths) -> Result<Sidecar, String> {
 
 /// [`start`] on exactly the engine in `paths`.
 pub(super) fn start_engine(paths: &SidecarPaths) -> Result<Sidecar, String> {
+    #[cfg(test)]
+    if let Some(started) = replay::start(paths, false) {
+        return started;
+    }
     let mut planned = autoconfig::launch_for(&paths.binary, &paths.model)?;
     // The one-shot defaults never load a drafter: before the hardware read
     // is done, read it here and plan again.
@@ -2021,6 +2029,10 @@ pub fn start_vision(paths: &SidecarPaths) -> Result<Sidecar, String> {
 }
 
 fn start_vision_engine(paths: &SidecarPaths) -> Result<Sidecar, String> {
+    #[cfg(test)]
+    if let Some(started) = replay::start(paths, true) {
+        return started;
+    }
     if autoconfig::profile().is_none() {
         crate::device::read_now();
     }
@@ -3592,6 +3604,17 @@ fn secs_since_use_for(running: Option<&Sidecar>) -> u64 {
 pub fn secs_since_use() -> u64 {
     let slot = global_slot().lock().ok();
     secs_since_use_for(slot.as_deref().and_then(Option::as_ref))
+}
+
+/// Seconds since the model was last asked or answered, leaving out the
+/// keep-warm tick.
+pub(super) fn secs_since_request() -> u64 {
+    let slot = global_slot().lock().ok();
+    let side = slot
+        .as_deref()
+        .and_then(Option::as_ref)
+        .map_or(0, |s| s.last_used_secs.load(Ordering::SeqCst));
+    unix_secs().saturating_sub(side.max(LAST_DONE_SECS.load(Ordering::SeqCst)))
 }
 
 fn global_slot() -> &'static Mutex<Option<Sidecar>> {
@@ -5491,7 +5514,7 @@ pub fn tick_scale(config_dir: &Path) {
     // the background, so the next chat doesn't run on the gaming model.
     let after_game = side.stand_in == Some(super::local_swap::StandIn::Gaming)
         && !scale.gaming
-        && local_gov::level() == nyx_core::local_governor::Level::Normal
+        && local_gov::level() >= nyx_core::local_governor::Level::Normal
         && game_settled(unix_ms(), LAST_GAME_MS.load(Ordering::SeqCst));
     let pending = if after_game {
         find_model(config_dir).map(|home| (home, None, super::local_scale::Need::Normal, None))
@@ -6033,6 +6056,10 @@ pub(crate) fn try_hybrid_background(
 /// starting, the governor paused it, or the slot is busy: this never waits
 /// and never loads.
 pub(super) fn idle_endpoint() -> Option<(String, String, PathBuf)> {
+    #[cfg(test)]
+    if replay::clock().is_some() {
+        return None;
+    }
     if in_flight() > 0 || STARTING.load(Ordering::SeqCst) || local_gov::paused() {
         return None;
     }
@@ -6306,6 +6333,10 @@ pub fn unload_for_contention(why: &str) -> ContendedStop {
 
 /// A planned server is up: bring back its chat cache (see `local_kv`).
 fn after_kv_load(side: &Sidecar) {
+    #[cfg(test)]
+    if replay::clock().is_some() {
+        return;
+    }
     if let Some(launch) = side.launch.clone() {
         super::local_kv::after_load(super::local_kv::Server {
             base_url: side.base_url(),
@@ -6759,3 +6790,110 @@ mod pin_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "local_sidecar_gpu_tests.rs"]
 mod gpu_tests;
+
+/// Tests only: a scripted clock, launch and runtime for the route replay
+/// suite. While one is armed, every start goes through the real selection
+/// and loads a stand-in server.
+#[cfg(test)]
+pub(crate) mod replay {
+    use super::*;
+    use crate::route::local::LocalRuntime;
+
+    /// The launch for a model file, with its projector when asked.
+    pub(crate) type Launch = Arc<dyn Fn(&Path, bool) -> Result<LaunchArgs, String> + Send + Sync>;
+    /// The runtime for an admitted request.
+    pub(crate) type Make = Arc<dyn Fn(Busy) -> Arc<dyn LocalRuntime> + Send + Sync>;
+
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    static STARTS: AtomicU64 = AtomicU64::new(0);
+    static HOOKS: Mutex<Option<(Launch, Make)>> = Mutex::new(None);
+
+    pub(crate) struct Armed;
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            reset();
+            *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            CLOCK.store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn arm(now_ms: u64, launch: Launch, make: Make) -> Armed {
+        CLOCK.store(now_ms, Ordering::SeqCst);
+        *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = Some((launch, make));
+        reset();
+        Armed
+    }
+
+    pub(crate) fn clock() -> Option<u64> {
+        Some(CLOCK.load(Ordering::SeqCst)).filter(|&ms| ms > 0)
+    }
+
+    pub(crate) fn advance(ms: u64) {
+        CLOCK.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    pub(crate) fn runtime() -> Option<Make> {
+        let hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.as_ref().map(|(_, make)| make.clone())
+    }
+
+    pub(super) fn start(paths: &SidecarPaths, vision: bool) -> Option<Result<Sidecar, String>> {
+        let launch = HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(launch, _)| launch.clone())?;
+        Some(launch(&paths.model, vision).map(|args| {
+            let idle = super::super::local_perf::current_defaults().idle_unload_secs;
+            let mut side = tests::idle_child_sidecar(idle, unix_secs());
+            side.token = format!("replay-{}", STARTS.fetch_add(1, Ordering::SeqCst));
+            side.binary = paths.binary.clone();
+            side.model = paths.model.clone();
+            super::super::local::set_ctx_cap(u64::from(args.ctx));
+            side.launch = Some(args);
+            side
+        }))
+    }
+
+    /// Wait for a background load a tick started.
+    pub(crate) fn settle() {
+        let until = Instant::now() + Duration::from_secs(20);
+        while WARMING.load(Ordering::SeqCst) || STARTING.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "background load never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Stop the server and forget everything earlier turns left behind.
+    pub(crate) fn reset() {
+        settle();
+        stop_global();
+        clear_holder();
+        clear_paths_cache();
+        for at in [
+            &LAST_DONE_SECS,
+            &LAST_NEEDED_SECS,
+            &LAST_REPLY_DONE_MS,
+            &LAST_SWAP_SECS,
+            &LAST_GAME_MS,
+            &LAST_PREWARM_LOOK,
+            &CUT_AT_MS,
+        ] {
+            at.store(0, Ordering::SeqCst);
+        }
+        STOP_PENDING.store(false, Ordering::SeqCst);
+        set_last_error(None);
+        *WARM_KIND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *WARM_NEED.lock().unwrap_or_else(|e| e.into_inner()) =
+            super::super::local_scale::Need::Normal;
+        clear_pending_step_up_for_test();
+        *LAST_LOCAL_USE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *PICK_REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_TASK_KIND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_IDLE_UNLOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *VISION_HOLDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *SWAP_BACK_PICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}

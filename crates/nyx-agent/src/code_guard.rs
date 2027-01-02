@@ -2,10 +2,12 @@
 //!
 //! The shell registers one for a project chat, so the agent's own
 //! `git push` goes through the project chat push guard. A guard sees each tool
-//! call after the gate and can refuse it or let it run. It never loosens a
-//! refusal.
+//! call after the gate and can refuse it or let it run. It loosens one
+//! refusal only: a push the guard approves needs no ask in the person's
+//! message.
 //! Helpers (`parent/child` session ids) use their parent chat's guard.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -132,6 +134,73 @@ pub fn is_set(session: &str) -> bool {
     !session.is_empty() && find(session).is_some()
 }
 
+type Later = Vec<Box<dyn FnOnce()>>;
+
+thread_local! {
+    /// What a guard wants done once the call it is judging may run.
+    static LATER: RefCell<Option<Later>> = const { RefCell::new(None) };
+}
+
+/// Does `act` once the call the guard is judging may run, and never when
+/// the gate refuses it. Outside [`apply`] it is done now.
+pub fn when_allowed(act: impl FnOnce() + 'static) {
+    let now = LATER.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(later) => {
+            later.push(Box::new(act));
+            None
+        }
+        None => Some(act),
+    });
+    if let Some(act) = now {
+        act();
+    }
+}
+
+/// Whether `why` only says the person did not ask to ship, and nothing in
+/// the command but its plain `git push` calls needs that ask.
+fn only_pushes(why: &str, name: &str, arguments: &str) -> bool {
+    use crate::harness::{decide, GateOutcome, HardClass, Step};
+    if !matches!(name, "run_terminal_command" | "monitor")
+        || !crate::harness::is_missing_consent(why)
+        || !why.starts_with(&format!("hard-class {}:", HardClass::Ship.as_str()))
+    {
+        return false;
+    }
+    let Ok(mut args) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return false;
+    };
+    let Some(command) = args.get("command").and_then(|c| c.as_str()) else {
+        return false;
+    };
+    let Some(segments) = crate::perm::analyze(command).segments else {
+        return false;
+    };
+    let is_push =
+        |words: &[String]| matches!(words, [git, push, ..] if git == "git" && push == "push");
+    if !segments.iter().any(|seg| is_push(&seg.words)) {
+        return false;
+    }
+    let rest: Vec<&str> = segments
+        .iter()
+        .map(|seg| {
+            if is_push(&seg.words) {
+                "git status"
+            } else {
+                seg.command.as_str()
+            }
+        })
+        .collect();
+    args["command"] = rest.join(" ; ").into();
+    let rest = args.to_string();
+    !matches!(
+        decide(Step::Tool {
+            name,
+            arguments: &rest
+        }),
+        GateOutcome::Refuse { .. }
+    )
+}
+
 /// The gate's `base`, after the session's guard.
 pub fn apply(
     session: &str,
@@ -144,13 +213,25 @@ pub fn apply(
     let Some(guard) = find(session) else {
         return base;
     };
-    let Some(said) = guard(name, arguments, workspace) else {
+    let outer = LATER.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    let said = guard(name, arguments, workspace);
+    let later = LATER
+        .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), outer))
+        .unwrap_or_default();
+    let Some(said) = said else {
         return base;
     };
-    match (said, base) {
-        (Decision::Refuse(why), _) | (_, Decision::Refuse(why)) => Decision::Refuse(why),
-        (Decision::Run, Decision::Run) => Decision::Run,
+    let decided = match (said, base) {
+        (Decision::Refuse(why), _) => Decision::Refuse(why),
+        (Decision::Run, Decision::Refuse(why)) if only_pushes(&why, name, arguments) => {
+            Decision::Run
+        }
+        (Decision::Run, base) => base,
+    };
+    if decided == Decision::Run {
+        later.into_iter().for_each(|act| act());
     }
+    decided
 }
 
 #[cfg(test)]

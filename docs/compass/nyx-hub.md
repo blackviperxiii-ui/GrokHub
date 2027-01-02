@@ -24,9 +24,9 @@
 - Persisting the live frame (`disk_omits_frame`), or an old `hub-state.json` failing to load and getting quarantined (`old_hub_state_with_phone_rows_still_loads`).
 - Binding before `--version` / `--help` return (`standalone_hub_version_and_help_must_not_bind` slices `crates/nyx-hub/src/main.rs` at `nyx_hub::run(`) or printing the pair code (`standalone_hub_rotates_expired_and_does_not_print_the_code` slices `lib.rs` at `pub fn run(`).
 ## What depends on it
-- Computer-to-computer pairing, E2EE `/sync`, the Devices page, `packaging/systemd/nyx-hub.service`, and `scripts/install.sh` (enables that unit).
+- Computer-to-computer pairing, E2EE `/sync`, the Devices page, `packaging/systemd/nyx-hub.service`, and `scripts/install.sh` (disables that unit, because it blocks the app's own hub).
 ## Non-obvious
-- `serve` defaults to `127.0.0.1` so a fresh install never triggers a Windows Firewall prompt; opt-in LAN mode (`allowLanListeners` in Settings) allows `0.0.0.0`, with pairing (15 min codes, burned after 10 wrong guesses) as the gate.
+- `serve` defaults to `127.0.0.1` so a fresh install never triggers a Windows Firewall prompt; opt-in LAN mode (`allowLanListeners` in Settings) allows `0.0.0.0`, with pairing (15 min codes, burned after 10 wrong guesses) as the gate. Turning that on moves running share and companion listeners to the network on the same port and keeps their codes.
 - Standalone `main.rs` finds state via `GROKHUB_CONFIG`, then `HOME/.config/GrokHub`, then the cwd; it does not use `%APPDATA%` like `config_dir()` in `crates/nyx-core/src/paths.rs`.
 - `HUB_KIND` (`grokhub-hub-v1`) is what `--doctor` and paired computers probe; changing it is a protocol break.
 - Plaintext `/v1/snapshot` is retired (`410 Gone` for authenticated callers; `401`/`403` preserved). Startup migration strips any legacy `snapshot` field from `hub-state.json` and app-managed backup/temp copies without importing it.

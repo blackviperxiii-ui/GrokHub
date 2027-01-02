@@ -423,3 +423,130 @@ fn micro_tasks_use_the_pooled_side_model_and_fall_back() {
     assert!(pool::fits("short"));
     assert!(!pool::fits(&"x".repeat(20_000)));
 }
+
+/// The real chat system prompt, as a chat turn sends it.
+fn real_system() -> InputItem {
+    let ws = crate::harness::test_dir("harness-fit");
+    msg(
+        "system",
+        &crate::system_prompt_parts(
+            &nyx_core::cabin_rules::cabin_static_rules(false),
+            &nyx_core::personality::nyx().prompt_block(),
+            &ws,
+        ),
+    )
+}
+
+fn tool<'a>(req: &'a ResponsesRequest, name: &str) -> &'a Value {
+    req.tools
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap_or_else(|| panic!("{name} missing from {:?}", names(&req.tools)))
+}
+
+fn args(t: &Value) -> Vec<&str> {
+    let mut args: Vec<&str> = t["parameters"]["properties"]
+        .as_object()
+        .map(|p| p.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    args.sort_unstable();
+    args
+}
+
+fn fits(req: &ResponsesRequest, n_ctx: u64) -> bool {
+    use crate::route::local_fit::{reply_reserve, request_tokens};
+    request_tokens(req) + reply_reserve(n_ctx) <= n_ctx
+}
+
+#[test]
+fn a_trimmed_chat_keeps_the_tools_each_turn_needs_with_their_arguments() {
+    for n_ctx in [8_192, 16_384] {
+        let rt = device(n_ctx);
+        let _on = ForceOn::with(Some(rt.clone()));
+        let _tier = ForceTier::set(Tier::T1);
+        let id = format!("harness-trimmed-{n_ctx}");
+        let mut input = vec![real_system()];
+        let mut turn = |ask: &str| {
+            if input.len() > 1 {
+                input.push(msg("assistant", "Done."));
+            }
+            input.push(msg("user", ask));
+            crate::tools::registry::begin_turn(&id);
+            let sent = serve(&rt, &request(&id, input.clone(), chat_tools()));
+            assert!(fits(&sent, n_ctx), "{n_ctx}: {ask}");
+            (sent, input.clone())
+        };
+        // Three other tools come first, then the chat outgrows the window.
+        turn("what do you remember about me");
+        for i in 0..40 {
+            turn(&format!("question {i} {}", "filler ".repeat(200)));
+        }
+
+        let (sent, _) = turn("remind me in 30 minutes");
+        assert!(
+            format!("{:?}", sent.input[0]).contains(crate::route::local_fit::TRIMMED_NOTE),
+            "{n_ctx}: history was trimmed"
+        );
+        let kept = args(tool(&sent, "follow_up"));
+        for arg in ["action", "text", "in_minutes"] {
+            assert!(kept.contains(&arg), "{n_ctx} {arg}: {kept:?}");
+        }
+        let (sent, _) = turn("take a screenshot");
+        assert_eq!(args(tool(&sent, "look_at_screen")), ["monitor"]);
+        let (sent, _) = turn("what's new in my pulse");
+        assert!(args(tool(&sent, "pulse_read")).contains(&"query"));
+        let (sent, _) = turn("recall what you know about my dog");
+        assert!(args(tool(&sent, "recall_memory")).contains(&"query"));
+
+        // A tool the model loads by name is in the next step.
+        let (sent, mut input) = turn("and what about tomorrow");
+        assert!(!names(&sent.tools).contains(&"diagnose"));
+        let loaded = crate::tools::registry::run_load_tool_schema(&json!({"name": "diagnose"}));
+        assert!(!loaded.failed, "{}", loaded.text);
+        input.push(InputItem::FunctionCall {
+            call_id: "load-1".into(),
+            name: "load_tool_schema".into(),
+            arguments: r#"{"name":"diagnose"}"#.into(),
+        });
+        input.push(InputItem::FunctionCallOutput {
+            call_id: "load-1".into(),
+            output: loaded.text,
+        });
+        let next = serve(&rt, &request(&id, input, chat_tools()));
+        assert!(fits(&next, n_ctx));
+        tool(&next, "diagnose");
+    }
+}
+
+#[test]
+fn print_lab_on_an_8k_window_keeps_the_slicer_for_a_slice_ask() {
+    let rt = device(8_192);
+    let _on = ForceOn::with(Some(rt.clone()));
+    let _tier = ForceTier::set(Tier::T0);
+    let id = "shell-printlab-harness-fit";
+    crate::tools::registry::begin_turn(id);
+    crate::tools::registry::ensure_pinned_tools(id);
+    let state = r#"{"printer":{"status":"idle","filament":"PLA"},"history":["repair","inspect"]}"#;
+    let ask = format!(
+        "slice the bracket model\n\n{}\n{}{}",
+        nyx_core::ATTACHED_CONTEXT_HEADER,
+        nyx_core::at_context::PRINT_LAB_LEAD,
+        crate::fence_print_lab_context(state)
+    );
+    assert_eq!(
+        nyx_core::at_context::without_print_lab(&ask),
+        "slice the bracket model"
+    );
+    let sent = serve(
+        &rt,
+        &request(id, vec![real_system(), msg("user", &ask)], chat_tools()),
+    );
+    assert!(fits(&sent, 8_192));
+    let slice = tool(&sent, "print3d_slice");
+    let kept = args(slice);
+    for arg in ["model", "process", "filaments"] {
+        assert!(kept.contains(&arg), "{arg}: {kept:?}");
+    }
+    let desc = slice["description"].as_str().unwrap();
+    assert!(desc.contains("Slice Print Lab models"), "{desc}");
+}

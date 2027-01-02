@@ -85,6 +85,14 @@ pub fn help_text(binary: &Path) -> Arc<str> {
     text
 }
 
+/// Tests only: `binary --help` answers `text` without running it.
+#[cfg(test)]
+pub(crate) fn seed_help_for_test(binary: &Path, text: &str) {
+    if let (Some(k), Ok(mut c)) = (binary_stamp(binary), help_cache().lock()) {
+        c.insert(k, text.into());
+    }
+}
+
 /// The options `binary` accepts (see [`parse_options`]).
 pub fn engine_options(binary: &Path) -> BTreeSet<String> {
     parse_options(&help_text(binary))

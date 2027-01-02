@@ -29,7 +29,7 @@
 
 ## Non-obvious
 - `RepairedMesh` keeps its fields private and seals the SHA-256 of the repaired STL; any post-repair edit fails `verify_intact`. `cad_compile` compiles once and returns the error. `HostCadDrivers` never refines, and its template serves only bracket prompts. `ensure_openscad` and `ensure_uvtools` download the pinned build on first use through `Tool::install_on_first_use` in `crates/nyx-core/src/tool_engine.rs`. Mac builds keep their `.app` layout.
-- `cad_gen3d` is listed only when ComfyUI's `/object_info` has a model's nodes, and `build123d` only when the worker reports it. `hunyuan3d-2.1` is blocked unless `allow_restricted_models` is true and `region_code` is outside EU, UK, and KR.
+- `cad_gen3d` is listed only when ComfyUI's `/object_info` has a model's nodes, and `build123d` only when the worker reports it. The offline evals in `crates/nyx-agent/src/eval/ab.rs` hide both with `HideHostBackends`, so their golden report is the same on every computer. `hunyuan3d-2.1` is blocked unless `allow_restricted_models` is true and `region_code` is outside EU, UK, and KR.
 
 ## See also
 - [print3d-pipeline](print3d-pipeline.md), [blender](blender.md), [creality](creality.md), [nyx-agent](nyx-agent.md)

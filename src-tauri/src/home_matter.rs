@@ -1,7 +1,8 @@
 //! Matter home: LAN scan summary, multi-admin commission, and chat MatterOps host.
 //!
-//! No required setup. The host registers at startup; the sidecar downloads on
-//! first use. Pairing codes are normalized before commission.
+//! No required setup. The host registers at startup; the sidecar starts on
+//! first use. Setup stays hidden while no controller can run. Pairing codes
+//! are normalized before commission.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,8 @@ use serde_json::Value;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HomeMatterView {
+    /// Whether a Matter controller can run here; the panel hides otherwise.
+    pub available: bool,
     /// Distinct compressed fabric ids seen on `_matter._tcp`.
     pub fabrics: Vec<String>,
     /// Count of `_matterc._udp` commissionable ads.
@@ -43,6 +46,7 @@ pub struct HomeMatterView {
 impl Default for HomeMatterView {
     fn default() -> Self {
         Self {
+            available: false,
             fabrics: Vec::new(),
             commissionable: 0,
             border_routers: Vec::new(),
@@ -136,28 +140,41 @@ impl MatterOps for LiveMatter {
     }
 }
 
+fn source_tree() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
 fn launch_for(config_dir: &Path) -> Result<Launch, String> {
+    launch_from(
+        config_dir,
+        matter_sidecar::manifest_for_host().as_ref(),
+        &source_tree(),
+    )
+}
+
+/// Whether a controller can start. The shell has no downloader, so a pinned
+/// manifest alone is not enough.
+fn controller_available(config_dir: &Path) -> bool {
+    launch_for(config_dir).is_ok()
+}
+
+fn launch_from(
+    config_dir: &Path,
+    manifest: Option<&matter_sidecar::Manifest>,
+    repo: &Path,
+) -> Result<Launch, String> {
     // Prefer a sealed install; otherwise the in-repo TypeScript sidecar under Node.
-    if let Some(manifest) = matter_sidecar::manifest_for_host() {
-        let dir = install_dir(config_dir);
-        if matter::already_sealed(config_dir, &manifest) {
-            let entry = if cfg!(windows) {
-                dir.join("matter-controller.cmd")
-            } else {
-                dir.join("matter-controller")
-            };
-            return Ok(Launch {
-                program: entry,
-                args: Vec::new(),
-                env: vec![("MATTER_PARENT_STORAGE".into(), "1".into())],
-                dir: Some(dir),
-            });
-        }
+    if let Some(entry) = manifest.and_then(|m| matter::ensure::installed_entry(config_dir, m)) {
+        return Ok(Launch {
+            program: entry,
+            args: Vec::new(),
+            env: vec![("MATTER_PARENT_STORAGE".into(), "1".into())],
+            dir: Some(install_dir(config_dir)),
+        });
     }
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    let main = repo.join("sidecars/matter-controller/src/main.ts");
-    if main.is_file() {
-        let mut launch = Launch::virtual_node(&repo);
+    let sidecar = repo.join("sidecars/matter-controller");
+    if sidecar.join("src/main.ts").is_file() && sidecar.join("node_modules").is_dir() {
+        let mut launch = Launch::virtual_node(repo);
         launch
             .env
             .push(("MATTER_PARENT_STORAGE".into(), "1".into()));
@@ -165,7 +182,7 @@ fn launch_for(config_dir: &Path) -> Result<Launch, String> {
         launch.env.retain(|(k, _)| k != "MATTER_VIRTUAL");
         Ok(launch)
     } else {
-        Err("The Matter controller is not installed yet. Try again in a moment.".into())
+        Err("The Matter controller isn't available on this PC.".into())
     }
 }
 
@@ -191,6 +208,7 @@ pub fn view_from_scan(scan: &LanScan) -> HomeMatterView {
         })
         .collect();
     HomeMatterView {
+        available: false,
         fabrics,
         commissionable: scan.commissionable.len(),
         border_routers,
@@ -199,27 +217,28 @@ pub fn view_from_scan(scan: &LanScan) -> HomeMatterView {
     }
 }
 
-/// Scan using the shell config dir. Triggers a background ensure when Matter
-/// or Thread was seen and a sealed install is not present yet.
+/// Scan using the shell config dir. Skips the scan when no controller can run.
 pub fn scan_view_in(config_dir: &Path) -> HomeMatterView {
-    match home_lan::scan(home_lan::DEFAULT_SCAN_WINDOW) {
-        Ok(scan) => {
-            if matter::lan_needs_sidecar(&scan) {
-                if let Some(manifest) = matter_sidecar::manifest_for_host() {
-                    if !matter::already_sealed(config_dir, &manifest) {
-                        // Download is kicked by ensure triggers elsewhere; the
-                        // panel still shows what the browse found.
-                        let _ = (&scan, config_dir);
-                    }
-                }
-            }
-            view_from_scan(&scan)
-        }
+    scan_view_with(controller_available(config_dir), || {
+        home_lan::scan(home_lan::DEFAULT_SCAN_WINDOW)
+    })
+}
+
+fn scan_view_with(
+    available: bool,
+    scan: impl FnOnce() -> Result<LanScan, String>,
+) -> HomeMatterView {
+    if !available {
+        return HomeMatterView::default();
+    }
+    let view = match scan() {
+        Ok(scan) => view_from_scan(&scan),
         Err(e) => HomeMatterView {
             note: format!("Couldn't check your home network: {e}"),
             ..HomeMatterView::default()
         },
-    }
+    };
+    HomeMatterView { available, ..view }
 }
 
 /// Normalize a pairing code and commission onto Nyx Agent's fabric.
@@ -281,6 +300,8 @@ pub struct BridgeDeviceChoice {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MatterBridgeView {
+    /// Whether a Matter controller can run here; the panel hides otherwise.
+    pub available: bool,
     pub enabled: bool,
     pub running: bool,
     pub certification_notice: String,
@@ -391,6 +412,7 @@ pub fn bridge_view_from_parts(
     };
 
     MatterBridgeView {
+        available: false,
         enabled: settings.enabled,
         running: status.running,
         certification_notice: BRIDGE_CERTIFICATION_STATUS.into(),
@@ -411,7 +433,10 @@ pub fn bridge_view(config_dir: &Path) -> MatterBridgeView {
         .ok()
         .and_then(|g| g.as_ref().map(|(_, st)| st.clone()))
         .unwrap_or_default();
-    bridge_view_from_parts(&settings, &devices, &status, String::new())
+    MatterBridgeView {
+        available: controller_available(config_dir),
+        ..bridge_view_from_parts(&settings, &devices, &status, String::new())
+    }
 }
 
 /// Turn the Matter bridge on/off or update which devices are exposed.
@@ -476,7 +501,10 @@ pub fn set_bridge(
         }
     }
 
-    Ok(bridge_view_from_parts(&settings, &devices, &status, note))
+    Ok(MatterBridgeView {
+        available: controller_available(config_dir),
+        ..bridge_view_from_parts(&settings, &devices, &status, note)
+    })
 }
 
 #[cfg(test)]
@@ -589,5 +617,42 @@ mod tests {
         assert!(v.qr_svg.contains("<svg"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_is_hidden_until_a_controller_can_run() {
+        let root =
+            std::env::temp_dir().join(format!("grokhub-matter-avail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (config, repo) = (root.join("config"), root.join("repo"));
+        std::fs::create_dir_all(&config).unwrap();
+        let mut manifest = matter_sidecar::manifest_for_key("linux-x86_64").unwrap();
+        manifest.asset.size = 1;
+        manifest.asset.sha256 = format!("{:064}", 1);
+        let can_run = || launch_from(&config, Some(&manifest), &repo).is_ok();
+
+        // Placeholder manifest and no source tree.
+        let view = scan_view_with(can_run(), || panic!("no scan without a controller"));
+        assert!(!view.available);
+        assert_eq!(view.note, "");
+
+        // A source tree without its dependencies can't run either.
+        let sidecar = repo.join("sidecars").join("matter-controller");
+        std::fs::create_dir_all(sidecar.join("src")).unwrap();
+        std::fs::write(sidecar.join("src").join("main.ts"), "").unwrap();
+        assert!(!can_run());
+        std::fs::create_dir_all(sidecar.join("node_modules")).unwrap();
+        let view = scan_view_with(can_run(), || Ok(LanScan::default()));
+        assert!(view.available);
+        assert_eq!(view.default_path, "primary");
+
+        // A sealed install works without the source tree.
+        std::fs::remove_dir_all(&repo).unwrap();
+        let dir = install_dir(&config);
+        matter_sidecar::seal_install(&dir, &manifest.asset.sha256, &manifest.version).unwrap();
+        std::fs::write(dir.join("matter-controller"), "").unwrap();
+        let launch = launch_from(&config, Some(&manifest), &repo).unwrap();
+        assert_eq!(launch.program, dir.join("matter-controller"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

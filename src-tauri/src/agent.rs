@@ -3043,7 +3043,8 @@ mod tests {
                 .any(|e| matches!(e, UiEvent::DraftDropped)),
             "expected DraftDropped before the blocked note: {events:?}"
         );
-        let blocked = "Not done: \"the asked change is made\", \"result checked\", a check after the change to note.txt are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
+        // The harness binds a coding chat, where a task is held to code checks.
+        let blocked = "Not done: \"it builds\", \"tests pass\", a check after the change to note.txt are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
         assert!(
             events
                 .iter()
@@ -4473,7 +4474,7 @@ mod tests {
         assert!(!desk_ran("type hello from off"));
     }
 
-    /// A send and a raw disk write typed on the desktop: nothing can back
+    /// A send and a boot write typed on the desktop: nothing can back
     /// them up, so each runs only when the person asked for it. No card opens.
     #[test]
     fn a_risky_desktop_step_runs_in_always_only_when_asked_and_with_no_card() {
@@ -4485,9 +4486,9 @@ mod tests {
                 "hard-class send: Send cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
             ),
             (
-                "desk-disk",
-                "Partition /dev/sdb as gpt",
-                "parted /dev/sdb mklabel gpt",
+                "desk-boot",
+                "Install the bootloader on /dev/sdb",
+                "grub-install /dev/sdb",
                 "hard-class irreversible_os: Irreversible OS cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
             ),
         ] {
