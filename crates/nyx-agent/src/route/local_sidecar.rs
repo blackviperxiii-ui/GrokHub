@@ -3606,6 +3606,17 @@ pub fn secs_since_use() -> u64 {
     secs_since_use_for(slot.as_deref().and_then(Option::as_ref))
 }
 
+/// Seconds since the model was last asked or answered, leaving out the
+/// keep-warm tick.
+pub(super) fn secs_since_request() -> u64 {
+    let slot = global_slot().lock().ok();
+    let side = slot
+        .as_deref()
+        .and_then(Option::as_ref)
+        .map_or(0, |s| s.last_used_secs.load(Ordering::SeqCst));
+    unix_secs().saturating_sub(side.max(LAST_DONE_SECS.load(Ordering::SeqCst)))
+}
+
 fn global_slot() -> &'static Mutex<Option<Sidecar>> {
     GLOBAL.get_or_init(|| Mutex::new(None))
 }
@@ -5503,7 +5514,7 @@ pub fn tick_scale(config_dir: &Path) {
     // the background, so the next chat doesn't run on the gaming model.
     let after_game = side.stand_in == Some(super::local_swap::StandIn::Gaming)
         && !scale.gaming
-        && local_gov::level() == nyx_core::local_governor::Level::Normal
+        && local_gov::level() >= nyx_core::local_governor::Level::Normal
         && game_settled(unix_ms(), LAST_GAME_MS.load(Ordering::SeqCst));
     let pending = if after_game {
         find_model(config_dir).map(|home| (home, None, super::local_scale::Need::Normal, None))

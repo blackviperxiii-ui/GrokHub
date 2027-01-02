@@ -97,6 +97,11 @@ pub fn available() -> bool {
     host().is_some()
 }
 
+/// True when a host is set and at least one device is paired.
+pub(crate) fn has_devices() -> bool {
+    available() && !listed_devices().is_empty()
+}
+
 fn host() -> Option<Arc<dyn MatterOps>> {
     #[cfg(test)]
     {
@@ -234,6 +239,9 @@ pub fn run(name: &str, args: &Value, device_raw: &str) -> ToolOutput {
         Ok(h) => h,
         Err(e) => return e,
     };
+    if name == home_assistant::LIST_DEVICES {
+        return ToolOutput::ok(format_devices(&device_lines(args)));
+    }
     let device_id = device_raw.trim();
     let ep = match parse_endpoint(device_id) {
         Ok(ep) => ep,
@@ -241,7 +249,6 @@ pub fn run(name: &str, args: &Value, device_raw: &str) -> ToolOutput {
     };
 
     match name {
-        home_assistant::LIST_DEVICES => list_devices(args),
         home_assistant::GET_STATE => read_state(&host, device_id, &ep),
         home_assistant::SET_POWER => set_power(&host, device_id, &ep, args),
         home_assistant::SET_LEVEL => set_level(&host, device_id, &ep, args),
@@ -266,16 +273,23 @@ fn parse_endpoint(device_id: &str) -> Result<MatterEndpoint, String> {
     MatterEndpoint::parse(id)
 }
 
-fn list_devices(args: &Value) -> ToolOutput {
-    let room = args
-        .get("room")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let kind_filter = args
-        .get("kind")
-        .and_then(Value::as_str)
-        .map(|k| k.to_ascii_lowercase());
+/// One line per paired device matching the `room` and `kind` filters (or
+/// their `home_list_entities` names, `area` and `domain`).
+pub(crate) fn device_lines(args: &Value) -> Vec<String> {
+    if !available() {
+        return Vec::new();
+    }
+    let filter = |keys: [&str; 2]| {
+        keys.iter()
+            .map(|k| super::str_field(args, k).to_ascii_lowercase())
+            .find(|s| !s.is_empty())
+    };
+    let room = filter(["room", "area"]);
+    let kind_filter = filter(["kind", "domain"]).map(|k| match k.as_str() {
+        "climate" => "thermostat".to_string(),
+        "alarm_control_panel" => "alarm".to_string(),
+        _ => k,
+    });
     let mut lines = Vec::new();
     for (id, kind, name) in listed_devices() {
         if let Some(k) = kind_filter.as_deref() {
@@ -295,16 +309,23 @@ fn list_devices(args: &Value) -> ToolOutput {
                 continue;
             }
         }
-        let _ = room; // Matter registry has no rooms yet.
+        // The registry has no rooms, so match the name as Home Assistant does.
+        if let Some(needle) = room.as_deref() {
+            if !format!("{name} {id}").to_ascii_lowercase().contains(needle) {
+                continue;
+            }
+        }
         lines.push(format!("- {id} [{name}]"));
     }
-    let n = lines.len();
-    let body = if lines.is_empty() {
+    lines
+}
+
+pub(crate) fn format_devices(lines: &[String]) -> String {
+    if lines.is_empty() {
         "0 devices".into()
     } else {
-        format!("{n} devices:\n{}", lines.join("\n"))
-    };
-    ToolOutput::ok(body)
+        format!("{} devices:\n{}", lines.len(), lines.join("\n"))
+    }
 }
 
 fn read_state(host: &Arc<dyn MatterOps>, device_id: &str, ep: &MatterEndpoint) -> ToolOutput {
