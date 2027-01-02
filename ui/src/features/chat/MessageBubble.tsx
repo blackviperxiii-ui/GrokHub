@@ -8,7 +8,7 @@ import { displayText } from "../../md";
 import { splitSources } from "../../replySources";
 import { SourceChips } from "../../SourceChips";
 import { Loading } from "../loading/Loading";
-import "./MessageBubble.css";
+import { LongReplyToggle } from "./LongReply";
 
 const MessageActionBar = lazy(() =>
   import("./EmojiPicker").then((m) => ({ default: m.MessageActionBar })),
@@ -248,19 +248,7 @@ export const AssistantBubble = memo(function AssistantBubble({
             </div>
           )}
           {split ? shown && <Markdown text={shown} /> : <Markdown text={shown} streaming={streaming} />}
-          {long && (
-            <div className="msg-long">
-              {!expanded && <span>This reply is long, so only the start is shown.</span>}
-              <button
-                type="button"
-                className="quiet"
-                aria-expanded={expanded}
-                onClick={() => setExpanded((was) => !was)}
-              >
-                {expanded ? "Show less" : "Show full reply"}
-              </button>
-            </div>
-          )}
+          {long && <LongReplyToggle expanded={expanded} onToggle={() => setExpanded((was) => !was)} />}
           {split && <SourceChips sources={split.sources} />}
           {onMenu && <MoreButton onMenu={onMenu} />}
         </div>
