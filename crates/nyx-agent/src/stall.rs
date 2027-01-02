@@ -373,8 +373,9 @@ pub struct StallTracker {
     /// What successful calls brought back since the last compaction, hashed.
     seen_work: HashSet<u64>,
     seen_compactions: u32,
-    /// A call of this round did new work.
-    round_worked: bool,
+    /// This round's successful calls, hashed, and whether it waited.
+    round_work: Vec<u64>,
+    round_waited: bool,
     ladder_rung: u8,
     pending_hint: Option<String>,
     last_cause: String,
@@ -455,7 +456,7 @@ impl StallTracker {
         output: &ToolOutput,
     ) -> Option<RecoveryStep> {
         if did == Did::Waited {
-            self.round_worked = true;
+            self.round_waited = true;
         }
         if did == Did::Waited || (tool == TASK_READ && still_running(args, &output.text)) {
             return None;
@@ -464,10 +465,10 @@ impl StallTracker {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             hash(output).hash(&mut h);
             match did {
-                Did::Looked => self.round_worked |= self.seen_work.insert(h.finish()),
+                Did::Looked => self.round_work.push(h.finish()),
                 Did::Worked | Did::Changed => {
                     (tool.trim(), args.trim()).hash(&mut h);
-                    self.round_worked |= self.seen_work.insert(h.finish());
+                    self.round_work.push(h.finish());
                 }
                 Did::Nothing | Did::Waited => {}
             }
@@ -599,7 +600,11 @@ impl StallTracker {
             self.seen_compactions = compactions;
             self.seen_work.clear();
         }
-        if std::mem::take(&mut self.round_worked) {
+        let mut worked = std::mem::take(&mut self.round_waited);
+        for work in self.round_work.drain(..) {
+            worked |= self.seen_work.insert(work);
+        }
+        if worked {
             self.rounds_without_todo_progress = 0;
             if completed_todos <= self.last_todo_completed {
                 self.last_todo_completed = completed_todos;
