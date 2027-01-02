@@ -3,6 +3,7 @@ import { boundsMm } from "./loadMesh";
 import type { Vec3 } from "./plateApi";
 import { moved, type PlateItem } from "./plateState";
 import type { PlacedModel } from "./sliceApi";
+import { bedMatrixFromStreamed, type Streamed3mfPlacement } from "./stream3mfPlacement";
 import { bedMatrix, placeModel, type ModelPose } from "./ViewportScene";
 import type { BuildVolume } from "./volume";
 
@@ -132,14 +133,26 @@ export function beside(pose: ModelPose, box: Footprint, others: Footprint[], vol
 }
 
 /** What the slicer needs to put each model where the plate shows it. */
-export function layoutOf(items: PlateItem[], objects: ReadonlyMap<string, THREE.Object3D>, volume: BuildVolume): PlacedModel[] | null {
+export function layoutOf(
+  items: PlateItem[],
+  objects: ReadonlyMap<string, THREE.Object3D>,
+  volume: BuildVolume,
+  streamed?: ReadonlyMap<string, Streamed3mfPlacement>,
+): PlacedModel[] | null {
   const layout: PlacedModel[] = [];
   for (const item of items) {
     const object = objects.get(item.model);
-    if (!object) return null;
+    let matrix: number[] | null = null;
+    if (object) {
+      matrix = bedMatrix(object, item.pose, volume);
+    } else {
+      const placement = streamed?.get(item.model);
+      if (placement) matrix = bedMatrixFromStreamed(placement, item.pose, volume);
+    }
+    if (!matrix) return null;
     layout.push({
       model: item.model,
-      matrix: bedMatrix(object, item.pose, volume),
+      matrix,
       ...(item.filament === null ? {} : { filament: item.filament }),
     });
   }
