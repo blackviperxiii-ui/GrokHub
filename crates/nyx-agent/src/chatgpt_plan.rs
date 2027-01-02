@@ -35,6 +35,8 @@ pub const DEST: &str = "api.openai.com";
 const HOST_FILE: &str = "chatgpt-plan.json";
 const REFRESH_SKEW_MS: u64 = 60_000;
 const WHO: &str = "ChatGPT sign-in";
+/// How long a reply may go quiet: reasoning models think for minutes.
+const STREAM_IDLE: Duration = Duration::from_secs(300);
 
 static REFRESH: Mutex<()> = Mutex::new(());
 
@@ -442,7 +444,8 @@ pub fn stream_model(
     let mut body =
         plan_responses_body(slug, draft, req.hosted_search).map_err(ClientError::Protocol)?;
     let raw = serde_json::to_string(&body).map_err(|e| ClientError::Protocol(e.to_string()))?;
-    let mut resp = post_stream(RESPONSES_URL, &token, &raw);
+    let opts = stream_opts(req.call_timeout);
+    let mut resp = post_stream(opts, RESPONSES_URL, &token, &raw, cancel);
     // Reasoning sealed by an account signed in here before this one.
     let unread =
         matches!(&resp, Err(e) if e.to_string().to_ascii_lowercase().contains("encrypted"));
@@ -451,7 +454,7 @@ pub fn stream_model(
             .as_object_mut()
             .is_some_and(crate::route::providers::drop_sealed_reasoning)
     {
-        resp = post_stream(RESPONSES_URL, &token, &body.to_string());
+        resp = post_stream(opts, RESPONSES_URL, &token, &body.to_string(), cancel);
     }
     let resp = resp?;
     fold_sse(resp, slug, cancel, sink)
@@ -528,21 +531,53 @@ fn post_form(config_dir: &Path, url: &str, body: &str) -> Result<Value, String> 
     read_answer(call.send_string(body))
 }
 
-fn post_stream(url: &str, token: &str, body: &str) -> Result<Box<dyn Read + Send>, ClientError> {
+/// A reply may run as long as it keeps sending; only a silence this long
+/// ends it. `limit` is the caller's own cap on the whole call.
+fn stream_opts(limit: Option<Duration>) -> http::Opts {
+    http::Opts {
+        connect: Duration::from_secs(20),
+        read: Some(STREAM_IDLE),
+        overall: limit,
+        redirects: 0,
+        public_only: true,
+        ..Default::default()
+    }
+}
+
+fn post_stream(
+    opts: http::Opts,
+    url: &str,
+    token: &str,
+    body: &str,
+    cancel: &CancelToken,
+) -> Result<Box<dyn Read + Send>, ClientError> {
     #[cfg(test)]
     if let Some(hit) = fake_stream(url, body) {
         return hit;
     }
-    let call = agent()
+    post_stream_with(opts, url, token, body, cancel)
+}
+
+/// Stop hangs up the socket even while the model thinks in silence, both
+/// before the answer starts and while its body is read.
+fn post_stream_with(
+    opts: http::Opts,
+    url: &str,
+    token: &str,
+    body: &str,
+    cancel: &CancelToken,
+) -> Result<Box<dyn Read + Send>, ClientError> {
+    let call = http::agent(opts)
         .post(url)
         .header("content-type", "application/json")
         .header("authorization", &format!("Bearer {token}"))
         .header("accept", "text/event-stream")
         .header("user-agent", crate::USER_AGENT);
-    match call.send_string(body) {
-        Ok(resp) => Ok(resp.into_reader()),
+    http::with_stop(&cancel.stop_switch(), || match call.send_string(body) {
+        Ok(resp) => Ok(resp.into_reader() as Box<dyn Read + Send>),
+        Err(_) if cancel.is_cancelled() => Err(ClientError::Cancelled),
         Err(err) => Err(stream_error(&err)),
-    }
+    })
 }
 
 fn read_answer(answer: Result<http::Response, http::Error>) -> Result<Value, String> {
@@ -630,11 +665,18 @@ fn fold_sse(
     let mut pending = Vec::new();
     loop {
         if cancel.is_cancelled() {
+            if parser.is_complete() {
+                break;
+            }
             return Err(ClientError::Cancelled);
         }
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            // The reply is whole; waiting on for the close changes nothing.
+            Err(_) if parser.is_complete() => break,
+            Err(_) if cancel.is_cancelled() => return Err(ClientError::Cancelled),
+            Err(e) => return Err(ClientError::Transport(e.to_string())),
+        };
         if n == 0 {
             break;
         }
@@ -674,23 +716,52 @@ fn apply_sse(
                 .extend(item.filter(|i| i.reasoning_of("reasoning").is_some()));
         }
         SseEvent::FunctionCall(call) => out.calls.push(call),
-        SseEvent::Completed { usage: got, .. } => out.usage = got,
         // Not the server's words, and `raw` is megabytes of an unfinished frame.
         SseEvent::Error(message) if message == crate::sse::FRAME_TOO_LARGE => {
             return Err(ClientError::Protocol(message));
         }
         SseEvent::Error(message) => {
-            return Err(map_stream_client_error(&format!("{message}\n{raw}")));
+            return Err(stream_error_code(raw)
+                .and_then(|code| known_plan_error(&code))
+                .unwrap_or_else(|| map_stream_client_error(&message)));
         }
-        SseEvent::Sources(_) | SseEvent::Hosted(_) => {}
+        // `Hosted` is xAI's billing detail and would label the search as xAI's.
+        SseEvent::Hosted(_) => {}
+        ev @ (SseEvent::Completed { .. } | SseEvent::Sources(_)) => {
+            crate::client::fold_events(vec![ev], sink, out)?;
+        }
     }
     Ok(())
 }
 
+/// The code on the stream's first error event. The parser keeps only its
+/// message, and other events can echo the prompt, so only this field counts.
+fn stream_error_code(raw: &str) -> Option<String> {
+    let event = raw
+        .split(['\n', '\r'])
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter(|data| data.contains("error") || data.contains("response.failed"))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+        .find(|v| {
+            matches!(
+                v.get("type").and_then(Value::as_str),
+                Some("error" | "response.failed" | "response.error")
+            )
+        })?;
+    ["/response/error/code", "/error/code", "/code"]
+        .iter()
+        .find_map(|at| event.pointer(at).and_then(Value::as_str))
+        .map(str::to_string)
+}
+
 fn map_stream_client_error(message: &str) -> ClientError {
+    known_plan_error(message).unwrap_or_else(|| crate::client::stream_error(message.to_string()))
+}
+
+fn known_plan_error(message: &str) -> Option<ClientError> {
     for status in [429, 503, 403, 400] {
         if let Some(mapped) = plan_client_error(status, message) {
-            return mapped;
+            return Some(mapped);
         }
     }
     for code in [
@@ -708,11 +779,11 @@ fn map_stream_client_error(message: &str) -> ClientError {
                 _ => 400,
             };
             if let Some(mapped) = plan_client_error(status, &body) {
-                return mapped;
+                return Some(mapped);
             }
         }
     }
-    ClientError::Protocol(message.to_string())
+    None
 }
 
 #[cfg(test)]
