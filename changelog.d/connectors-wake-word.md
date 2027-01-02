@@ -1,0 +1,3 @@
+- Connectors keep working after a stopped or failed call and reconnect on their own after a dropped connection.
+- Importing a connector config no longer overwrites an `mcp.json` that can't be read.
+- Wake word controls stay hidden, and the microphone stays off, until a wake word detector is available.
