@@ -14,6 +14,8 @@ use nyx_core::openclaw::{
 };
 use serde::Serialize;
 
+use crate::identity;
+
 /// The three files, in the order Review shows them.
 pub const FILES: [&str; 3] = ["USER.md", "SOUL.md", "MEMORY.md"];
 
@@ -248,26 +250,120 @@ fn write_file(dir: &Path, name: &str, body: &str) -> Result<Wrote, String> {
     Ok(Wrote::Changed)
 }
 
+/// A notes file's text (empty when missing), or `None` when it can't be read.
+pub(crate) fn readable_notes(path: &Path) -> Option<String> {
+    match read_file(path) {
+        Read::Text(text) => Some(text),
+        Read::Missing => Some(String::new()),
+        Read::Held(_) => None,
+    }
+}
+
+/// Write MEMORY.md the way Save does. False when it can't hold `body`.
+pub(crate) fn keep_notes(dir: &Path, body: &str) -> Result<bool, String> {
+    if body.len() as u64 > FILE_CAP {
+        return Ok(false);
+    }
+    Ok(write_file(dir, "MEMORY.md", body)? != Wrote::Held)
+}
+
+/// Rows Get to know you offered for `answers` that the person removed in Review.
+fn declined_rows(answers: &Answers, kept: &[oi::Row]) -> Vec<String> {
+    let offered = oi::reviewed(&Drafts {
+        rows: oi::rows(answers),
+        ..Drafts::default()
+    });
+    offered
+        .rows
+        .into_iter()
+        .map(|r| r.text)
+        .filter(|text| !kept.iter().any(|r| &r.text == text))
+        .collect()
+}
+
 /// Save what the person reviewed: the three files always, and the Personal
-/// rows too when AMR is on. Then the stage is done, the typed answers are
-/// cleared from the progress file, and the engine hears ids only.
+/// rows too when AMR is on. With AMR on, each new USER.md line (imported or
+/// typed in Review) also becomes a row, or a MEMORY.md note when it can't be
+/// one, so the generated USER.md loses none of it. Then the stage is done,
+/// the typed answers are cleared from the progress file, and the engine
+/// hears ids only.
 pub fn commit(config_dir: &Path, drafts: &Drafts, now_ms: u64) -> Result<Saved, String> {
-    let d = oi::reviewed(drafts);
+    let mut d = oi::reviewed(drafts);
     let dir = memory_dir(config_dir);
     let mut files = Vec::new();
     let mut skipped = Vec::new();
-    let bodies: Vec<(&str, &String)> = FILES
-        .into_iter()
-        .zip([&d.user, &d.soul, &d.memory])
-        .filter(|(_, body)| !body.trim().is_empty())
-        .collect();
     // A link stops Save, so it is looked for before any file is written:
     // the files before it are not saved without it.
-    for (name, _) in &bodies {
-        if matches!(read_file(&dir.join(name)), Read::Held(Why::Link)) {
+    for (name, body) in FILES.into_iter().zip([&d.user, &d.soul, &d.memory]) {
+        if !body.trim().is_empty() && matches!(read_file(&dir.join(name)), Read::Held(Why::Link)) {
             return Err(link_error(name));
         }
     }
+    let answers = load(config_dir).answers;
+    let amr = crate::memory::amr_enabled_at(config_dir);
+    let mut rows = 0;
+    if amr {
+        let store = crate::memory::amr_store_at(config_dir);
+        let mut declined = declined_rows(&answers, &d.rows);
+        if !d.rows.is_empty() && store.memory_writes() {
+            store.init().map_err(|e| e.to_string())?;
+            for row in &d.rows {
+                let Some(g) = group(&row.group) else { continue };
+                nyx_core::amr::add_fact(&store, &row.text, g, now_ms).map_err(|e| e.to_string())?;
+                rows += 1;
+            }
+        }
+        let mut lines = Vec::new();
+        if let Some(before) = readable_notes(&dir.join("USER.md")) {
+            // Only new lines: a generated view's own lines may be stale, and
+            // `write_user_md` takes over a hand-written file's older ones.
+            let before = oi::reviewed(&Drafts {
+                user: before,
+                ..Drafts::default()
+            });
+            let shown = identity::user_lines(&before.user);
+            lines = identity::user_lines(&d.user);
+            lines.retain(|l| !shown.contains(l) || l.is_one_of(&declined));
+        }
+        let base = readable_notes(&dir.join("MEMORY.md")).map(|now| {
+            if d.memory.trim().is_empty() {
+                now
+            } else {
+                d.memory.clone()
+            }
+        });
+        if !store.memory_writes() {
+            // Writes off: every line stays a note, as it did with AMR off.
+            declined = lines.iter().map(|l| l.text().to_string()).collect();
+        }
+        let adopted = identity::adopt_user_lines(
+            &store,
+            &lines,
+            base.as_deref().unwrap_or_default(),
+            &declined,
+            now_ms,
+        )?;
+        rows += adopted.rows;
+        if !adopted.notes.is_empty() {
+            let next = base
+                .map(|b| identity::with_user_notes(&b, &adopted.notes))
+                .filter(|next| next.len() as u64 <= FILE_CAP);
+            match next {
+                Some(next) => d.memory = next,
+                // Nowhere to keep them: leave USER.md as a hand-written file,
+                // which is not replaced until its lines have a home.
+                None => {
+                    if let Some(rest) = d.user.strip_prefix(nyx_core::amr::USER_MD_HEAD) {
+                        d.user = rest.trim_start().to_string();
+                    }
+                }
+            }
+        }
+    }
+    let bodies = FILES
+        .into_iter()
+        .zip([&d.user, &d.soul, &d.memory])
+        .filter(|(_, body)| !body.trim().is_empty());
     for (name, body) in bodies {
         match write_file(&dir, name, body)? {
             Wrote::Changed => files.push(name.to_string()),
@@ -275,18 +371,6 @@ pub fn commit(config_dir: &Path, drafts: &Drafts, now_ms: u64) -> Result<Saved, 
             Wrote::Same => {}
         }
     }
-    let amr = crate::memory::amr_enabled_at(config_dir);
-    let mut rows = 0;
-    if amr && !d.rows.is_empty() {
-        let store = crate::memory::amr_store_at(config_dir);
-        store.init().map_err(|e| e.to_string())?;
-        for row in &d.rows {
-            let Some(g) = group(&row.group) else { continue };
-            nyx_core::amr::add_fact(&store, &row.text, g, now_ms).map_err(|e| e.to_string())?;
-            rows += 1;
-        }
-    }
-    let answers = load(config_dir).answers;
     save_progress(
         config_dir,
         &Progress {
