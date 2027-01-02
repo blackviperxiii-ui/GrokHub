@@ -36,6 +36,8 @@ use crate::tools::file_ops::Leaves;
 // verify gaps). Re-export so call sites can use `checkpoint::before_write`.
 pub use crate::file_checkpoint::before_write;
 
+pub(crate) mod code_done;
+
 /// Task tool calls between mid-run checkpoints.
 pub const CHECKPOINT_EVERY: usize = 8;
 /// Task tool calls at least between two progress notes (and before the first).
@@ -928,6 +930,8 @@ pub struct Fresh {
     findings: bool,
     /// The chat this run belongs to, so a backup covers its later turns too.
     conversation: String,
+    /// The turn ends on evidence alone ([`code_done`]).
+    on_evidence: bool,
 }
 
 /// How long one backup covers a chat: Windows makes at most one restore
@@ -960,6 +964,7 @@ impl Fresh {
         Self {
             backed_up: backed_up_lately(conversation),
             conversation: conversation.to_string(),
+            on_evidence: code_done::on_evidence(conversation),
             ..Self::default()
         }
     }
@@ -1256,14 +1261,18 @@ impl Gaps {
     pub fn of(brief: Option<&Brief>, todos: &[TodoItem], evidence: usize, fresh: &Fresh) -> Self {
         let critical = brief.is_some_and(|b| b.care == Care::Critical);
         Self {
-            uncovered: uncovered(brief, todos, evidence),
+            uncovered: if fresh.on_evidence {
+                Vec::new()
+            } else {
+                uncovered(brief, todos, evidence)
+            },
             unchecked: if brief.is_some() {
                 fresh.unchecked().to_vec()
             } else {
                 Vec::new()
             },
             unbacked: fresh.unbacked.clone().filter(|_| critical),
-            findings: !fresh.findings && owes_findings(brief, evidence),
+            findings: !fresh.on_evidence && !fresh.findings && owes_findings(brief, evidence),
         }
     }
 
@@ -2347,3 +2356,8 @@ mod tests {
         assert_eq!(doom.items.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod code_done_tests;
+#[cfg(test)]
+pub(crate) mod project_turn_tests;

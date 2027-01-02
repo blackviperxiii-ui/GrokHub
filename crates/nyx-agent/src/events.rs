@@ -359,7 +359,15 @@ impl NativeEngine {
             )
             && crate::brain::decide_no_playbook_todos(text, &brief)
             && crate::session_tools::match_workflow(&dir, text).is_none_or(|w| w.id == "default");
-        if no_playbook_todos {
+        // A coding turn the person started ends on evidence alone.
+        let on_evidence = crate::checkpoint::code_done::begin_turn(
+            &self.conversation_id,
+            &self.plan_ctx,
+            &dir,
+            go_on.unwrap_or(text),
+            resumes,
+        );
+        if no_playbook_todos || on_evidence {
             brief.done.clear();
         }
         // Brain 2: the run's checkpoints read the done list and care.
@@ -2938,19 +2946,14 @@ mod tests {
                     vec!["files in place".to_string(), "nothing lost".to_string()]
                 )
             );
-            // A project chat keeps its checklist.
+            // A project chat ends on evidence: no generic list, and its own
+            // todos stay in force.
             crate::code_guard::set_project_chat(&client.id, true);
             say(&mut engine, "plan my day around standup and a 3pm call");
             crate::code_guard::set_project_chat(&client.id, false);
             assert_eq!(
                 client.seen.lock().unwrap().last().unwrap(),
-                &(
-                    false,
-                    vec![
-                        "one plan drafted".to_string(),
-                        "nothing booked automatically".to_string()
-                    ]
-                )
+                &(false, Vec::new())
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
