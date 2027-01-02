@@ -1,0 +1,83 @@
+.chat-action-files.changes-files,
+.chat-action-steps.changes-steps {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.changes-files > li,
+.changes-steps > li {
+  min-width: 0;
+}
+
+.changes-file {
+  gap: var(--space-4) var(--space-12);
+}
+
+.changes-file-info {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-4) var(--space-8);
+  min-width: 0;
+}
+
+.changes-file-info code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.changes-file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+  max-width: 100%;
+}
+
+.changes-files .confirm-row {
+  overflow-wrap: anywhere;
+}
+
+.changes-diff {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.changes-diff > .diff-view {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.changes-diff .changes-status {
+  margin: var(--space-4) 0;
+  color: var(--muted);
+}
+
+.changes-failed {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
+  min-width: 0;
+  max-width: 100%;
+  margin: var(--space-4) 0;
+}
+
+.changes-failed > .card-detail-line {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.changes-steps > li {
+  scroll-margin: var(--space-8);
+}
+
+.changes-steps > li:focus,
+.changes-jump-target button:focus {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}

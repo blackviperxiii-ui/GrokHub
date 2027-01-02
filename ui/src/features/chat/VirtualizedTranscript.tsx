@@ -11,6 +11,7 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { Item } from "../../Chat";
 import { onlyFoldsChanged, type Fold, type TraceEntry } from "../trace-tree/trace";
+import { REVEAL_IN_LOG } from "./revealInLog";
 
 export type VirtualLogRow =
   | {
@@ -237,12 +238,15 @@ export const VirtualizedTranscript = forwardRef<VirtualizedTranscriptHandle, Vir
     const userScrolledJustNow = () => performance.now() - userScrollAt.current < USER_SCROLL_MS;
     const skipNextResize = useRef(false);
     const followRaf = useRef(0);
+    /** True while a smooth scroll to a revealed element leaves the log's end. */
+    const revealing = useRef(false);
 
     function setFollowingLatest(next: boolean) {
       followingRef.current = next;
       logAtEnd.current = next;
       if (next) {
         userScrollAt.current = 0;
+        revealing.current = false;
       } else if (followRaf.current && typeof cancelAnimationFrame === "function") {
         // Drop a pending follow snap so it cannot re-pin after the user scrolls up.
         cancelAnimationFrame(followRaf.current);
@@ -481,6 +485,28 @@ export const VirtualizedTranscript = forwardRef<VirtualizedTranscriptHandle, Vir
         ro.disconnect();
       };
     }, [active, conversationId]);
+    const reveal = useEffectEvent((e: Event) => {
+      const log = logRef.current;
+      if (!log || !(e instanceof CustomEvent) || !(e.target instanceof Element)) return;
+      e.preventDefault();
+      const options: ScrollIntoViewOptions = e.detail;
+      // Measured where the target lands once a following log settles at its end.
+      const toEnd = Math.max(0, log.scrollHeight - log.clientHeight - log.scrollTop);
+      const above = log.getBoundingClientRect().top - e.target.getBoundingClientRect().top;
+      if (above + (followingRef.current ? toEnd : 0) > 0) {
+        virtualizer.cancelScroll();
+        setFollowingLatest(false);
+        revealing.current = options.behavior === "smooth" && toEnd + above >= 24;
+      }
+      e.target.scrollIntoView?.(options);
+    });
+    useEffect(() => {
+      const log = logRef.current;
+      if (!log) return;
+      const onReveal = (e: Event) => reveal(e);
+      log.addEventListener(REVEAL_IN_LOG, onReveal);
+      return () => log.removeEventListener(REVEAL_IN_LOG, onReveal);
+    }, []);
     // Voice mode's caption above the composer grows as they talk and makes
     // the log shorter: a log that was at its end stays there. With find open
     // a match that was in view stays in view instead; one they scrolled away
@@ -509,9 +535,11 @@ export const VirtualizedTranscript = forwardRef<VirtualizedTranscriptHandle, Vir
           aria-live="polite"
           tabIndex={0}
           onWheel={() => {
+            revealing.current = false;
             userScrollAt.current = performance.now();
           }}
           onTouchMove={() => {
+            revealing.current = false;
             userScrollAt.current = performance.now();
           }}
           onScroll={(e) => {
@@ -527,6 +555,8 @@ export const VirtualizedTranscript = forwardRef<VirtualizedTranscriptHandle, Vir
               return;
             }
             const atEnd = atLogEnd(el);
+            if (revealing.current && atEnd) return;
+            revealing.current = false;
             logAtEnd.current = atEnd;
             if (atEnd) {
               if (!followingRef.current) setFollowingLatest(true);
