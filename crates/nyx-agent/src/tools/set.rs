@@ -63,13 +63,12 @@ pub fn is_code_only_tool(name: &str) -> bool {
     CODE_ONLY_TOOLS.contains(&name.trim())
 }
 
-/// `board_cards` is Code-only, except unbound Chat with a saved Notion board
-/// (one clear board, several that need one question, or a connected Notion
-/// connector for Command Center search fallback).
-pub fn board_cards_allowed_in_chat(workspace: &std::path::Path) -> bool {
-    super::board_cards::configured_board(workspace).is_some()
-        || super::board_cards::board_choice_prompt(workspace).is_some()
-        || super::board_cards::notion_connected()
+/// `board_cards` stays out of plain Chat's default tool list, but when a Chat
+/// turn calls it (for a saved board, a multi-board choice prompt, connected
+/// Notion fallback, or the local-cards / plain no-board fallback), dispatch
+/// allows it instead of refusing it as Code-only.
+pub fn board_cards_allowed_in_chat(_workspace: &std::path::Path) -> bool {
+    true
 }
 
 /// Refuse a Code-only tool in Chat, unless [`board_cards_allowed_in_chat`].

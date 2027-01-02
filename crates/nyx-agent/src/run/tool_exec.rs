@@ -825,7 +825,7 @@ fn scope_refusal(input: &LoopIn<'_>, call: &FunctionCall) -> Option<String> {
     if !crate::code_guard::is_chat_only(session) {
         return None;
     }
-    if tools::is_code_only_tool(&call.name) {
+    if tools::set::chat_code_tool_blocked(&call.name, eff_ws) {
         return Some(tools::chat_code_tool_refusal(&call.name));
     }
     None
