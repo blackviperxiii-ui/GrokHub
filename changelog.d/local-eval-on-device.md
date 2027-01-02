@@ -1,0 +1,1 @@
+- Local coding evals (`live_eval --provider local`) now mark model steps as on-device so edit-format stats and strike outcomes are recorded, restoring the thread flag when the run ends.

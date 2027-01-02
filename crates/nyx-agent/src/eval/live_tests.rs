@@ -1786,3 +1786,586 @@ fn fixed_baseline_counts_the_model_and_effort_that_were_actually_sent() {
     opts.provider = Provider::Local;
     assert_eq!(opts.fixed_grok_baseline(), None);
 }
+
+struct MockLocalServer {
+    base_url: String,
+    bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    addr: std::net::SocketAddr,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockLocalServer {
+    fn start(replies: Vec<(u16, String)>) -> Self {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bodies_bg = bodies.clone();
+        let stop_bg = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut next = replies.into_iter();
+            while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let req_line = head.lines().next().unwrap_or("");
+                if req_line.starts_with("GET /props") {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+                bodies_bg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(String::from_utf8_lossy(&body).into_owned());
+                let Some((status, payload)) = next.next() else {
+                    let err = r#"{"error":{"message":"mock exhausted"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                        err.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                };
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    _ => "Internal Server Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        Self {
+            base_url,
+            bodies,
+            stop,
+            addr,
+            thread: Some(thread),
+        }
+    }
+
+    fn bodies(&self) -> Vec<String> {
+        self.bodies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for MockLocalServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn openai_tool_reply(id: &str, name: &str, args: serde_json::Value) -> (u16, String) {
+    (
+        200,
+        serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args.to_string()
+                        }
+                    }]
+                }
+            }]
+        })
+        .to_string(),
+    )
+}
+
+fn openai_text_reply(text: &str) -> (u16, String) {
+    (
+        200,
+        serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": text
+                }
+            }]
+        })
+        .to_string(),
+    )
+}
+
+fn local_eval_temp_dir(tag: &str) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "gh-{tag}-{}-{n}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn local_eval_records_edit_format_stats_and_strike_outcomes() {
+    let _pin = crate::route::live::StepOnDeviceForTests::set(false);
+    let _class = crate::route::live::ClassScope::enter(crate::eval::EVAL_CLASS);
+    let root = local_eval_temp_dir("local-eval-stats");
+    let _cleanup = TryDir(root.clone());
+    let ws = root.join("ws");
+    let cfg = root.join("cfg");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        ws.join("src").join("bug.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a - b }\n",
+    )
+    .unwrap();
+    let _cfg = ConfigGuard::set(&cfg);
+
+    let model_id = "test-local-coder";
+    let server = MockLocalServer::start(vec![
+        openai_tool_reply(
+            "call_1",
+            "search_replace",
+            serde_json::json!({
+                "file_path": "src/bug.rs",
+                "old_string": "1:ab",
+                "new_string": "pub fn add(a: i32, b: i32) -> i32 { a + b }"
+            }),
+        ),
+        openai_tool_reply(
+            "call_2",
+            "search_replace",
+            serde_json::json!({
+                "file_path": "src/bug.rs",
+                "old_string": "2:cd",
+                "new_string": "pub fn add(a: i32, b: i32) -> i32 { a + b }"
+            }),
+        ),
+        openai_tool_reply(
+            "call_3",
+            "search_replace",
+            serde_json::json!({
+                "file_path": "src/bug.rs",
+                "old_string": "a - b",
+                "new_string": "a + b"
+            }),
+        ),
+        openai_text_reply("Fixed src/bug.rs."),
+    ]);
+
+    let raw: Arc<dyn ModelClient + Send + Sync> =
+        Arc::new(LocalClient::new(&server.base_url, "test-tok", model_id));
+    let limited: Arc<dyn ModelClient + Send + Sync> =
+        Arc::new(CallDeadline::new(raw, Duration::from_secs(30)));
+    let capped = Arc::new(Capped::for_provider(limited, Provider::Local, 1_000_000));
+    let retrying = Arc::new(Retrying::new(
+        capped,
+        RetryPolicy {
+            retries: 0,
+            ..RetryPolicy::default()
+        },
+    ));
+    let client: Arc<dyn ModelClient + Send + Sync> = retrying;
+
+    let mut engine = NativeEngine::new(EngineParts {
+        client,
+        workspace: ws.clone(),
+        model: format!("{}{model_id}", crate::route::local::LOCAL_PREFIX),
+        effort: None,
+        system: app_system(&ws, &cfg),
+        conversation_id: format!("local-eval-stats-{}", std::process::id()),
+        auth_kind: AuthKind::ApiKey,
+        max_turns: 0,
+        cancel: CancelToken::new(),
+        steer: SteerQueue::new(),
+        halt: Box::new(NoHalt),
+        gate: Gate {
+            mode: PermMode::Auto,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        },
+        desktop: None,
+        permits: Arc::new(ScriptedPermits::default()),
+    });
+
+    engine
+        .prompt("Fix src/bug.rs so add returns a + b.", None, &mut |_| {})
+        .unwrap();
+
+    let stats_path = cfg.join("local").join("edit_format_stats.json");
+    assert!(
+        stats_path.is_file(),
+        "expected edit_format_stats.json at {}",
+        stats_path.display()
+    );
+    let table: crate::local_harness::edit_format::EditFormatTable =
+        serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+    let by_fmt = table
+        .models
+        .get(model_id)
+        .expect("expected stats entry for local eval model");
+    let hashline = by_fmt
+        .get(&crate::local_harness::edit_format::EditFormat::Hashline)
+        .expect("expected hashline stats");
+    assert_eq!(hashline.attempts, 2);
+    assert_eq!(hashline.failures, 2);
+    assert_eq!(hashline.consecutive_failures, 2);
+
+    let sr = by_fmt
+        .get(&crate::local_harness::edit_format::EditFormat::SearchReplace)
+        .expect("expected search_replace stats");
+    assert!(
+        sr.attempts >= 1,
+        "expected at least one search_replace attempt"
+    );
+    assert_eq!(sr.failures, 0);
+
+    let bodies = server.bodies();
+    assert!(
+        bodies.len() >= 3,
+        "expected at least 3 model requests, got {}",
+        bodies.len()
+    );
+    assert!(
+        bodies[2].contains("switching to exact search_replace text"),
+        "expected strike switch cabin note in 3rd request, got: {}",
+        bodies[2]
+    );
+}
+
+#[test]
+fn local_eval_run_live_with_restores_step_on_device_and_does_not_leak_to_non_local() {
+    let task_id = crate::eval::coding::fixtures()[0].id;
+    let model_id = "test-local-coder";
+    let mut opts = LiveOpts::new(format!("{}{model_id}", crate::route::local::LOCAL_PREFIX));
+    opts.suite = EvalSuite::Coding;
+    opts.provider = Provider::Local;
+    opts.only = Some(task_id.to_string());
+    opts.k = 1;
+    opts.retry.retries = 0;
+
+    // Case 1: pre-run step_on_device is false -> restored to false after run_live_with.
+    let _base_false = crate::route::live::StepOnDeviceForTests::set(false);
+    assert!(!crate::route::live::step_on_device());
+    let server1 = MockLocalServer::start(vec![
+        openai_tool_reply(
+            "call_1",
+            "search_replace",
+            serde_json::json!({
+                "file_path": "src/bug.rs",
+                "old_string": "1:ab",
+                "new_string": "fixed"
+            }),
+        ),
+        openai_tool_reply(
+            "call_2",
+            "search_replace",
+            serde_json::json!({
+                "file_path": "src/bug.rs",
+                "old_string": "2:cd",
+                "new_string": "fixed"
+            }),
+        ),
+        openai_text_reply("Done."),
+    ]);
+    let client1: Arc<dyn ModelClient + Send + Sync> =
+        Arc::new(LocalClient::new(&server1.base_url, "test-tok", model_id));
+    let report1 = run_live_with(client1, &opts, 1_000_000, &mut |_, _| {});
+    assert_eq!(report1.attempts.len(), 1);
+    assert!(
+        !crate::route::live::step_on_device(),
+        "step_on_device leaked true after run_live_with ended"
+    );
+    let bodies1 = server1.bodies();
+    assert!(
+        bodies1.len() >= 3,
+        "expected at least 3 model requests in run_live_with, got {}",
+        bodies1.len()
+    );
+    assert!(
+        bodies1[2].contains("switching to exact search_replace text"),
+        "expected strike switch cabin note in run_live_with 3rd request, got: {}",
+        bodies1[2]
+    );
+
+    // Case 2: pre-run step_on_device is true -> restored to true after run_live_with.
+    {
+        let _pin_true = crate::route::live::StepOnDeviceForTests::set(true);
+        let server2 = MockLocalServer::start(vec![openai_text_reply("Done.")]);
+        let client2: Arc<dyn ModelClient + Send + Sync> =
+            Arc::new(LocalClient::new(&server2.base_url, "test-tok", model_id));
+        let report2 = run_live_with(client2, &opts, 1_000_000, &mut |_, _| {});
+        assert_eq!(report2.attempts.len(), 1);
+        assert!(
+            crate::route::live::step_on_device(),
+            "step_on_device was overwritten instead of restored to true"
+        );
+    }
+
+    // Subsequent non-local call on the same thread must not be treated as on-device.
+    assert!(!crate::route::live::step_on_device());
+    struct ScriptedNonLocal(std::sync::atomic::AtomicUsize);
+    impl ModelClient for ScriptedNonLocal {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(TurnOutput {
+                    calls: vec![crate::client::FunctionCall {
+                        call_id: "nl_1".into(),
+                        name: "search_replace".into(),
+                        arguments: serde_json::json!({
+                            "file_path": "src/bug.rs",
+                            "old_string": "1:ab",
+                            "new_string": "fixed"
+                        })
+                        .to_string(),
+                    }],
+                    ..TurnOutput::default()
+                })
+            } else {
+                Ok(TurnOutput {
+                    text: "Done.".into(),
+                    ..TurnOutput::default()
+                })
+            }
+        }
+    }
+
+    let root = local_eval_temp_dir("local-eval-no-leak");
+    let _cleanup = TryDir(root.clone());
+    let ws = root.join("ws");
+    let cfg = root.join("cfg");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(ws.join("src").join("bug.rs"), "pub fn f() {}\n").unwrap();
+    let _cfg = ConfigGuard::set(&cfg);
+    let _class = crate::route::live::ClassScope::enter(crate::eval::EVAL_CLASS);
+
+    let mut non_local = NativeEngine::new(EngineParts {
+        client: Arc::new(ScriptedNonLocal(std::sync::atomic::AtomicUsize::new(0))),
+        workspace: ws.clone(),
+        model: "grok-4.3".into(),
+        effort: None,
+        system: app_system(&ws, &cfg),
+        conversation_id: format!("non-local-after-{}", std::process::id()),
+        auth_kind: AuthKind::ApiKey,
+        max_turns: 0,
+        cancel: CancelToken::new(),
+        steer: SteerQueue::new(),
+        halt: Box::new(NoHalt),
+        gate: Gate {
+            mode: PermMode::Auto,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        },
+        desktop: None,
+        permits: Arc::new(ScriptedPermits::default()),
+    });
+    non_local
+        .prompt("Edit src/bug.rs.", None, &mut |_| {})
+        .unwrap();
+    assert!(!crate::route::live::step_on_device());
+    assert!(
+        !cfg.join("local").join("edit_format_stats.json").exists(),
+        "non-local follow-up call must not record local edit_format stats"
+    );
+}
+
+#[test]
+fn local_eval_openrouter_and_non_local_clients_never_mark_step_on_device() {
+    struct ObservingClient {
+        step: std::sync::atomic::AtomicUsize,
+        seen: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+    impl ModelClient for ObservingClient {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(crate::route::live::step_on_device());
+            let n = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(TurnOutput {
+                    calls: vec![crate::client::FunctionCall {
+                        call_id: "or_1".into(),
+                        name: "search_replace".into(),
+                        arguments: serde_json::json!({
+                            "file_path": "src/bug.rs",
+                            "old_string": "1:ab",
+                            "new_string": "fixed"
+                        })
+                        .to_string(),
+                    }],
+                    ..TurnOutput::default()
+                })
+            } else {
+                Ok(TurnOutput {
+                    text: "Done.".into(),
+                    ..TurnOutput::default()
+                })
+            }
+        }
+    }
+
+    let task_id = crate::eval::coding::fixtures()[0].id;
+    let mut opts = LiveOpts::new("provider/test-model");
+    opts.suite = EvalSuite::Coding;
+    opts.provider = Provider::OpenRouter;
+    opts.only = Some(task_id.to_string());
+    opts.k = 1;
+    opts.retry.retries = 0;
+
+    for initial in [false, true] {
+        let _pin = crate::route::live::StepOnDeviceForTests::set(initial);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client: Arc<dyn ModelClient + Send + Sync> = Arc::new(ObservingClient {
+            step: std::sync::atomic::AtomicUsize::new(0),
+            seen: seen.clone(),
+        });
+        let report = run_live_with(client, &opts, TICKS_PER_USD, &mut |_, _| {});
+        assert_eq!(report.attempts.len(), 1);
+        let observed = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            !observed.is_empty(),
+            "expected ObservingClient::stream to be called"
+        );
+        assert!(
+            observed.iter().all(|flag| !flag),
+            "non-local eval client must not see step_on_device=true (initial={initial}, observed={observed:?})"
+        );
+        assert_eq!(
+            crate::route::live::step_on_device(),
+            initial,
+            "step_on_device was not restored to {initial}"
+        );
+    }
+
+    // OpenRouterClient itself must not set step_on_device.
+    let _pin = crate::route::live::StepOnDeviceForTests::set(false);
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let req = ResponsesRequest {
+        model: "provider/test-model".into(),
+        effort: None,
+        input: vec![],
+        conversation_id: "openrouter-cancelled".into(),
+        tools: vec![],
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    };
+    let err = OpenRouterClient::new("test-key", "provider/test-model")
+        .stream(&req, &cancelled, &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(err, ClientError::Cancelled), "{err:?}");
+    assert!(!crate::route::live::step_on_device());
+}
+
+#[test]
+fn local_eval_preflight_error_and_cancel_restore_step_on_device() {
+    let req = ResponsesRequest {
+        model: "test-local-coder".into(),
+        effort: None,
+        input: vec![],
+        conversation_id: "local-edge".into(),
+        tools: vec![],
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    };
+
+    for initial in [false, true] {
+        let _pin = crate::route::live::StepOnDeviceForTests::set(initial);
+
+        // Preflight ok restores initial value.
+        let ok_server = MockLocalServer::start(vec![openai_tool_reply(
+            "p1",
+            "read_file",
+            serde_json::json!({"target_file": "probe.txt"}),
+        )]);
+        let ok_client = LocalClient::new(&ok_server.base_url, "test-tok", "test-local-coder");
+        assert_eq!(check_tool_calls(&ok_client, "test-local-coder"), Ok(()));
+        assert_eq!(crate::route::live::step_on_device(), initial);
+
+        // Preflight error restores initial value.
+        let bad_server = MockLocalServer::start(vec![openai_text_reply("plain text only")]);
+        let bad_client = LocalClient::new(&bad_server.base_url, "test-tok", "test-local-coder");
+        assert!(check_tool_calls(&bad_client, "test-local-coder").is_err());
+        assert_eq!(crate::route::live::step_on_device(), initial);
+
+        // Transport error from LocalClient::stream restores initial value.
+        let err_server =
+            MockLocalServer::start(vec![(500, r#"{"error":{"message":"boom"}}"#.to_string())]);
+        let err_client = LocalClient::new(&err_server.base_url, "test-tok", "test-local-coder");
+        let err = err_client
+            .stream(&req, &CancelToken::new(), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Transport(_)), "{err:?}");
+        assert_eq!(crate::route::live::step_on_device(), initial);
+
+        // Pre-cancelled LocalClient::stream leaves initial value untouched.
+        let cancel_server = MockLocalServer::start(vec![]);
+        let cancel_client =
+            LocalClient::new(&cancel_server.base_url, "test-tok", "test-local-coder");
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        let err = cancel_client
+            .stream(&req, &cancelled, &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Cancelled), "{err:?}");
+        assert_eq!(crate::route::live::step_on_device(), initial);
+    }
+}
