@@ -25,9 +25,9 @@
   width: 100%;
 }
 
-.qr-pair-tools button:focus-visible,
-.qr-pair-actions button:focus-visible {
-  outline: 2px solid var(--red);
+/* Outranks the faint ring the Devices page gives every button. */
+:is(.devices.page-shell, body) :is(.qr-pair-tools, .qr-pair-card) button:focus-visible {
+  outline: 2px solid var(--text);
   outline-offset: 2px;
 }
 

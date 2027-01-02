@@ -119,7 +119,7 @@ export function VerificationSasDisplay({
   }
 
   return (
-    <div className="sync-verify-card" role="region" aria-label={title}>
+    <div className="sync-verify-card qr-pair-card" role="region" aria-label={title}>
       <div className="fleet-card-head">
         <div className="card-title">{title}</div>
         <button
