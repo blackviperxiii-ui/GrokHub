@@ -1,0 +1,1 @@
+- Chat: the decision inbox now lets you expand long or multi-line requests to read the full redacted text before approving, and shows the full request inside sensitive-action confirmations.

@@ -265,6 +265,7 @@ mod tests {
                 "chat-1".into()
             },
             what: format!("run step {id}"),
+            full_what: format!("run step {id}"),
             hard,
         }
     }
