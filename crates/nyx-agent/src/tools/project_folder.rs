@@ -46,6 +46,21 @@ fn set_live(session: &str, path: &Path) {
         .insert(session.to_string(), path.to_path_buf());
 }
 
+/// Drops the folder `session` bound mid-turn, so its next turn works in the
+/// folder the person chose.
+pub fn clear_live(session: &str) {
+    live_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session);
+}
+
+/// Binds `session` as a mid-turn bind does, for tests outside this crate.
+#[doc(hidden)]
+pub fn set_live_for_test(session: &str, path: &Path) {
+    set_live(session, path);
+}
+
 fn initial_map() -> &'static Mutex<HashMap<String, PathBuf>> {
     static MAP: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))

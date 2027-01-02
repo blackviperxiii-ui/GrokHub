@@ -332,6 +332,11 @@ pub use tools::print3d::prepare::{
     SliceProblem as PrintLabSliceProblem, SliceReport as PrintLabSliceReport,
 };
 pub use tools::print3d::set_change_observer as set_print_lab_change_observer;
+pub use tools::project_folder::clear_live as clear_live_project_folder;
+#[doc(hidden)]
+pub use tools::project_folder::{
+    live_workspace as live_project_folder, set_live_for_test as set_live_project_folder_for_test,
+};
 pub use tools::shell::command_with_dir;
 pub use tools::{
     brave_key_present, confine as confine_workspace, creative_cloud_image, deferred_tools_enabled,

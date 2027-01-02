@@ -70,7 +70,7 @@ export function MicPrivacyIndicator({
     };
   }, [poll, everyMs]);
 
-  if (!page || !page.micConsent || !page.enabled || page.phase === "off") {
+  if (!page || !page.available || !page.micConsent || !page.enabled || page.phase === "off") {
     return null;
   }
 

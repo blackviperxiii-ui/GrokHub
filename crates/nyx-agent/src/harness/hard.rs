@@ -291,7 +291,22 @@ pub fn desk_classify(tool: &str, args: &serde_json::Value) -> HardHit {
         "type" | "set_control_text" => {
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let as_shell = serde_json::json!({ "command": text }).to_string();
-            match classify("run_terminal_command", &as_shell) {
+            let hit = match classify("run_terminal_command", &as_shell) {
+                // Only a plain delete command is run as one. Other text is
+                // typed, so a later command in it still counts.
+                HardHit::Class(HardClass::Delete)
+                    if typed_delete_targets(text).is_none()
+                        && !crate::harness::backup::is_raw_block_or_boot_command(text) =>
+                {
+                    let cmd = text.to_ascii_lowercase();
+                    command_class_with(&cmd, text, false)
+                        .or_else(|| system_admin(&cmd))
+                        .or_else(|| flagged_driver(&cmd))
+                        .map_or(HardHit::None, HardHit::Class)
+                }
+                hit => hit,
+            };
+            match hit {
                 _ if credential_field(args) => HardHit::Class(HardClass::Credentials),
                 HardHit::None if text.contains(['\n', '\r']) => {
                     match enter_class(&ENTER, window_of(args)) {
@@ -949,6 +964,86 @@ pub fn delete_targets(cmd: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The paths typed text deletes when it is one plain delete command: `rm`,
+/// `Remove-Item` or `del`, with a flag or a path-like argument. `None` for
+/// prose ("Erase docs", "Del Mar, CA"), chained commands, globs, variables
+/// and flags this doesn't know. The harness runs such a command itself, so
+/// anything doubtful is only typed.
+pub(crate) fn typed_delete_targets(text: &str) -> Option<Vec<String>> {
+    let line = text.trim();
+    if line.is_empty()
+        || line.contains([
+            ';', '|', '&', '\n', '\r', '`', '$', '<', '>', '*', '?', '{', '}', '(', ')', '%', '[',
+            ']',
+        ])
+        || line.matches('"').count() % 2 == 1
+        || line.matches('\'').count() % 2 == 1
+    {
+        return None;
+    }
+    let words = shell_words(line);
+    let (head, rest) = words.split_first()?;
+    let head = match head.as_str() {
+        "rm" | "del" => head.clone(),
+        other if other.eq_ignore_ascii_case("remove-item") => "remove-item".to_string(),
+        _ => return None,
+    };
+    let mut flagged = false;
+    let mut only_paths = false;
+    let mut targets = Vec::new();
+    for word in rest {
+        let lower = word.to_ascii_lowercase();
+        if !only_paths && word == "--" && head == "rm" {
+            only_paths = true;
+            continue;
+        }
+        let cmd_flag = head == "del" && word.len() == 2 && word.starts_with('/');
+        if !only_paths && (word.starts_with('-') || cmd_flag) {
+            let known = match head.as_str() {
+                "rm" => {
+                    matches!(
+                        lower.as_str(),
+                        "--recursive" | "--force" | "--verbose" | "-recurse" | "-force"
+                    ) || (word.len() > 1 && word[1..].chars().all(|c| "rRfvd".contains(c)))
+                }
+                "del" => matches!(lower.as_str(), "/f" | "/q" | "/s" | "-force" | "-recurse"),
+                _ => matches!(
+                    lower.as_str(),
+                    "-recurse" | "-force" | "-path" | "-literalpath" | "-r" | "-fo" | "-rf"
+                ),
+            };
+            if !known {
+                return None;
+            }
+            flagged = true;
+            continue;
+        }
+        // `HKCU:\x` and `env:X` are PowerShell drives, not files.
+        let drive = word
+            .split_once(':')
+            .is_some_and(|(d, _)| d.len() != 1 && !d.contains(['/', '\\']));
+        let home_of_other = word.starts_with('~')
+            && word != "~"
+            && !word.starts_with("~/")
+            && !word.starts_with("~\\");
+        if word.is_empty() || word.contains(',') || drive || home_of_other {
+            return None;
+        }
+        targets.push(word.clone());
+    }
+    let path_like = |t: &String| {
+        let t = t.as_str();
+        t.contains(['/', '\\'])
+            || t.starts_with('~')
+            || t.rsplit_once('.').is_some_and(|(_, ext)| {
+                (1..=10).contains(&ext.len())
+                    && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                    && ext.chars().any(|c| c.is_ascii_alphabetic())
+            })
+    };
+    (!targets.is_empty() && (flagged || targets.iter().all(path_like))).then_some(targets)
 }
 
 /// `powershell` / `pwsh` with `-EncodedCommand` or any prefix PowerShell
@@ -2077,6 +2172,11 @@ fn changes_boot(seg: &str, words: &[String], at: Option<usize>) -> bool {
 /// `cmd` is the command in lower case, `written` as it was written: git
 /// reads its verbs, and the shell its words, in the case they have.
 fn command_class(cmd: &str, written: &str) -> Option<HardClass> {
+    command_class_with(cmd, written, true)
+}
+
+/// [`command_class`]; with `deletes` off, a delete doesn't count.
+fn command_class_with(cmd: &str, written: &str, deletes: bool) -> Option<HardClass> {
     // A newline, `$(...)`, `<(...)` and backticks start another command too.
     let cmd = cmd.replace("$(", ";").replace("<(", ";").replace(">(", ";");
     let segs: Vec<&str> = cmd
@@ -2105,12 +2205,13 @@ fn command_class(cmd: &str, written: &str) -> Option<HardClass> {
         }
         let recycle_verb = seg.contains("invokeverb") && seg.contains("delete");
         let find_delete = h == "find" && seg.contains(" -delete");
-        if DELETE_HEADS.contains(&h)
-            || DELETE_PHRASES.iter().any(|p| seg.contains(p))
-            || recycle_verb
-            || find_delete
-            || seg.starts_with("git push --delete")
-            || seg.contains("git branch -d")
+        if deletes
+            && (DELETE_HEADS.contains(&h)
+                || DELETE_PHRASES.iter().any(|p| seg.contains(p))
+                || recycle_verb
+                || find_delete
+                || seg.starts_with("git push --delete")
+                || seg.contains("git branch -d"))
         {
             return Some(HardClass::Delete);
         }

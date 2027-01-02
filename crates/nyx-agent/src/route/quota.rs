@@ -1,6 +1,7 @@
 //! Quota detection: the wire half of `nyx_core::model_registry::quota`.
 //!
-//! [`run_quota_checks`] runs inside the registry refresh: each route that
+//! [`run_quota_checks`] runs inside the registry refresh, and [`QuotaPoll`]
+//! runs the same checks between refreshes: each route that
 //! is due (never checked, an error stamped a re-read, or the last check
 //! aged past ten minutes) is re-read from its own account endpoint —
 //! OpenRouter's `/api/v1/key`, xAI's `/v1/api-key` — and the parsed state
@@ -9,7 +10,7 @@
 //! `providers::call_model` calls with every reply in hand: rate-limit
 //! headers and usage on a success, the bench rules on a failure. Native
 //! xAI failures reach [`note_native_error`] from the route log, so a 402,
-//! 403 or 429 anywhere re-reads that route at the next refresh instead of
+//! 403 or 429 anywhere re-reads that route within a minute instead of
 //! waiting out the ten minutes.
 //!
 //! Detection is silent and automatic: no settings, no cards, no spans
@@ -21,6 +22,7 @@ use std::sync::Mutex;
 use nyx_core::model_registry::free_budget;
 use nyx_core::model_registry::quota::{
     anthropic_call_ticks, parse_xai_api_key, OpenRouterQuota, OpenRouterState, QuotaLedger,
+    XaiQuota, QUOTA_POLL_MS,
 };
 use nyx_core::model_registry::store::{load_quota, save_quota};
 use nyx_core::model_registry::Prices;
@@ -68,7 +70,7 @@ pub(super) fn update(
 fn apply_checked_quota(
     ledger: &mut QuotaLedger,
     openrouter: Option<OpenRouterQuota>,
-    xai: Option<nyx_core::model_registry::quota::XaiQuota>,
+    xai: Option<XaiQuota>,
     now_ms: u64,
 ) -> (bool, bool) {
     let mut changed = false;
@@ -94,42 +96,120 @@ fn apply_checked_quota(
 }
 
 pub fn run_quota_checks(config_dir: &Path, xai_bearer: Option<&str>, now_ms: u64) -> QuotaLedger {
+    let before = load_quota(config_dir);
+    let openrouter = before
+        .openrouter_due(now_ms)
+        .then(|| read_openrouter_due(config_dir, now_ms))
+        .flatten();
+    let xai = xai_bearer
+        .filter(|_| before.xai_due(now_ms))
+        .and_then(|b| read_xai(config_dir, b, now_ms));
+    if apply_reads(config_dir, openrouter, xai, now_ms) {
+        clear_xai_cooldowns(config_dir);
+    }
+    load_quota(config_dir)
+}
+
+/// The quota checks between refreshes. A route whose read failed waits out
+/// [`QUOTA_POLL_MS`] before the next try.
+#[derive(Debug, Clone, Default)]
+pub struct QuotaPoll {
+    openrouter_after_ms: u64,
+    xai_after_ms: u64,
+}
+
+impl QuotaPoll {
+    pub fn run(&mut self, config_dir: &Path, xai_bearer: Option<&str>, now_ms: u64) {
+        self.run_with(config_dir, now_ms, xai_bearer, &mut |b| {
+            read_xai(config_dir, b, now_ms)
+        });
+    }
+
+    fn run_with(
+        &mut self,
+        config_dir: &Path,
+        now_ms: u64,
+        xai_bearer: Option<&str>,
+        xai_read: &mut dyn FnMut(&str) -> Option<XaiQuota>,
+    ) {
+        let before = load_quota(config_dir);
+        let retry_ms = now_ms.saturating_add(QUOTA_POLL_MS);
+        let mut openrouter = None;
+        if before.openrouter_due(now_ms)
+            && now_ms >= self.openrouter_after_ms
+            && now_ms >= before.openrouter.limited_until_ms
+            && providers::load_providers(config_dir)
+                .iter()
+                .any(Provider::is_openrouter)
+        {
+            openrouter = read_openrouter_due(config_dir, now_ms);
+            if openrouter.is_none() {
+                self.openrouter_after_ms = retry_ms;
+            }
+        }
+        let mut xai = None;
+        if let Some(bearer) = xai_bearer.filter(|b| !b.trim().is_empty())
+            && before.xai_due(now_ms)
+            && now_ms >= self.xai_after_ms
+        {
+            xai = xai_read(bearer);
+            if xai.is_none() {
+                self.xai_after_ms = retry_ms;
+            }
+        }
+        if openrouter.is_none() && xai.is_none() {
+            return;
+        }
+        // The key's flags say nothing about credit or rate limits, so only a
+        // block that lifted ends the cooldowns a call just earned.
+        if apply_reads(config_dir, openrouter, xai, now_ms) && before.xai.blocked() {
+            clear_xai_cooldowns(config_dir);
+        }
+    }
+}
+
+fn read_openrouter_due(config_dir: &Path, now_ms: u64) -> Option<OpenRouterQuota> {
     // The account reads go out without the writer held, so a slow endpoint
     // never holds up a reply's note; what they found is applied under it.
-    let before = load_quota(config_dir);
     let mut openrouter = None;
-    if before.openrouter_due(now_ms) {
-        for p in providers::load_providers(config_dir) {
-            if !p.is_openrouter() || !providers::has_key(config_dir, &p.id) {
-                continue;
-            }
-            match read_openrouter(config_dir, &p, true, now_ms) {
-                Some(Ok(read)) => openrouter = Some(read),
-                Some(Err(why)) => note_openrouter_check(config_dir, &why, now_ms),
-                None => {}
-            }
+    for p in providers::load_providers(config_dir) {
+        if !p.is_openrouter() || !providers::has_key(config_dir, &p.id) {
+            continue;
+        }
+        match read_openrouter(config_dir, &p, true, now_ms) {
+            Some(Ok(read)) => openrouter = Some(read),
+            Some(Err(why)) => note_openrouter_check(config_dir, &why, now_ms),
+            None => {}
         }
     }
-    let mut xai = None;
-    if before.xai_due(now_ms) {
-        if let Some(bearer) = xai_bearer.filter(|b| !b.trim().is_empty()) {
-            if let Ok(v) = sources::fetch_xai_api_key(config_dir, bearer) {
-                xai = Some(parse_xai_api_key(&v, now_ms));
-            }
-        }
-    }
+    openrouter
+}
+
+fn read_xai(config_dir: &Path, bearer: &str, now_ms: u64) -> Option<XaiQuota> {
+    let v = sources::fetch_xai_api_key(config_dir, bearer).ok()?;
+    Some(parse_xai_api_key(&v, now_ms))
+}
+
+/// Save what the reads found. True when the xAI key read as not blocked.
+fn apply_reads(
+    config_dir: &Path,
+    openrouter: Option<OpenRouterQuota>,
+    xai: Option<XaiQuota>,
+    now_ms: u64,
+) -> bool {
     let mut xai_unblocked = false;
     update(config_dir, |ledger| {
         let (changed, unblocked) = apply_checked_quota(ledger, openrouter, xai, now_ms);
         xai_unblocked = unblocked;
         changed
     });
-    if xai_unblocked {
-        crate::credit_guard::clear_credit_cooldown("xai");
-        crate::credit_guard::clear_credit_cooldown("xai:oauth");
-        super::live::clear_xai_cool(config_dir);
-    }
-    load_quota(config_dir)
+    xai_unblocked
+}
+
+fn clear_xai_cooldowns(config_dir: &Path) {
+    crate::credit_guard::clear_credit_cooldown("xai");
+    crate::credit_guard::clear_credit_cooldown("xai:oauth");
+    super::live::clear_xai_cool(config_dir);
 }
 
 /// Read OpenRouter's account now, whether or not a check is due, and keep what
@@ -298,7 +378,7 @@ pub fn note_anthropic_reply(
 }
 
 /// A native (non-provider) call failed with an account-shaped status:
-/// the xAI route re-reads its key state at the next refresh. Provider
+/// the xAI route re-reads its key state at the next check. Provider
 /// models are skipped — `providers::call_model` already noted those.
 pub fn note_native_error(config_dir: &Path, model: &str, status: u16, now_ms: u64) {
     if !matches!(status, 402 | 403 | 429) {
@@ -542,5 +622,44 @@ mod tests {
         assert!(!unblocked);
         assert_eq!(ledger.openrouter_state(), OpenRouterState::Negative);
         assert!(ledger.xai.blocked());
+    }
+
+    #[test]
+    fn the_poll_backs_off_a_failed_xai_read_and_keeps_fresh_cooldowns() {
+        let dir = test_dir("quota-poll-xai");
+        let mut poll = QuotaPoll::default();
+        let mut reads = 0;
+        let mut at = |poll: &mut QuotaPoll, now: u64, blocked: Option<bool>| {
+            poll.run_with(&dir, now, Some(KEY), &mut |_| {
+                reads += 1;
+                blocked.map(|b| parse_xai_api_key(&json!({"team_blocked": b}), now))
+            });
+            reads
+        };
+        assert_eq!(at(&mut poll, NOON, None), 1);
+        assert_eq!(
+            at(&mut poll, NOON + 60_000, None),
+            1,
+            "waits after a failure"
+        );
+        let t = NOON + QUOTA_POLL_MS;
+        assert_eq!(at(&mut poll, t, Some(false)), 2);
+
+        let cooling = |now| crate::route::live::cooling(&dir, "grok-4.7", now);
+        crate::route::live::cool_down(&dir, "grok-4.7", t + 30_000);
+        note_native_error(&dir, "grok-4.7", 402, t + 1);
+        assert_eq!(at(&mut poll, t + 60_000, Some(false)), 3);
+        assert_eq!(load_quota(&dir).xai.checked_at_ms, t + 60_000);
+        assert!(cooling(t + 60_000));
+
+        note_native_error(&dir, "grok-4.7", 403, t + 60_001);
+        assert_eq!(at(&mut poll, t + 120_000, Some(true)), 4);
+        assert!(load_quota(&dir).xai_blocked());
+        let later = t + 120_000 + QUOTA_POLL_MS;
+        crate::route::live::cool_down(&dir, "grok-4.7", later);
+        assert_eq!(at(&mut poll, later, Some(false)), 5);
+        assert!(!load_quota(&dir).xai_blocked());
+        assert!(!cooling(later), "a lifted block ends the cooldown");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

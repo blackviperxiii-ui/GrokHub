@@ -327,7 +327,7 @@ fn ac1_local_only_routes_strictly_local_and_never_escalates_to_frontier() {
 }
 
 #[test]
-fn ac3_checkpoint_commits_on_work_branch_and_never_commits_on_main() {
+fn ac3_checkpoint_never_commits_on_main_or_a_work_branch() {
     let root = scratch_dir("ac3-checkpoint");
     let cfg = root.join("config");
     let repo = root.join("repo");
@@ -345,14 +345,14 @@ fn ac3_checkpoint_commits_on_work_branch_and_never_commits_on_main() {
     )
     .unwrap();
     assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), head_on_main);
-    assert_eq!(main_entry.strategy, BackupStrategy::GitStash);
+    assert_eq!(main_entry.strategy, BackupStrategy::GitSnapshot);
     // Working tree stayed intact for the upcoming action.
     assert_eq!(
         fs::read_to_string(repo.join("app.txt")).unwrap(),
         "dirty on main\n"
     );
 
-    // Switch to a work branch: checkpoint commits directly on the work branch.
+    // A work branch is left alone too: the snapshot sits beside it.
     git_in(&repo, &["checkout", "-b", "work/feature-1"]);
     let head_before = git_in(&repo, &["rev-parse", "HEAD"]);
     let work_entry = checkpoint_before_risky_step(
@@ -362,10 +362,19 @@ fn ac3_checkpoint_commits_on_work_branch_and_never_commits_on_main() {
         "Before overwrite: write app.txt",
     )
     .unwrap();
-    assert_eq!(work_entry.strategy, BackupStrategy::GitCommit);
+    assert_eq!(work_entry.strategy, BackupStrategy::GitSnapshot);
     assert_eq!(work_entry.branch.as_deref(), Some("work/feature-1"));
-    assert_ne!(git_in(&repo, &["rev-parse", "HEAD"]), head_before);
-    assert_eq!(work_entry.ref_value, git_in(&repo, &["rev-parse", "HEAD"]));
+    assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), head_before);
+    let saved = &work_entry.ref_value;
+    assert_eq!(
+        git_in(&repo, &["rev-parse", &format!("{saved}^")]),
+        head_before
+    );
+    assert_eq!(
+        git_in(&repo, &["show", &format!("{saved}:app.txt")]),
+        "dirty on main"
+    );
+    assert_eq!(git_in(&repo, &["stash", "list"]), "");
 }
 
 #[test]
@@ -570,7 +579,7 @@ fn ac5_dry_run_delete_creates_backup_before_tool_runs_and_classifies_all_risky_k
         "run_terminal_command",
         r#"{"command":"rm important.txt"}"#,
     );
-    let backup = create_backup(&cfg, &folder, kind, &label).unwrap();
+    let backup = checkpoint_before_risky_step(&cfg, &folder, kind, &label).unwrap();
     timeline.push("backup_created");
     assert_eq!(backup.strategy, BackupStrategy::FolderCopy);
     assert!(backup.ref_value.starts_with(".loadout-backups/"));
@@ -623,11 +632,14 @@ fn ac6_retention_limit_only_warns_and_never_auto_deletes_backups() {
     )
     .unwrap();
 
-    let b1 = create_backup(&cfg, &folder, RiskyActionKind::Overwrite, "backup 1").unwrap();
-    let b2 = create_backup(&cfg, &folder, RiskyActionKind::Overwrite, "backup 2").unwrap();
+    let b1 = checkpoint_before_risky_step(&cfg, &folder, RiskyActionKind::Overwrite, "backup 1")
+        .unwrap();
+    let b2 = checkpoint_before_risky_step(&cfg, &folder, RiskyActionKind::Overwrite, "backup 2")
+        .unwrap();
     assert_eq!(list_backups(&cfg, &folder).retention_warning, None);
 
-    let b3 = create_backup(&cfg, &folder, RiskyActionKind::Overwrite, "backup 3").unwrap();
+    let b3 = checkpoint_before_risky_step(&cfg, &folder, RiskyActionKind::Overwrite, "backup 3")
+        .unwrap();
     let listed = list_backups(&cfg, &folder);
     assert_eq!(
         listed.backups.len(),
@@ -743,7 +755,7 @@ fn a_stash_checkpoint_keeps_file_bytes_under_autocrlf() {
         "Before overwrite: write app.txt",
     )
     .unwrap();
-    assert_eq!(entry.strategy, BackupStrategy::GitStash);
+    assert_eq!(entry.strategy, BackupStrategy::GitSnapshot);
     assert_eq!(fs::read(repo.join("app.txt")).unwrap(), b"dirty on main\n");
     assert_eq!(fs::read(repo.join("crlf.txt")).unwrap(), b"kept as is\r\n");
 
@@ -765,14 +777,14 @@ fn ac5_and_ac6_git_repo_backup_and_one_click_restore_preserves_backup() {
     fs::write(repo.join("app.txt"), "work in progress\n").unwrap();
     fs::write(repo.join("extra.txt"), "untracked note\n").unwrap();
 
-    let backup = create_backup(
+    let backup = checkpoint_before_risky_step(
         &cfg,
         &repo,
         RiskyActionKind::GitDiscard,
         "Before git reset: git reset --hard HEAD",
     )
     .unwrap();
-    assert_eq!(backup.strategy, BackupStrategy::GitStash);
+    assert_eq!(backup.strategy, BackupStrategy::GitSnapshot);
 
     // Simulate destructive action wiping the working tree.
     git_in(&repo, &["reset", "--hard", "HEAD"]);

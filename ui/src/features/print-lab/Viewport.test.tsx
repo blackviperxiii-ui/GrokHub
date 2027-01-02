@@ -300,4 +300,57 @@ describe("Viewport", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(alertSpy).not.toHaveBeenCalled();
   });
+
+  it("shows the fallback with Lay out and slice for oversized 3MFs and clears it when switching", async () => {
+    const { PreviewTooLargeError } = await import("./loadMesh");
+    const user = userEvent.setup();
+    const onSlice = vi.fn();
+    const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    vi.mocked(api.printLabModels).mockResolvedValue([
+      { name: "big-sliced.3mf", format: "3mf" },
+      { name: "no-thumb.3mf", format: "3mf" },
+      { name: "bad-path.3mf", format: "3mf" },
+      { name: "bracket.stl", format: "stl" },
+    ]);
+    const enc = (s: string) => new TextEncoder().encode(s).buffer as ArrayBuffer;
+    vi.mocked(api.printLabPreview).mockImplementation(async (name) => enc(name ?? "sample"));
+    vi.mocked(loadMesh).mockImplementation(async (_format, bytes) => {
+      const name = new TextDecoder().decode(bytes);
+      if (name === "big-sliced.3mf") throw new PreviewTooLargeError({ thumbnail: png });
+      if (name === "no-thumb.3mf") throw new PreviewTooLargeError({ thumbnail: null });
+      if (name === "bad-path.3mf") throw new Error("Invalid file path in 3MF archive.");
+      return boxModel(20, 20, 20).mesh;
+    });
+
+    render(<Viewport onSlice={onSlice} />);
+    await user.click(await screen.findByRole("button", { name: "Open big-sliced.3mf" }));
+    const img = await screen.findByRole("img", { name: "Preview thumbnail for big-sliced.3mf" });
+    expect(img).toHaveAttribute("src", png);
+    expect(screen.getByRole("status")).toHaveTextContent("Preview skipped — slicing still works");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    const sliceBtn = screen.getByRole("button", { name: "Lay out and slice" });
+    await user.click(sliceBtn);
+    expect(onSlice).toHaveBeenCalledWith({
+      model: "big-sliced.3mf",
+      pose: { rx: 0, ry: 0, rz: 0 },
+      machine: expect.any(String),
+    });
+
+    // Without a thumbnail, renders text-only fallback + slice button.
+    await user.click(screen.getByRole("button", { name: "Open no-thumb.3mf" }));
+    await waitFor(() => expect(screen.queryByRole("img", { name: /Preview thumbnail for/ })).not.toBeInTheDocument());
+    expect(screen.getByRole("status")).toHaveTextContent("Preview skipped — slicing still works");
+    expect(screen.getByRole("button", { name: "Lay out and slice" })).toBeEnabled();
+
+    // Unsafe path remains an alert with no slice button.
+    await user.click(screen.getByRole("button", { name: "Open bad-path.3mf" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Invalid file path in 3MF archive.");
+    expect(screen.queryByRole("button", { name: "Lay out and slice" })).not.toBeInTheDocument();
+
+    // Normal model clears previous state and shows the scene.
+    await user.click(screen.getByRole("button", { name: "Open bracket.stl" }));
+    expect(await screen.findByTestId("scene")).toBeInTheDocument();
+    expect(screen.queryByText("Preview skipped — slicing still works")).not.toBeInTheDocument();
+  });
 });
