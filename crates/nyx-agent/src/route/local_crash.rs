@@ -71,6 +71,55 @@ impl CrashAdvice {
         }
         self
     }
+
+    /// Fit the card to this setup: every card can retry, only a `pinned`
+    /// model goes back to Auto, and the standard Vulkan engine is offered
+    /// only with `vulkan_fallback`, when it would replace a CUDA or ROCm one.
+    /// Apply before [`Self::beside_memory_fixes`].
+    pub fn for_setup(mut self, pinned: bool, vulkan_fallback: bool) -> Self {
+        use CrashActionKind::{BackToAuto, RetryStart, SwitchSmallerModel, SwitchToVulkan};
+        let mut swaps = Vec::new();
+        if !vulkan_fallback {
+            self.actions.retain(|a| a.kind != SwitchToVulkan);
+            swaps.extend([
+                (
+                    "Lowering the context, switching to the standard Vulkan engine, or running on CPU",
+                    "Lowering the context or running on CPU",
+                ),
+                (
+                    "Install the standard Vulkan engine, rescan hardware",
+                    "Rescan hardware",
+                ),
+            ]);
+        }
+        // Nothing here names a smaller model, so that button is Back to Auto.
+        self.actions
+            .retain(|a| !matches!(a.kind, SwitchSmallerModel | BackToAuto));
+        if !self.actions.iter().any(|a| a.kind == RetryStart) {
+            self.actions.push(CrashAction::new(RetryStart, "Try again"));
+        }
+        if pinned {
+            self.actions
+                .push(CrashAction::new(BackToAuto, "Back to Auto"));
+        } else {
+            swaps.extend([
+                (" or switch back to Auto", ""),
+                (" or return to Auto", ""),
+                (
+                    ", or go back to Auto to use another model",
+                    ", or pick another model",
+                ),
+                (
+                    ", update the engine, or go back to Auto",
+                    " or update the engine",
+                ),
+            ]);
+        }
+        for (from, to) in swaps {
+            self.detail = self.detail.replace(from, to);
+        }
+        self
+    }
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -511,6 +560,77 @@ mod tests {
             false,
         );
         assert_eq!(served.kind, CrashKind::Unknown);
+    }
+
+    #[test]
+    fn vulkan_is_offered_only_where_it_replaces_a_cuda_or_rocm_engine() {
+        use CrashActionKind::*;
+        let reset = classify_on(
+            "linux",
+            "server crashed",
+            "VK_ERROR_DEVICE_LOST",
+            None,
+            false,
+        );
+        let standard = reset.clone().for_setup(true, false);
+        assert_eq!(
+            kinds(&standard),
+            [LowerContext, RunOnCpu, RetryStart, BackToAuto]
+        );
+        assert_eq!(
+            standard.detail,
+            "The GPU stopped responding or the driver reset it (TDR / device lost). Lowering the context or running on CPU avoids the hang."
+        );
+        assert_eq!(
+            kinds(&reset.for_setup(true, true)),
+            [
+                LowerContext,
+                SwitchToVulkan,
+                RunOnCpu,
+                RetryStart,
+                BackToAuto
+            ]
+        );
+
+        let backend = classify_on("windows", "GPU backend failed", "", None, false);
+        let standard = backend.for_setup(false, false);
+        assert_eq!(kinds(&standard), [RescanHardware, RunOnCpu, RetryStart]);
+        assert_eq!(
+            standard.detail,
+            "The GPU backend library or driver could not initialize. Rescan hardware, or run on CPU."
+        );
+    }
+
+    #[test]
+    fn every_fitted_card_retries_and_only_a_pin_goes_back_to_auto() {
+        use CrashActionKind::*;
+        let oom = classify_on("linux", "out of memory", "", None, false);
+        let pinned = oom.clone().for_setup(true, false);
+        assert_eq!(kinds(&pinned), [LowerContext, RetryStart, BackToAuto]);
+        assert_eq!(pinned.actions[2].label, "Back to Auto");
+        assert_eq!(
+            kinds(&oom.for_setup(false, false)),
+            [LowerContext, RetryStart]
+        );
+
+        let port = classify_on("linux", "address already in use", "", None, false);
+        assert_eq!(port.clone().for_setup(true, false), port);
+        assert_eq!(
+            port.for_setup(false, false).detail,
+            "Another process is holding the port the local server tried to use. Retry on a free port."
+        );
+        for err in [
+            "",
+            "GPU hang",
+            "GPU backend failed",
+            "unknown model architecture",
+            "failed to load model",
+        ] {
+            let auto = classify_on("linux", err, "", None, true).for_setup(false, true);
+            assert!(kinds(&auto).contains(&RetryStart), "{err}");
+            assert!(!kinds(&auto).contains(&BackToAuto), "{err}");
+            assert!(!auto.detail.contains("Auto"), "{}", auto.detail);
+        }
     }
 
     #[test]

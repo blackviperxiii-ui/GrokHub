@@ -365,7 +365,7 @@ fn a_json_rpc_error_and_its_replay_reach_the_model_inside_the_fence() {
         rows,
         vec![("failed".to_string(), "bad args (-32602)".to_string())]
     );
-    // The error dropped the connection; the next call replays the saved error.
+    // The connection stays up, so the next call gets the same answer.
     let (output, rows) = run_call_rows(&dir);
     assert_fenced_error(&output, "bad args (-32602)");
     assert_eq!(

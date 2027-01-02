@@ -37,6 +37,8 @@ static KWS_ENGINE: LazyLock<Mutex<Box<dyn AcousticKwsEngine>>> =
 /// Optional local on-device KWS callback registered by downstream speech stages.
 type KwsHook = Box<dyn FnMut(&[i16]) -> Option<String> + Send>;
 static KWS_HOOK: Mutex<Option<KwsHook>> = Mutex::new(None);
+/// [`set_kws_engine`] replaced the built-in engine, which has no templates.
+static ENGINE_SET: AtomicBool = AtomicBool::new(false);
 /// Whether voice mode holds the mic, kept even before a listener exists so a
 /// listener built later starts paused.
 static VOICE_BUSY: AtomicBool = AtomicBool::new(false);
@@ -79,6 +81,7 @@ fn reset_listener() {
     *slot = None;
     *KWS_HOOK.lock().unwrap_or_else(|err| err.into_inner()) = None;
     *KWS_ENGINE.lock().unwrap_or_else(|err| err.into_inner()) = Box::new(LocalAcousticKws::new());
+    ENGINE_SET.store(false, Ordering::SeqCst);
     vad_gate().clear_audio();
     *vad_gate() = WakeVadGate::new();
     VOICE_BUSY.store(false, Ordering::SeqCst);
@@ -105,6 +108,8 @@ pub struct Page {
     pub allow_in_games: bool,
     pub game_muted: bool,
     pub listening_active: bool,
+    /// A detector is installed. Without one nothing listens.
+    pub available: bool,
     /// Built-in defaults shown when the saved lists are empty.
     pub default_phrases: Vec<String>,
     pub default_stop: Vec<String>,
@@ -159,10 +164,21 @@ fn phase_label(phase: WakePhase) -> &'static str {
     }
 }
 
+/// Whether anything installed can hear a wake phrase.
+fn has_detector() -> bool {
+    ENGINE_SET.load(Ordering::SeqCst)
+        || KWS_HOOK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some()
+}
+
 fn page_of(listen: &WakeListener) -> Page {
     let cfg = &listen.config;
     let game_muted = OsGameState.game_active() && !cfg.allow_in_games;
-    let listening_active = cfg.consent.mic
+    let available = has_detector();
+    let listening_active = available
+        && cfg.consent.mic
         && cfg.enabled
         && listen.phase() != WakePhase::Off
         && !listen.voice_busy()
@@ -187,6 +203,7 @@ fn page_of(listen: &WakeListener) -> Page {
         allow_in_games: cfg.allow_in_games,
         game_muted,
         listening_active,
+        available,
         default_phrases: effective_phrases(&WakeConfig::default()),
         default_stop: effective_stop(&WakeConfig::default()),
         privacy: "Wake listening stays on this computer. Mic access is opt-in; audio for wake matching is never sent to the cloud."
@@ -257,7 +274,10 @@ fn arm_if_listening_enabled(listen: &mut WakeListener) {
 }
 
 fn capture_should_run(listen: &WakeListener) -> bool {
-    listen.config.consent.mic && listen.config.enabled && listen.phase() != WakePhase::Off
+    listen.config.consent.mic
+        && listen.config.enabled
+        && listen.phase() != WakePhase::Off
+        && has_detector()
 }
 
 fn with_listener<F, T>(config_dir: &Path, f: F) -> Result<T, String>
@@ -296,10 +316,7 @@ pub fn load(config_dir: &Path) -> Result<Page, String> {
     })?;
     // Sync the background capture thread only after releasing STORE and LISTENER,
     // avoiding an AB-BA deadlock when the capture thread calls push_pcm_16k().
-    #[cfg(not(test))]
     set_capture_loop(config_dir, should_run);
-    #[cfg(test)]
-    let _ = should_run;
     Ok(page)
 }
 
@@ -358,10 +375,7 @@ pub fn act(config_dir: &Path, act: Act) -> Result<Page, String> {
     })?;
     // Sync the background capture thread only after releasing STORE and LISTENER,
     // avoiding an AB-BA deadlock when the capture thread calls push_pcm_16k().
-    #[cfg(not(test))]
     set_capture_loop(config_dir, should_run);
-    #[cfg(test)]
-    let _ = should_run;
     Ok(page)
 }
 
@@ -417,6 +431,7 @@ pub fn set_kws_engine(engine: Box<dyn AcousticKwsEngine>) -> Result<(), String> 
         ));
     }
     *KWS_ENGINE.lock().unwrap_or_else(|err| err.into_inner()) = engine;
+    ENGINE_SET.store(true, Ordering::SeqCst);
     Ok(())
 }
 
@@ -590,10 +605,16 @@ pub fn push_pcm_resampled(
     push_pcm_16k(config_dir, &mono_16k)
 }
 
-#[cfg(not(test))]
 fn set_capture_loop(config_dir: &Path, should_run: bool) {
     if should_run {
+        #[cfg(not(test))]
         start_capture_loop(config_dir.to_path_buf());
+        // Tests record the start without opening a mic.
+        #[cfg(test)]
+        {
+            let _ = config_dir;
+            CAPTURE_RUNNING.store(true, Ordering::SeqCst);
+        }
     } else {
         stop_capture_loop();
     }
@@ -1094,6 +1115,37 @@ mod tests {
         assert_eq!(page.phase, "armed");
         let hit = feed_local(&root, "hey cabin").unwrap();
         assert_eq!(hit.kind, "start_turn");
+        reset_listener();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nothing_listens_until_a_detector_is_installed() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_listener();
+        let root = temp_config("no-detector");
+        save_listening_on(&root);
+        assert!(!CAPTURE_RUNNING.load(Ordering::SeqCst));
+        reset_listener();
+        let page = load(&root).unwrap();
+        assert!(page.mic_consent && page.enabled, "saved choices are kept");
+        assert_eq!((page.available, page.listening_active), (false, false));
+        assert!(!CAPTURE_RUNNING.load(Ordering::SeqCst));
+        assert!(set_kws_engine(Box::new(NonCommercialKws)).is_err());
+        assert!(!load(&root).unwrap().available);
+
+        set_kws_hook(Some(Box::new(|_| None)));
+        let page = load(&root).unwrap();
+        let live = !OsPower.on_battery() && !OsGameState.game_active();
+        assert_eq!((page.available, page.listening_active), (true, live));
+        assert!(CAPTURE_RUNNING.load(Ordering::SeqCst));
+        set_kws_hook(None);
+        assert!(!load(&root).unwrap().available);
+        assert!(!CAPTURE_RUNNING.load(Ordering::SeqCst));
+
+        set_kws_engine(Box::new(LocalAcousticKws::new())).unwrap();
+        assert!(load(&root).unwrap().available);
+        assert!(CAPTURE_RUNNING.load(Ordering::SeqCst));
         reset_listener();
         let _ = std::fs::remove_dir_all(&root);
     }

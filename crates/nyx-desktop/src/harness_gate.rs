@@ -71,6 +71,7 @@ pub(crate) fn handle_desk_line<B: DesktopBackend>(
                     match hx::prepare_tool_backup(dir, None, class, &c.tool, &c.args.to_string()) {
                         Ok(manifest)
                             if hx::is_typed_delete_tool(&c.tool)
+                                && manifest.class == hx::HardClass::Delete.as_str()
                                 && manifest.strategy == hx::BackupStrategy::FileSnapshot =>
                         {
                             match hx::execute_file_snapshot_delete(dir, &manifest.action_id) {

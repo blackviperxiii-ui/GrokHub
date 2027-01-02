@@ -459,6 +459,13 @@ fn load_cached_hardware(config_dir: &Path) -> Option<CachedHardware> {
     Some(disk)
 }
 
+/// The GPUs of a fresh cached hardware profile, without scanning.
+pub(crate) fn cached_gpus(config_dir: &Path) -> Option<Vec<Gpu>> {
+    load_cached_hardware(config_dir)
+        .filter(|c| nyx_core::now_ms().saturating_sub(c.scanned_at_ms) < HARDWARE_CACHE_TTL_MS)
+        .map(|c| c.machine.gpus)
+}
+
 /// Drops both in-memory and on-disk cached hardware for `config_dir`.
 pub fn invalidate_hardware_cache(config_dir: &Path) {
     mem_cache()
@@ -1118,8 +1125,13 @@ fn set_preferred_with<T>(
 ) -> Result<T, String> {
     let preferred = preferred.trim().to_string();
     let mut config = load(config_dir).clamped(max_threads());
+    let was_pinned = !config.preferred_model.is_empty();
     config.preferred_model = preferred.clone();
     save(config_dir, &config)?;
+    // The pin held Keep loaded on; Auto starts without it.
+    if was_pinned && preferred.is_empty() {
+        local_sidecar::set_keep_loaded(false);
+    }
     // Auto lets Dynamic pick per task; a model picked by hand answers every task.
     local_task::set_dynamic(config_dir, preferred.is_empty())?;
     local_sidecar::clear_paths_cache();
@@ -1468,15 +1480,19 @@ fn view_with(
         local_sidecar::runtime(config_dir),
         local_sidecar::Runtime::Loading
     ) || loading_step.is_some();
-    let load_error = if config.preferred_model.trim().is_empty() {
-        None
+    let start_error = || match local_sidecar::runtime(config_dir) {
+        local_sidecar::Runtime::Error(why) => Some(why),
+        _ => None,
+    };
+    let pinned = !config.preferred_model.trim().is_empty();
+    let load_error = if pinned {
+        pin_problem
+            .or_else(take_manual_load_error)
+            .or_else(start_error)
+    } else if crate::local_use::is_on(config_dir) && !local_gov::paused() {
+        start_error()
     } else {
-        pin_problem.or_else(take_manual_load_error).or_else(|| {
-            match local_sidecar::runtime(config_dir) {
-                local_sidecar::Runtime::Error(why) => Some(why),
-                _ => None,
-            }
-        })
+        None
     };
     let memory_fix = crate::local_use::is_on(config_dir)
         .then(|| nyx_agent::route::local_oom::offer(config_dir))
@@ -1492,7 +1508,8 @@ fn view_with(
         .is_some_and(|m| m.badges.contains(&"moe"));
     let crash_advice = load_error.as_deref().map(|err| {
         let log = local_sidecar::latest_server_log(config_dir);
-        let advice = nyx_agent::route::local_crash::classify(err, &log, vk_hint.as_deref(), is_moe);
+        let advice = nyx_agent::route::local_crash::classify(err, &log, vk_hint.as_deref(), is_moe)
+            .for_setup(pinned, local_engine::standard_engine(config_dir).is_some());
         memory_fix::crash_advice(advice, memory_fix.as_ref())
     });
     let doctor_verdict = match &doc_report.verdict {
@@ -1605,6 +1622,66 @@ pub fn save_view(config_dir: &Path, config: LocalAiConfig) -> Result<LocalAiView
     save_view_with(config_dir, config, true, refreshed)
 }
 
+/// [`save_view`] for a crash-card fix: the model then starts again with the
+/// saved choices. The pin and Dynamic stay as they are.
+pub fn save_and_reload(config_dir: &Path, config: LocalAiConfig) -> Result<LocalAiView, String> {
+    save_and_reload_with(
+        config_dir,
+        config,
+        local_sidecar::ensure_preferred,
+        local_sidecar::ensure_global,
+        refreshed,
+    )
+}
+
+fn save_and_reload_with(
+    config_dir: &Path,
+    config: LocalAiConfig,
+    ensure: impl FnOnce(&Path) -> Result<local_sidecar::PreferredEnsure, String>,
+    ensure_auto: impl FnOnce(&Path) -> Result<(), String>,
+    refresh: impl FnOnce(&Path) -> LocalAiView,
+) -> Result<LocalAiView, String> {
+    store_page(config_dir, config)?;
+    // The breaker guards automatic starts; this one was asked for.
+    local_gov::reset_breaker();
+    if local_sidecar::in_flight() > local_sidecar::background_in_flight() {
+        local_gov::request_restart();
+    } else {
+        local_sidecar::stop_global();
+    }
+    nyx_agent::route::local::clear_start_error();
+    let pinned = load(config_dir).preferred_model.trim().to_string();
+    if !pinned.is_empty() {
+        return set_preferred_with(config_dir, &pinned, ensure, refresh);
+    }
+    if !crate::local_use::is_on(config_dir) {
+        return Ok(refresh(config_dir));
+    }
+    local_sidecar::clear_paths_cache();
+    local_sidecar::clear_refusals();
+    match ensure_auto(config_dir) {
+        // A failed start is on the page; a refusal to start is not.
+        Err(err)
+            if !matches!(
+                local_sidecar::runtime(config_dir),
+                local_sidecar::Runtime::Error(_)
+            ) =>
+        {
+            Err(err)
+        }
+        _ => Ok(refresh(config_dir)),
+    }
+}
+
+/// Writes the page's choices. Only [`set_preferred`] changes the pin, so a
+/// page read before the pin changed can't undo that.
+fn store_page(config_dir: &Path, config: LocalAiConfig) -> Result<(), String> {
+    let _held = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = with_files_added_since(config_dir, config);
+    config.preferred_model = load(config_dir).preferred_model;
+    save_locked(config_dir, &config.clamped(max_threads()))
+}
+
 fn save_view_with(
     config_dir: &Path,
     config: LocalAiConfig,
@@ -1612,11 +1689,7 @@ fn save_view_with(
     refresh: impl FnOnce(&Path) -> LocalAiView,
 ) -> Result<LocalAiView, String> {
     let before = watch_model_change.then(|| local_sidecar::find_model(config_dir));
-    {
-        let _held = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let config = with_files_added_since(config_dir, config);
-        save_locked(config_dir, &config.clamped(max_threads()))?;
-    }
+    store_page(config_dir, config)?;
     // A newly added (or removed) model file loads on the next request, not
     // after a restart.
     if let Some(before) = before

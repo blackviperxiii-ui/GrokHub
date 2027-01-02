@@ -1,0 +1,4 @@
+- Chat: deleting a reply removes all of it, messages sent with pictures or files and regenerated messages delete on the first try, and reactions stay on the right message afterwards.
+- Chat: chats started from a Pulse card now appear in History and can be reopened, cleared and deleted, including ones started earlier.
+- Chat: a reopened queued message shows only what was typed.
+- Chat: deleted chats no longer appear in Artifacts or feed Reflect and the nightly review unless they are restored.

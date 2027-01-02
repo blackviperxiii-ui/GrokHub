@@ -78,6 +78,11 @@ fn blender_here(gate: &Gate) -> bool {
     look_on(gate) && blender::installed()
 }
 
+/// Only with a ComfyUI server that has the 3D nodes.
+fn gen3d_on(gate: &Gate) -> bool {
+    not_readonly(gate) && cad::gen3d_available()
+}
+
 /// Only once the person has a routine the chat may start, so other lists stay
 /// as they were.
 fn routines_on(gate: &Gate) -> bool {
@@ -356,7 +361,7 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: cad::STATUS,
-            blurb: "Check local CAD and Gen3D readiness",
+            blurb: "Check local CAD readiness",
             defer: true,
             schema: cad::status_schema,
             visible: always,
@@ -733,7 +738,7 @@ pub fn action_defs() -> &'static [ToolDef] {
             blurb: "Generate a local 3D mesh via ComfyUI",
             defer: true,
             schema: cad::gen3d_schema,
-            visible: not_readonly,
+            visible: gen3d_on,
         },
         ToolDef {
             name: cad::REPAIR_EXPORT,

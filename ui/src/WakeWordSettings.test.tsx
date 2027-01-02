@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PersonalityPage, Preset, WakeWordPage } from "./api";
@@ -16,6 +16,7 @@ const basePage = (): WakeWordPage => ({
   allowInGames: false,
   gameMuted: false,
   listeningActive: false,
+  available: true,
   defaultPhrases: ["hey loadout", "hey grok"],
   defaultStop: ["stop listening", "that's enough", "cancel"],
   privacy:
@@ -245,4 +246,18 @@ describe("WakeWordSettings", () => {
     expect(document.body.textContent).not.toMatch(/pre-roll|armed|in_turn|Phase:/);
   });
 
+  it("offers nothing when no wake detector is installed", async () => {
+    api.getWakeWord.mockResolvedValue({
+      ...basePage(),
+      micConsent: true,
+      enabled: true,
+      phase: "armed",
+      available: false,
+    });
+    const { container } = render(<WakeWordSettings />);
+    await act(async () => {});
+    expect(api.getWakeWord).toHaveBeenCalled();
+    expect(screen.queryByText(/starts a chat/)).toBeNull();
+    expect(container).toBeEmptyDOMElement();
+  });
 });

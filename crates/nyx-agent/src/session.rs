@@ -1862,8 +1862,9 @@ fn fork_headers() -> Vec<(String, String)> {
 pub enum Forget<'a> {
     /// That user message.
     Ask { text: &'a str, later: usize },
-    /// The reply after that user message: its assistant messages, tool calls
-    /// and tool results, up to the next user message. `None` is the reply
+    /// The reply after that user message: its assistant messages, tool calls,
+    /// tool results and hidden steering notes, up to the next user message
+    /// the transcript shows. `None` is the reply
     /// before any user message.
     Reply { ask: Option<(&'a str, usize)> },
 }
@@ -1904,27 +1905,31 @@ pub fn forget_message(id: &str, what: Forget<'_>) -> Result<Forgotten, String> {
         }
         let mut info = load_locked(&id)?;
         let visible = visible_slots(&info.records);
-        // An ask goes out as typed, or with a note the app put before or after it
-        // (a resume recap, a skill's follow-up). Exact matches win; the wrapped
-        // ones count only when there aren't enough exact ones to reach `later`.
-        let asks: Vec<(usize, String)> = visible
+        // An ask goes out as typed, with files attached, or with a note the
+        // app put before or after it (a resume recap, a skill's follow-up).
+        // The same typed words win, attached files or not, newest first; the
+        // wrapped ones count only when there aren't enough of those to reach
+        // `later`.
+        let asks: Vec<(usize, String, String)> = visible
             .iter()
             .enumerate()
-            .filter_map(|(i, (_, item))| user_text(item).map(|t| (i, squash(&t))))
+            .filter_map(|(i, (_, item))| shown_ask(item).map(|t| (i, ask_key(&t), squash(&t))))
             .collect();
         let ask_at = |text: &str, later: usize| -> Option<usize> {
-            let want = squash(text);
+            let text = shown_user_text(text);
+            let want = squash(&text);
             if want.is_empty() {
                 return None;
             }
-            let pick = |hit: &dyn Fn(&str) -> bool| {
+            let key = ask_key(&text);
+            let pick = |hit: &dyn Fn(&str, &str) -> bool| {
                 asks.iter()
-                    .filter(|(_, t)| hit(t))
-                    .map(|(i, _)| *i)
+                    .filter(|(_, k, t)| hit(k, t))
+                    .map(|(i, _, _)| *i)
                     .rev()
                     .nth(later)
             };
-            pick(&|t| t == want).or_else(|| pick(&|t| wraps(t, &want)))
+            pick(&|k, _| k == key).or_else(|| pick(&|_, t| wraps(t, &want)))
         };
         let doomed: Vec<Slot> = match what {
             Forget::Ask { text, later } => match ask_at(text, later) {
@@ -1938,12 +1943,21 @@ pub fn forget_message(id: &str, what: Forget<'_>) -> Result<Forgotten, String> {
                 };
                 match start {
                     Some(start) => {
-                        let mut reply: Vec<Slot> = visible[start..]
+                        let span: Vec<&(Slot, InputItem)> = visible[start..]
                             .iter()
-                            .take_while(|(_, item)| user_text(item).is_none())
-                            .filter(|(_, item)| is_reply_item(item))
-                            .map(|(slot, _)| *slot)
+                            .take_while(|(_, item)| {
+                                shown_ask(item).is_none()
+                                    && !crate::compact::is_compaction_message(item)
+                            })
                             .collect();
+                        let mut reply: Vec<Slot> = if span.iter().any(|(_, i)| is_reply_item(i)) {
+                            span.into_iter()
+                                .filter(|(_, item)| is_reply_item(item) || is_steering_note(item))
+                                .map(|(slot, _)| *slot)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         let ask = start.checked_sub(1).map(|i| visible[i].0);
                         let thoughts = reply_thoughts(&info.records, ask, &reply);
                         reply.extend(thoughts);
@@ -1956,8 +1970,9 @@ pub fn forget_message(id: &str, what: Forget<'_>) -> Result<Forgotten, String> {
         if doomed.is_empty() {
             return Ok(Forgotten::NotSaved);
         }
-        let id_map = message_id_remap(&visible, &doomed);
-        drop_slots(&mut info.records, &doomed);
+        let before = numbered_slots(&info);
+        let moved = drop_slots(&mut info.records, &doomed);
+        let id_map = message_id_remap(&before, &moved, &numbered_slots(&info));
         remap_post_compaction_metadata(&mut info.records, &id_map);
         write_session(&info)?;
         Ok(Forgotten::Removed)
@@ -1968,22 +1983,69 @@ pub fn forget_message(id: &str, what: Forget<'_>) -> Result<Forgotten, String> {
     Ok(forgot)
 }
 
-fn message_id_remap(visible: &[(Slot, InputItem)], doomed: &[Slot]) -> HashMap<String, String> {
-    let mut id_map = HashMap::new();
-    let mut old_idx = 0usize;
-    let mut new_idx = 0usize;
-    for (slot, item) in visible {
-        if !is_shown_message(item) {
+/// Where each message the chat numbers `m-0`, `m-1`, … is stored: the
+/// messages [`shown_rows`] shows, less the ones the shell's transcript
+/// (`history::lines`) leaves out.
+fn numbered_slots(info: &SessionInfo) -> Vec<Option<Slot>> {
+    let mut last_ask = String::new();
+    let mut out = Vec::new();
+    for (slot, row) in slotted_rows(info) {
+        let ShownRow::Message { role, text } = row else {
+            continue;
+        };
+        if nyx_core::hide_from_transcript(role, &text) {
             continue;
         }
-        let old_id = format!("m-{old_idx}");
-        old_idx += 1;
-        if !doomed.contains(slot) {
-            id_map.insert(old_id, format!("m-{new_idx}"));
-            new_idx += 1;
+        let shown = if role == "assistant" {
+            match nyx_core::creative_moments::parse_message(&text) {
+                Some((caption, _)) => caption.to_string(),
+                None => nyx_core::collapse_exact_repeat_with(
+                    &nyx_core::scrub_visible_assistant_text_for(
+                        &nyx_core::objectives::without_markers(
+                            &nyx_core::split_chip_trailer(&text).0,
+                        ),
+                        nyx_core::user_requested_writing(&last_ask),
+                    ),
+                    nyx_core::user_asked_to_repeat(&last_ask),
+                ),
+            }
+        } else {
+            let clean = nyx_core::chat_meta::parse_reply_context(&text)
+                .1
+                .to_string();
+            last_ask = text;
+            clean
+        };
+        if !shown.trim().is_empty() {
+            out.push(slot);
         }
     }
-    id_map
+    out
+}
+
+/// Each surviving message's id before a delete and after it.
+fn message_id_remap(
+    before: &[Option<Slot>],
+    moved: &dyn Fn(Slot) -> Option<Slot>,
+    after: &[Option<Slot>],
+) -> HashMap<String, String> {
+    let now: HashMap<Option<Slot>, usize> = after
+        .iter()
+        .enumerate()
+        .map(|(i, slot)| (*slot, i))
+        .collect();
+    before
+        .iter()
+        .enumerate()
+        .filter_map(|(old, slot)| {
+            let slot = match slot {
+                Some(slot) => Some(moved(*slot)?),
+                None => None,
+            };
+            now.get(&slot)
+                .map(|new| (format!("m-{old}"), format!("m-{new}")))
+        })
+        .collect()
 }
 
 fn remap_post_compaction_metadata(records: &mut Vec<Record>, id_map: &HashMap<String, String>) {
@@ -2054,7 +2116,7 @@ fn remap_post_compaction_metadata(records: &mut Vec<Record>, id_map: &HashMap<St
 
 /// Where a visible item sits: a top-level record, or item `j` of the
 /// compaction record at `i`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Slot {
     Top(usize),
     Kept(usize, usize),
@@ -2159,7 +2221,8 @@ fn kept_to_top_map(records: &[Record], comp_i: usize) -> HashMap<usize, usize> {
     map
 }
 
-fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) {
+/// Drops `doomed` and answers where each surviving slot went.
+fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) -> impl Fn(Slot) -> Option<Slot> + use<> {
     let mut kept: Vec<(usize, Vec<usize>)> = Vec::new();
     for slot in doomed {
         if let Slot::Kept(i, j) = *slot {
@@ -2182,6 +2245,7 @@ fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) {
             }
         }
     }
+    let dropped_kept = kept.clone();
     for (i, js) in kept {
         if let Some(Record::Compaction { items, own, .. }) = records.get_mut(i) {
             let first_own = items.len() - *own;
@@ -2194,12 +2258,37 @@ fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) {
             });
         }
     }
+    let mut gone: HashSet<usize> = also_top.into_iter().collect();
+    gone.extend(doomed.iter().filter_map(|slot| match slot {
+        Slot::Top(i) => Some(*i),
+        Slot::Kept(..) => None,
+    }));
+    let mut next = Vec::with_capacity(records.len());
+    let mut left = 0;
+    for i in 0..records.len() {
+        if gone.contains(&i) {
+            next.push(None);
+        } else {
+            next.push(Some(left));
+            left += 1;
+        }
+    }
     let mut i = 0;
     records.retain(|_| {
-        let keep = !doomed.contains(&Slot::Top(i)) && !also_top.contains(&i);
         i += 1;
-        keep
+        next[i - 1].is_some()
     });
+    move |slot| match slot {
+        Slot::Top(i) => next.get(i).copied().flatten().map(Slot::Top),
+        Slot::Kept(i, j) => {
+            let at = next.get(i).copied().flatten()?;
+            let js = dropped_kept
+                .iter()
+                .find(|(comp, _)| *comp == i)
+                .map_or(&[][..], |(_, js)| js.as_slice());
+            (!js.contains(&j)).then(|| Slot::Kept(at, j - js.iter().filter(|&&d| d < j).count()))
+        }
+    }
 }
 
 /// The person's words in a user message; `None` for anything else.
@@ -2216,6 +2305,62 @@ fn user_text(item: &InputItem) -> Option<String> {
             (!chosen.trim().is_empty()).then_some(chosen)
         }
         _ => None,
+    }
+}
+
+/// A message the transcript may show, with its role there and its text.
+/// Harness steering, compaction text and discarded stubs stay model-only.
+fn transcript_message(role: &str, content: &[ContentPart]) -> Option<(&'static str, String)> {
+    if role == "system" {
+        return None;
+    }
+    let text = visible_text(role, content);
+    let role = if role == "assistant" {
+        "assistant"
+    } else {
+        "user"
+    };
+    (!nyx_core::hide_from_transcript(role, &text)).then_some((role, text))
+}
+
+/// The person's words in a user message the transcript shows.
+fn shown_ask(item: &InputItem) -> Option<String> {
+    match item {
+        InputItem::Message { role, content } if role == "user" => {
+            transcript_message(role, content)?;
+            user_text(item)
+        }
+        _ => None,
+    }
+}
+
+/// A hidden note the app put in a reply for the model.
+fn is_steering_note(item: &InputItem) -> bool {
+    matches!(item, InputItem::Message { role, content }
+        if role == "user"
+            && nyx_core::is_harness_steering_text(&visible_text(role, content)))
+}
+
+/// What two asks are compared on: the words typed, without the card, files,
+/// pictures and attached context that went with them. Files sent alone
+/// compare by their chip labels. `askKey` in ui/src/DeleteMessage.tsx
+/// counts repeats the same way.
+fn ask_key(text: &str) -> String {
+    let body = nyx_core::card_report::split_card_carry(text).map_or(text, |(_, user)| user);
+    let context = format!("\n\n{}\n", nyx_core::ATTACHED_CONTEXT_HEADER);
+    let body = body
+        .split_once(context.as_str())
+        .map_or(body, |(before, _)| before);
+    let (words, chips) = nyx_core::attach::split_attached(body, |line| {
+        line == "[image]" || line == crate::image_budget::OLD_IMAGE_PLACEHOLDER
+    });
+    let words = squash(words);
+    if !words.is_empty() {
+        words
+    } else if !chips.is_empty() {
+        squash(&chips.join(" "))
+    } else {
+        squash(text)
     }
 }
 
@@ -2598,21 +2743,21 @@ pub enum ShownRow {
 /// The saved chat as its view replays it: messages, thoughts, and each tool
 /// call and result where it ran.
 pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
+    slotted_rows(info).into_iter().map(|(_, row)| row).collect()
+}
+
+/// [`shown_rows`] with where each message is stored. Other rows, and the
+/// note that a turn was cut off, have no slot.
+fn slotted_rows(info: &SessionInfo) -> Vec<(Option<Slot>, ShownRow)> {
     let mut rows = Vec::new();
+    let mut slots: HashMap<usize, Slot> = HashMap::new();
     let mut last_user_ask = String::new();
-    for record in &visible_records(&info.records) {
+    for (slot, record) in &visible_record_slots(&info.records) {
         match record {
             Record::Item(InputItem::Message { role, content }) if role != "system" => {
-                let text = visible_text(role, content);
-                let role = if role == "assistant" {
-                    "assistant"
-                } else {
-                    "user"
-                };
-                // Harness steering and discarded stubs stay model-only.
-                if text.trim().is_empty() || nyx_core::hide_from_transcript(role, &text) {
+                let Some((role, text)) = transcript_message(role, content) else {
                     continue;
-                }
+                };
                 if role == "assistant" {
                     let writing = nyx_core::user_requested_writing(&last_user_ask);
                     let keep = nyx_core::user_asked_to_repeat(&last_user_ask);
@@ -2643,11 +2788,13 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                     }) {
                         continue;
                     }
+                    slots.insert(rows.len(), *slot);
                     rows.push(ShownRow::Message { role, text });
                     continue;
                 }
                 if !text.trim().is_empty() {
                     last_user_ask = text.clone();
+                    slots.insert(rows.len(), *slot);
                     rows.push(ShownRow::Message { role, text });
                 }
             }
@@ -2692,21 +2839,67 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
             text: INTERRUPTED_HERE.into(),
         });
     }
-    rows
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, row)| (slots.get(&i).copied(), row))
+        .collect()
 }
 
 /// A message as the person saw it: a user turn loses the `<cabin-volatile>`
-/// notes the cabin put in front of it for the model, and a shell line sent
-/// from `/sh`, `$ ` or the Command page shows as the line typed.
+/// notes the cabin put in front of it for the model and the finished task
+/// a queued message starts with, and a shell line sent from `/sh`, `$ ` or
+/// the Command page shows as the line typed.
 fn visible_text(role: &str, content: &[ContentPart]) -> String {
     let text = message_text(content);
     if role != "user" {
         return text;
     }
-    let shown = crate::prefix_cache::visible_user_text(&text);
+    shown_user_text(&text)
+}
+
+fn shown_user_text(text: &str) -> String {
+    let shown = without_handoff(crate::prefix_cache::visible_user_text(text));
     match nyx_core::shell_line::command_of(shown) {
         Some(command) => format!("$ {command}"),
         None => shown.to_string(),
+    }
+}
+
+/// How the finished task's record opens in front of a queued message
+/// (`context_block` in src-tauri/src/chat_handoff.rs).
+const HANDOFF_HEAD: &str = "Finished task\nid: ";
+/// How that record ends; the queued message follows.
+const HANDOFF_END: &str = "\n\nNext task\n\n";
+
+/// `text` without the finished task's record in front of it. Older records
+/// hold the record before them as their goal, each with an end of its own.
+fn without_handoff(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix(HANDOFF_HEAD) else {
+        return text;
+    };
+    let Some(mut goal) = rest
+        .split_once('\n')
+        .and_then(|(_, rest)| rest.strip_prefix("goal: "))
+    else {
+        return text;
+    };
+    if !goal.contains("\nstatus: done\nresult: ") {
+        return text;
+    }
+    let mut ends = 1;
+    while let Some(inner) = goal
+        .strip_prefix(HANDOFF_HEAD)
+        .and_then(|rest| rest.split_once('\n'))
+        .and_then(|(_, rest)| rest.strip_prefix("goal: "))
+    {
+        ends += 1;
+        goal = inner;
+    }
+    // A goal cut short lost its inner ends, so the last end stands in.
+    let found: Vec<usize> = goal.match_indices(HANDOFF_END).map(|(at, _)| at).collect();
+    match found.get(ends - 1).or(found.last()) {
+        Some(at) => &goal[at + HANDOFF_END.len()..],
+        None => text,
     }
 }
 
@@ -3288,27 +3481,35 @@ fn replay_items(records: &[Record]) -> Vec<InputItem> {
 /// or a kept ask/reply with no Top copy) are appended once. Model context
 /// still uses [`replay_items`].
 fn visible_records(records: &[Record]) -> Vec<Record> {
-    let mut out = Vec::new();
-    for record in records {
+    visible_record_slots(records)
+        .into_iter()
+        .map(|(_, record)| record)
+        .collect()
+}
+
+/// [`visible_records`] with where each one is stored.
+fn visible_record_slots(records: &[Record]) -> Vec<(Slot, Record)> {
+    let mut out: Vec<(Slot, Record)> = Vec::new();
+    for (i, record) in records.iter().enumerate() {
         match record {
             Record::Compaction { items, .. } => {
                 // Thoughts of a mid-turn compact sit just before the marker
                 // and are already in `out`. Recover any compaction item that
                 // is not an artifact and not already present as a saved line.
-                for item in items {
+                for (j, item) in items.iter().enumerate() {
                     if crate::compact::is_compaction_message(item) {
                         continue;
                     }
-                    if out.iter().any(|entry| match entry {
+                    if out.iter().any(|(_, entry)| match entry {
                         Record::Item(existing) => shows_same(existing, item),
                         _ => false,
                     }) {
                         continue;
                     }
-                    out.push(Record::Item(item.clone()));
+                    out.push((Slot::Kept(i, j), Record::Item(item.clone())));
                 }
             }
-            other => out.push(other.clone()),
+            other => out.push((Slot::Top(i), other.clone())),
         }
     }
     out
@@ -5521,6 +5722,195 @@ mod tests {
                 ("assistant".into(), "anytime".into()),
             ]
         );
+    }
+
+    fn forget_reply(id: &str, ask: &str) -> Forgotten {
+        forget_message(
+            id,
+            Forget::Reply {
+                ask: Some((ask, 0)),
+            },
+        )
+        .unwrap()
+    }
+
+    fn forget_ask(id: &str, text: &str) -> Forgotten {
+        forget_message(id, Forget::Ask { text, later: 0 }).unwrap()
+    }
+
+    fn note(text: &str) -> InputItem {
+        said("user", &crate::compact::cabin_note_text(text))
+    }
+
+    #[test]
+    fn forgetting_a_reply_takes_the_hidden_notes_in_it() {
+        let (_dir, _guard) = isolated("forget-notes");
+        let id = "shell-forget-notes";
+        let next = [said("user", "thanks"), said("assistant", "anytime")];
+        save(
+            id,
+            &[
+                said("user", "fix it"),
+                note("Keep working."),
+                said("assistant", "Fixed."),
+            ],
+        );
+        save(id, &next);
+        assert_eq!(forget_reply(id, "fix it"), Forgotten::Removed);
+        assert_eq!(
+            load_session(id).unwrap().input(),
+            [said("user", "fix it"), next[0].clone(), next[1].clone()]
+        );
+
+        let id = "shell-forget-notes-inside";
+        save(
+            id,
+            &[
+                said("user", "fix it"),
+                said("assistant", "Looking now."),
+                note("Check it again."),
+                said("assistant", "All fixed."),
+            ],
+        );
+        save(id, &next);
+        assert_eq!(forget_reply(id, "fix it"), Forgotten::Removed);
+        assert_eq!(
+            load_session(id).unwrap().input(),
+            [said("user", "fix it"), next[0].clone(), next[1].clone()]
+        );
+        // A hidden note is never the ask a delete names.
+        save(id, &[note("Hidden words."), said("assistant", "More.")]);
+        assert_eq!(forget_ask(id, "Hidden words."), Forgotten::NotSaved);
+    }
+
+    #[test]
+    fn reactions_keep_their_message_past_hidden_notes_and_folded_turns() {
+        let (_dir, _guard) = isolated("forget-remap");
+        let on = |id: &str, message: &str| {
+            let mut entry = react("👍", 1, None);
+            entry.message_id = message.into();
+            append_reaction(id, &entry, false).unwrap();
+        };
+        let ids = |id: &str| {
+            let mut ids: Vec<String> = active_reactions(&load_session(id).unwrap())
+                .into_keys()
+                .collect();
+            ids.sort();
+            ids
+        };
+        let id = "shell-forget-remap";
+        save(
+            id,
+            &[
+                said("user", "one"),
+                note("Steer."),
+                said("assistant", "first"),
+            ],
+        );
+        save(id, &[said("user", "two"), said("assistant", "second")]);
+        on(id, "m-1");
+        on(id, "m-3");
+        assert_eq!(forget_ask(id, "two"), Forgotten::Removed);
+        assert_eq!(ids(id), ["m-1", "m-2"]);
+
+        // Turns a compaction folded still show, so they still count.
+        let id = "shell-forget-remap-folded";
+        save(id, &[said("user", "old"), said("assistant", "old reply")]);
+        record_compaction(
+            id,
+            "/work",
+            "grok-4.7",
+            &[summary_of("Old.")],
+            &Usage::default(),
+            "",
+        )
+        .unwrap();
+        save(id, &[said("user", "new"), said("assistant", "new reply")]);
+        on(id, "m-3");
+        assert_eq!(forget_ask(id, "new"), Forgotten::Removed);
+        assert_eq!(ids(id), ["m-2"]);
+    }
+
+    #[test]
+    fn forgetting_matches_typed_words_whatever_was_attached() {
+        use nyx_core::attach::{attach_send_line, AttachKind};
+        let (_dir, _guard) = isolated("forget-attached");
+        let id = "shell-forget-attached";
+        let picture = |text: &str| {
+            let line = attach_send_line(AttachKind::Image, "a.png", "/tmp/a.png");
+            user(nyx_core::attach::append_composer(text, &line).as_str())
+        };
+        let file = attach_send_line(AttachKind::Text, "a.md", "/tmp/a.md");
+        save(id, &[said("user", "continue"), said("assistant", "first")]);
+        save(
+            id,
+            &[
+                said("user", &format!("continue\n{file}")),
+                said("assistant", "second"),
+            ],
+        );
+        assert_eq!(forget_reply(id, "continue"), Forgotten::Removed);
+        assert_eq!(
+            load_session(id).unwrap().input(),
+            [
+                said("user", "continue"),
+                said("assistant", "first"),
+                said("user", &format!("continue\n{file}")),
+            ]
+        );
+
+        let id = "shell-forget-kinds";
+        let model = format!(
+            "{} It is 120 bytes.",
+            attach_send_line(AttachKind::Model, "part.stl", "/tmp/part.stl")
+        );
+        save(id, &[picture("what is this"), said("assistant", "A cat.")]);
+        save(
+            id,
+            &[
+                said("user", &format!("print it\n{model}")),
+                said("assistant", "Ok."),
+            ],
+        );
+        save(id, &[picture(""), said("assistant", "A dog.")]);
+        save(
+            id,
+            &[
+                said("user", &nyx_core::shell_line::prompt("ls -l")),
+                said("assistant", "x"),
+            ],
+        );
+        assert_eq!(forget_ask(id, "what is this"), Forgotten::Removed);
+        assert_eq!(forget_ask(id, "print it"), Forgotten::Removed);
+        assert_eq!(forget_ask(id, "Picture a.png"), Forgotten::Removed);
+        assert_eq!(
+            forget_ask(id, &nyx_core::shell_line::prompt("ls -l")),
+            Forgotten::Removed
+        );
+        assert_eq!(
+            load_session(id).unwrap().input(),
+            ["A cat.", "Ok.", "A dog.", "x"].map(|t| said("assistant", t))
+        );
+    }
+
+    #[test]
+    fn a_queued_message_shows_without_the_finished_task_block() {
+        let (_dir, _guard) = isolated("handoff-shown");
+        let id = "shell-handoff-shown";
+        let block = |goal: &str| {
+            format!("Finished task\nid: {id}\ngoal: {goal}\nstatus: done\nresult: built\n\nall good\nfiles: media/a.txt\n\nNext task\n\n")
+        };
+        let first = format!("{}then deploy", block("ship it"));
+        let nested = format!("{}tell me", block(&first));
+        save(id, &[said("user", &first), said("assistant", "Deployed.")]);
+        save(id, &[said("user", &nested), said("assistant", "Told.")]);
+        let asks: Vec<String> = seen(id)
+            .into_iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(asks, ["then deploy", "tell me"]);
+        assert_eq!(load_session(id).unwrap().input()[0], said("user", &first));
     }
 
     #[test]

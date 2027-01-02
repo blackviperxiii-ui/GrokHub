@@ -56,7 +56,6 @@ nyx-hub routine run <name> [--dry-run] [--set key=value]  a saved routine, no mo
 nyx-hub routine allow|revoke <name>  let its change steps run unattended, or not\n  \
 nyx-hub routine undo <name>  take back its newest save\n  \
 nyx-hub node <pair|offer|run|wake|status|forget>  lend this device to the app on another computer\n  \
-nyx-hub code-task --repo <path> --branch <name> --spec <file> [--local-only] [--json]\n  \
 nyx-hub sync         sync with paired devices over encrypted mesh\n  \
 nyx-hub --askpass <socket>  answer a sudo prompt (the app runs this)\n  \
 nyx-hub --version\n  \
@@ -65,7 +64,7 @@ nyx-hub --help\n"
 }
 
 fn should_migrate_startup_dirs(launch: Launch) -> bool {
-    !matches!(launch, Launch::Version | Launch::Help)
+    !matches!(launch, Launch::Version | Launch::Help | Launch::CodeTask)
 }
 
 fn main() {
@@ -218,7 +217,6 @@ mod tests {
             "  nyx-hub routine allow|revoke <name>  let its change steps run unattended, or not\n",
             "  nyx-hub routine undo <name>  take back its newest save\n",
             "  nyx-hub node <pair|offer|run|wake|status|forget>  lend this device to the app on another computer\n",
-            "  nyx-hub code-task --repo <path> --branch <name> --spec <file> [--local-only] [--json]\n",
             "  nyx-hub sync         sync with paired devices over encrypted mesh\n",
             "  nyx-hub --askpass <socket>  answer a sudo prompt (the app runs this)\n",
             "  nyx-hub --mcp-desktop  desktop tools on stdin (Settings switch and hard gate)\n",
@@ -230,6 +228,7 @@ mod tests {
         ] {
             assert!(help.contains(line), "{line} missing from {help}");
         }
+        assert!(!help.contains("code-task"), "{help}");
     }
 
     #[test]
@@ -280,6 +279,7 @@ mod tests {
     fn startup_dir_migration_runs_for_operational_subcommands_only() {
         assert!(!should_migrate_startup_dirs(Launch::Version));
         assert!(!should_migrate_startup_dirs(Launch::Help));
+        assert!(!should_migrate_startup_dirs(Launch::CodeTask));
         for launch in [
             Launch::Serve,
             Launch::McpSelf,
