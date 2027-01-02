@@ -279,6 +279,8 @@ export type Item =
       kind: "user";
       text: string;
       sent?: string;
+      /** The words sent with attached files, whose chips the bubble adds. */
+      typed?: string;
       steered?: boolean;
       localOnly?: true;
       msgId?: string;
@@ -3577,7 +3579,7 @@ function ChatInner({
     );
     if (again) applyToChat(from, (now) => restartClock(now, Date.now()));
     else {
-      const extra = { at: Date.now(), ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}) };
+      const extra = { at: Date.now(), ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}), ...(files.length ? { typed: text } : {}) };
       applyToChat(from, (now) => [
         ...now,
         label ? { kind: "user", text: said, sent: text, ...extra } : { kind: "user", text: said, ...extra },

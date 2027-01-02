@@ -204,6 +204,15 @@ pub(crate) fn typed_of(config_dir: &Path, chat: &str, sent: &Typed, untyped: &[S
     }
 }
 
+/// A chat saved under a new id keeps its marks.
+pub(crate) fn move_marks(config_dir: &Path, old: &str, new: &str) -> Result<(), String> {
+    let _one = MARKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    match std::fs::rename(marks_path(config_dir, old), marks_path(config_dir, new)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 /// Deleted chats take their marks with them.
 pub(crate) fn forget_marks(config_dir: &Path, chats: &[String]) {
     for chat in chats {
