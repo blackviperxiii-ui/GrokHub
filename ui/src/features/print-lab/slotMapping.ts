@@ -99,6 +99,8 @@ export interface SlicePreset {
   purpose: Purpose;
   supports: boolean;
   overrides: SliceOverrides;
+  /** Cap outer wall speed at 80 mm/s in Rust without raising slower profiles. */
+  qualitySpeedCap?: boolean;
   /** Null follows the material. */
   calibration: boolean | null;
 }
@@ -137,15 +139,18 @@ export function applyPreset(
   const base = standard || processes[0] || "";
   const layer = layerOf(base) ?? 0.2;
   const supports = opts?.pip ? false : true;
-  const plain: SlicePreset = { process: base, purpose: "standard", supports, overrides: {}, calibration: null };
+  const plain: SlicePreset = {
+    process: base, purpose: "standard", supports, overrides: {}, qualitySpeedCap: false, calibration: null,
+  };
   switch (id) {
     case "quality":
-      // Own slower walls; thinner layers come from the detail process.
+      // Thinner layers come from the detail process; slower walls are capped
+      // in Rust (<= 80 mm/s) so slow printers are never sped up.
       return {
         ...plain,
         process: nearest(processes, base, layer * 0.6, /\b(detail|optimal|fine|high quality)\b/i),
         purpose: "decorative",
-        overrides: { outerWallSpeed: 80 },
+        qualitySpeedCap: true,
       };
     case "speed":
       return { ...plain, process: nearest(processes, base, layer * 1.2, /\b(draft|speed|fast)\b/i), overrides: { walls: 2, infill: 10 } };
