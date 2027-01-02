@@ -28,7 +28,7 @@ const SUMMARY_MAX_CHARS: usize = 240;
 /// Bounded excerpt returned after compaction removed the original output.
 const EXCERPT_MAX_CHARS: usize = 600;
 /// Required hint line returned on suppressed duplicate read-only calls.
-pub(crate) const ALREADY_FETCHED_HINT: &str = "Already fetched this turn — move to the next step.";
+pub(crate) use crate::compact::ALREADY_FETCHED_HINT;
 /// Suppressed repeats without progress before escalating once via the ladder.
 pub(super) const ESCALATE_AFTER_SUPPRESSED: u32 = 3;
 /// Additional suppressed repeats after escalation (or when offline/no stronger
@@ -54,8 +54,10 @@ pub(super) struct CachedRead {
     pub(super) tool: String,
     pub(super) target_label: String,
     pub(super) scope: ReadScope,
-    #[allow(dead_code)]
     pub(super) full_output: String,
+    /// The call that made the read, and its [`repeat_key`].
+    call_id: String,
+    repeat: String,
     pub(super) summary: String,
     pub(super) excerpt: String,
     pub(super) compacted_since: bool,
@@ -187,6 +189,33 @@ impl Repeats {
         for entry in &mut self.read_cache {
             entry.compacted_since = true;
         }
+    }
+
+    /// Forget each cached read whose output `history` no longer holds whole
+    /// (compacted, trimmed or folded away), so the next read of it runs.
+    pub(super) fn drop_lost_reads(&mut self, history: &[InputItem]) {
+        if self.read_cache.is_empty() {
+            return;
+        }
+        let outputs: HashMap<&str, &str> = history
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::FunctionCallOutput { call_id, output } => {
+                    Some((call_id.as_str(), output.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        let counts = &mut self.counts;
+        self.read_cache.retain(|entry| {
+            let whole = outputs
+                .get(entry.call_id.as_str())
+                .is_some_and(|now| now.contains(entry.full_output.trim()));
+            if !whole {
+                counts.remove(&entry.repeat);
+            }
+            whole
+        });
     }
 
     #[cfg(test)]
@@ -451,7 +480,9 @@ impl Repeats {
             } else {
                 self.failed_reads.remove(&spec.key);
                 self.allow_fresh_read = false;
-                let entry = build_cached_read(spec, &output.text);
+                let mut entry = build_cached_read(spec, &output.text);
+                entry.call_id.clone_from(&call.call_id);
+                entry.repeat = repeat_key(call);
                 if let Some(existing) = self.read_cache.iter().position(|r| r.key == entry.key) {
                     self.read_cache[existing] = entry;
                 } else {
@@ -581,6 +612,8 @@ fn build_cached_read(spec: ReadSpec, output: &str) -> CachedRead {
         target_label: spec.target_label,
         scope: spec.scope,
         full_output,
+        call_id: String::new(),
+        repeat: String::new(),
         summary,
         excerpt,
         compacted_since: false,
