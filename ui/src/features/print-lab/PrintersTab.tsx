@@ -226,12 +226,15 @@ function PrinterCard({
   refreshToken,
   onRemoved,
   focused = false,
+  onOpenSlicer,
 }: {
   card: FleetCard;
   refreshToken: number;
   onRemoved: (next: FleetView) => void;
   /** A notification led here: the card scrolls into view. */
   focused?: boolean;
+  /** Switch Print Lab to the Slicer tab. */
+  onOpenSlicer?: () => void;
 }) {
   const cardRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -567,6 +570,7 @@ function PrinterCard({
           printer={card.name}
           telemetry={telemetry}
           onStarted={() => pollNowRef.current?.()}
+          onOpenSlicer={onOpenSlicer}
         />
       )}
       </div>
@@ -622,7 +626,15 @@ function PrinterCard({
   );
 }
 
-export function PrintersTab({ focus }: { /** The printer a notification named. */ focus?: string } = {}) {
+export function PrintersTab({
+  focus,
+  onOpenSlicer,
+}: {
+  /** The printer a notification named. */
+  focus?: string;
+  /** Switch Print Lab to the Slicer tab. */
+  onOpenSlicer?: () => void;
+} = {}) {
   const wanted = focus?.trim().toLowerCase();
   const [fleet, setFleet] = useState<FleetState>({ kind: "loading" });
   const [refreshToken, setRefreshToken] = useState(0);
@@ -816,6 +828,7 @@ export function PrintersTab({ focus }: { /** The printer a notification named. *
                 refreshToken={refreshToken}
                 onRemoved={(next) => setFleet({ kind: "ready", value: next })}
                 focused={Boolean(wanted) && card.name.trim().toLowerCase() === wanted}
+                onOpenSlicer={onOpenSlicer}
               />
             ))}
           </div>

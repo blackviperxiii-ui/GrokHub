@@ -6,10 +6,27 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PrintLab } from "./PrintLab";
 import * as api from "./api";
 import * as ledgerApi from "./ledgerApi";
+import * as queueApi from "./plateQueueApi";
 import { sessionModel } from "./sessionApi";
 import { listenToPrintLab } from "./printLabEvents";
 import { sendFleet, sendInspect } from "./sendApi";
 import { loadMesh } from "./loadMesh";
+
+vi.mock("./plateQueueApi", () => ({
+  queueList: vi.fn(),
+  queueListSlicedFiles: vi.fn(),
+  queueObserve: vi.fn(),
+  queueAdd: vi.fn(),
+  queueReorder: vi.fn(),
+  queueRemove: vi.fn(),
+  queueRestore: vi.fn(),
+  queueSkip: vi.fn(),
+  queuePrepareStart: vi.fn(),
+  queueApproveStart: vi.fn(),
+  queueCancelApproval: vi.fn(),
+  queueGetCooldownPrefs: vi.fn(),
+  queueSetCooldownPrefs: vi.fn(),
+}));
 
 vi.mock("./api", () => ({
   printLabFleet: vi.fn(),
@@ -144,6 +161,24 @@ describe("PrintLab", () => {
     vi.mocked(api.printLabOpenFolder).mockReset();
     vi.mocked(api.printLabOpenFolder).mockResolvedValue(undefined);
     vi.mocked(api.printLabBlenderPreviews).mockResolvedValue({ shots: [] });
+    vi.mocked(queueApi.queueList).mockResolvedValue({
+      cooldown: { enabled: false, thresholdC: null },
+      queues: [],
+    });
+    vi.mocked(queueApi.queueListSlicedFiles).mockResolvedValue([]);
+    vi.mocked(queueApi.queueObserve).mockResolvedValue({
+      printer: "K2 Plus",
+      phase: "empty",
+      statusLine: "Queue is empty. Add sliced plates to line up your next print.",
+      nextItemId: null,
+      offline: false,
+      bedTempC: null,
+      awaitingCooldown: false,
+      bedCooled: false,
+      cooledAtTempC: null,
+      approvingItemId: null,
+      items: [],
+    });
     vi.mocked(ledgerApi.printLabFilament).mockResolvedValue({
       spools: [{
         id: "a", name: "", vendor: "", material: "PLA", color: "#112233", grams: 800, capacity: null,
@@ -725,6 +760,16 @@ describe("PrintLab", () => {
     expect(screen.getByRole("tab", { name: "Printers & CFS" })).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByText("No printers saved yet.")).toBeVisible();
     vi.mocked(sendInspect).mockRejectedValue(new Error("no printer"));
+  });
+
+  it("opens the Slicer tab from the empty plate queue Slice a model button without starting a print", async () => {
+    const user = userEvent.setup();
+    render(<PrintLab startTab="printers" />);
+    const sliceBtn = await screen.findByRole("button", { name: "Slice a model" });
+    await user.click(sliceBtn);
+    expect(screen.getByRole("tab", { name: "Slicer" })).toHaveAttribute("aria-selected", "true");
+    expect(queueApi.queueApproveStart).not.toHaveBeenCalled();
+    expect(queueApi.queuePrepareStart).not.toHaveBeenCalled();
   });
 
   it("unsubscribes when Print Lab closes before the output listener is ready", async () => {
