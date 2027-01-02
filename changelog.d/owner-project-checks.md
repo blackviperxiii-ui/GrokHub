@@ -1,0 +1,1 @@
+- Coding: in project chats, automatic checks run in the project that owns each edited file, including nested packages and crates excluded from a Cargo workspace. Files outside the repository are ignored, and `.mts`, `.cts`, `.vue`, `.svelte`, `go.mod` and `pyproject.toml` edits are checked.

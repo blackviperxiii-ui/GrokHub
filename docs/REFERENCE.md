@@ -187,6 +187,8 @@ In a project chat, a passing automatic check or a helper's passing acceptance co
 
 In project chats a test command the model runs counts only when tests ran and passed: a piped, `|| true` or `;`-chained command needs a recognizable pass in its output, a build alone or a run of zero tests does not count, background runs are waited for, and a later failure clears an earlier pass.
 
+In project chats each edited file is checked by the nearest project for its language (a nested check reads `cd <folder> && <command>`), files outside the repository run no check, and Chat Test picks the same command.
+
 **What Ship checks.** The card lists what is in the way of a commit. The main ones:
 
 - A reply is running, helper work is open, or the project is in the middle of a merge.
