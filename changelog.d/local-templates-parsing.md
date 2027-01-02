@@ -1,0 +1,1 @@
+- Local models: tool calls written in another family's format are now understood, models with unreliable tool calls get a guided format, and Qwen, Gemma, Mistral, Hermes, Nemotron and Nanbeige models keep their reasoning across tool steps.

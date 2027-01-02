@@ -81,7 +81,25 @@ pub(crate) struct Reader {
 /// `turn.calls`, and leaves only the words in `turn.text`.
 pub(crate) fn settle_turn(turn: &mut TurnOutput, tools: &[Value], reader: Reader) -> Settled {
     let offered = offered_tool_names(tools);
-    let parsed = parse_reply(&turn.text, reader, &offered);
+    let mut parsed = parse_reply(&turn.text, reader, &offered);
+    if turn.calls.is_empty() && !offered.is_empty() && !reader.json_only {
+        let other = if !runs(&parsed.calls, &offered) {
+            parse_other(&turn.text, reader, &offered)
+        } else if super::local_scan::left_wrapper(&parsed.text) {
+            Some(parse_in(
+                &turn.text,
+                Family::other_syntaxes(),
+                reader,
+                &offered,
+            ))
+            .filter(|other| other.calls == parsed.calls)
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            parsed = other;
+        }
+    }
     if !turn.calls.is_empty() || offered.is_empty() {
         let unnamed = turn.calls.iter().filter(|c| c.name.trim().is_empty());
         if unnamed.count() == turn.calls.len() && !turn.calls.is_empty() {
@@ -119,7 +137,13 @@ pub(crate) fn settle_turn(turn: &mut TurnOutput, tools: &[Value], reader: Reader
         } else {
             &turn.reasoning
         };
-        let within = parse_reply(inside, reader, &offered);
+        let mut within = parse_reply(inside, reader, &offered);
+        if !reader.json_only
+            && !runs(&within.calls, &offered)
+            && let Some(other) = parse_other(inside, reader, &offered)
+        {
+            within = other;
+        }
         match take_calls(&within.calls, tools) {
             Ok(Some(calls)) => {
                 let count = calls.len();
@@ -168,7 +192,7 @@ fn take_calls(written: &[Written], tools: &[Value]) -> Result<Option<Vec<Functio
         let (name, arguments) = match (name, &call.arguments) {
             (Some(name), Ok(arguments)) => {
                 runs += 1;
-                (name, typed_arguments(arguments, name, tools))
+                (name, typed_arguments(arguments, &call.raw, name, tools))
             }
             (name, arguments) => {
                 why.get_or_insert_with(|| match (name, arguments) {
@@ -209,7 +233,7 @@ pub(super) fn offered_name<'a>(name: &str, offered: &[&'a str]) -> Option<&'a st
 
 /// Text formats write every scalar as text. This turns one back into the
 /// number or boolean the tool's schema asks for.
-fn typed_arguments(arguments: &str, name: &str, tools: &[Value]) -> String {
+fn typed_arguments(arguments: &str, raw: &str, name: &str, tools: &[Value]) -> String {
     let schema = tools
         .iter()
         .map(|tool| tool.get("function").unwrap_or(tool))
@@ -221,9 +245,6 @@ fn typed_arguments(arguments: &str, name: &str, tools: &[Value]) -> String {
     };
     let mut changed = false;
     for (key, value) in &mut fields {
-        let Some(text) = value.as_str() else {
-            continue;
-        };
         let wants = |kind: &str| {
             let asked = &schema[key.as_str()]["type"];
             asked == kind
@@ -232,8 +253,18 @@ fn typed_arguments(arguments: &str, name: &str, tools: &[Value]) -> String {
                     .is_some_and(|a| a.iter().any(|t| t == kind))
         };
         if wants("string") {
+            // Text that looks like a list or an object is still text.
+            if (value.is_array() && !wants("array")) || (value.is_object() && !wants("object")) {
+                let written = super::local_scan::xml_value(raw, key)
+                    .map_or_else(|| value.to_string(), str::to_string);
+                *value = Value::String(written);
+                changed = true;
+            }
             continue;
         }
+        let Some(text) = value.as_str() else {
+            continue;
+        };
         let Ok(typed) = serde_json::from_str::<Value>(text.trim()) else {
             continue;
         };
@@ -343,9 +374,68 @@ pub(crate) fn split_json_reply(text: &str) -> (String, String) {
     )
 }
 
+fn runs(calls: &[Written], offered: &[&str]) -> bool {
+    calls
+        .iter()
+        .any(|call| call.arguments.is_ok() && offered_name(&call.name, offered).is_some())
+}
+
 fn parse_reply(text: &str, reader: Reader, offered: &[&str]) -> Parsed {
+    parse_in(text, Family::call_syntaxes(reader.family), reader, offered)
+}
+
+/// The calls of a reply whose family syntax found none, read in every other
+/// syntax. `None` unless that finds a call that can run.
+fn parse_other(text: &str, reader: Reader, offered: &[&str]) -> Option<Parsed> {
+    let all = Family::other_syntaxes();
+    let mut other = parse_in(text, all, reader, offered);
+    if runs(&other.calls, offered) {
+        return Some(other);
+    }
+    // A frame of one family around the calls of another.
+    let inner: Vec<CallSyntax> = all
+        .iter()
+        .copied()
+        .filter(|s| !matches!(s, CallSyntax::Harmony | CallSyntax::Muse))
+        .collect();
+    if other.calls.is_empty() {
+        // Reading the words again is safe only when a frame held them.
+        let held = text.replace(HOLD, "");
+        let found = spans(&held, all, offered);
+        let outside = hold(&held, &found, |span| matches!(span.kind, Kind::Calls(_)));
+        if find_mark(&outside, "<|message|>").is_none()
+            || (super::local_harmony::parse_harmony(&outside).is_none()
+                && parse_muse(&outside).is_none())
+        {
+            return None;
+        }
+        let within = parse_in(&other.text, &inner, reader, offered);
+        if !runs(&within.calls, offered) {
+            return None;
+        }
+        push_line(&mut other.thought, &within.thought);
+        other.calls = within.calls;
+        other.text = within.text;
+        return Some(other);
+    }
+    let mut framed = Parsed {
+        calls: Vec::new(),
+        text: other.text,
+        thought: other.thought,
+    };
+    for call in &other.calls {
+        let within = parse_in(&call.raw, &inner, reader, offered);
+        if runs(&within.calls, offered) {
+            framed.calls.extend(within.calls);
+        } else {
+            framed.calls.push(call.clone());
+        }
+    }
+    runs(&framed.calls, offered).then_some(framed)
+}
+
+fn parse_in(text: &str, syntaxes: &[CallSyntax], reader: Reader, offered: &[&str]) -> Parsed {
     let text = &text.replace(HOLD, "");
-    let syntaxes = Family::call_syntaxes(reader.family);
     let spans = spans(text, syntaxes, offered);
     // These two frame the whole reply, thinking and words included. A frame
     // inside the arguments of another family's call is not one.
@@ -365,8 +455,21 @@ fn parse_reply(text: &str, reader: Reader, offered: &[&str]) -> Parsed {
     let (mut thought, body) = split_reply(&hold(text, &spans, |_| true));
     let mut calls = unclosed_calls(&mut thought, &body, text, &spans);
     let thought = release(&thought, text, &spans).trim().to_string();
+    let mixed = syntaxes.contains(&CallSyntax::Mixed)
+        && !Family::call_syntaxes(reader.family).contains(&CallSyntax::Json);
     if reader.json_only || syntaxes.contains(&CallSyntax::Json) {
-        if let Some(calls) = json_reply(&body, &spans, reader.json_only, offered) {
+        let shaped = !mixed
+            || pieces(&body, &spans).all(|piece| match piece {
+                Err(Span {
+                    kind: Kind::Json(value),
+                    ..
+                }) => shaped_like_call(value),
+                _ => true,
+            });
+        if let Some(calls) = shaped
+            .then(|| json_reply(&body, &spans, reader.json_only, offered))
+            .flatten()
+        {
             return Parsed {
                 calls,
                 thought,
@@ -388,7 +491,7 @@ fn parse_reply(text: &str, reader: Reader, offered: &[&str]) -> Parsed {
     let object = words.strip_prefix('{').map(str::trim_start);
     if reader.json_only
         && calls.is_empty()
-        && object.is_some_and(|fields| fields.starts_with("\"name\""))
+        && object.is_some_and(|f| f.starts_with("\"name\"") || f.starts_with("\"calls\""))
     {
         let why = match json_arguments(words) {
             Err(why) => format!("the call is {why}"),
@@ -451,6 +554,19 @@ fn json_reply(body: &str, spans: &[Span], only: bool, offered: &[&str]) -> Optio
     }
     let known = |call: &Written| offered_name(&call.name, offered).is_some();
     (!calls.is_empty() && (only || calls.iter().all(known))).then_some(calls)
+}
+
+/// Whether unmarked JSON holds a tool name, its arguments and nothing else.
+fn shaped_like_call(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| {
+        (fields.contains_key("arguments") || fields.contains_key("parameters"))
+            && fields.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "name" | "arguments" | "parameters" | "id" | "type"
+                )
+            })
+    })
 }
 
 /// `raw` as one JSON object: the arguments of a call. Text after the object is
@@ -557,7 +673,7 @@ pub(super) fn push_line(to: &mut String, line: &str) {
     to.push_str(line);
 }
 
-fn atem_calls(text: &str) -> Vec<Written> {
+pub(super) fn atem_calls(text: &str) -> Vec<Written> {
     let mut calls = Vec::new();
     for part in text.split("<atem:invoke name=\"").skip(1) {
         let (name, body) = part.split_once("\">").unwrap_or(("", part));
@@ -1358,5 +1474,60 @@ mod tests {
                     .into()
             )
         );
+    }
+
+    #[test]
+    fn a_call_that_mixes_families_is_recovered() {
+        let xml = "<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>";
+        let gemma = r#"call:read_file{path:<|"|>a<|"|>}"#;
+        let atem = r#"<atem:function_calls><atem:invoke name="read_file"><atem:parameter name="path">a</atem:parameter></atem:invoke></atem:function_calls>"#;
+        for (family, text) in [
+            (Family::Qwen, format!("<tool_call>\n{gemma}\n</tool_call>")),
+            (Family::Qwen, format!("<tool_call>{atem}</tool_call>")),
+            (
+                Family::Qwen,
+                r#"<tool_call>[TOOL_CALLS]read_file[ARGS]{"path":"a"}</tool_call>"#.to_string(),
+            ),
+            (Family::Gemma4, format!("<|tool_call>{xml}<tool_call|>")),
+            (Family::Gemma4, format!("{gemma}<tool_call|>")),
+            (Family::Mistral, format!("[TOOL_CALLS]{xml}")),
+            (Family::Llama, format!("<|python_tag|>{xml}<|eom_id|>")),
+            (
+                Family::Harmony,
+                format!("<|channel|>final<|message|>{xml}<|return|>"),
+            ),
+            (
+                Family::Harmony,
+                format!("<|channel|>commentary to=functions.read_file<|message|>{xml}<|call|>"),
+            ),
+            (
+                Family::Qwen,
+                r#"{"name":"read_file","arguments":{"path":"a"}}"#.into(),
+            ),
+        ] {
+            let (settled, turn) = settle(family, &text);
+            assert_eq!(settled, Settled::Recovered(1), "{text}");
+            assert_eq!(paths(&turn), ["a"], "{text}");
+            assert_eq!(turn.text, "", "{text}");
+        }
+        // An answer that only shares a tool's name, or shows a call, stays.
+        for text in [
+            r#"{"name":"read_file","description":"reads","parameters":{}}"#,
+            "Use recall:read_file{path:<|\"|>a<|\"|>} here.",
+            "```\n[TOOL_CALLS]read_file[ARGS]{}\n```",
+        ] {
+            let (settled, turn) = settle(Family::Qwen, text);
+            assert_eq!((settled, turn.text.as_str()), (Settled::None, text));
+        }
+    }
+
+    #[test]
+    fn xml_calls_keep_text_that_looks_like_json() {
+        let (_, turn) = settle(
+            Family::QwenXml,
+            "<tool_call>\n<function=read_file>\n<parameter=path>\n[1,\n  2]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=todo_write>\n</function>\n</tool_call>",
+        );
+        assert_eq!(turn.calls[0].arguments, r#"{"path":"[1,\n  2]"}"#);
+        assert_eq!(turn.calls[1].arguments, "{}");
     }
 }

@@ -1,5 +1,6 @@
 //! Tool schemas cut down to what llama.cpp turns into a grammar reliably.
 
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{json, Map, Value};
 
 const MAX_DEPTH: usize = 16;
@@ -29,6 +30,127 @@ pub(crate) fn sanitize_arguments(schema: &Value) -> Value {
         obj.entry("properties").or_insert_with(|| json!({}));
     }
     out
+}
+
+/// The most calls one constrained reply may hold.
+const MAX_CALLS: u64 = 8;
+
+/// The shape of a constrained reply: `{"calls": […]}` with one or more of
+/// `branches`, or `{"reply": …}` unless a call is `required`.
+pub(crate) fn calls_schema(branches: &[Value], required: bool) -> Value {
+    let calls = json!({
+        "type": "object",
+        "properties": {"calls": {
+            "type": "array",
+            "items": {"anyOf": branches},
+            "minItems": 1,
+            "maxItems": MAX_CALLS
+        }},
+        "required": ["calls"],
+        "additionalProperties": false
+    });
+    if required {
+        return calls;
+    }
+    json!({"anyOf": [calls, {
+        "type": "object",
+        "properties": {"reply": {"type": "string"}},
+        "required": ["reply"],
+        "additionalProperties": false
+    }]})
+}
+
+/// A request body whose [`calls_schema`] lists each call's `name` before its
+/// `arguments`. llama.cpp makes the model write properties in schema order,
+/// and a model made to write the arguments first picks the wrong tool.
+pub(crate) struct NameFirst<'a>(pub(crate) &'a Value);
+
+/// The way down from a request body to the properties of one call.
+const TO_CALL: &[&str] = &[
+    "response_format",
+    "json_schema",
+    "schema",
+    "anyOf",
+    "properties",
+    "calls",
+    "items",
+    "anyOf",
+    "properties",
+];
+
+/// The same way in a rendered completion, which has the schema at the top.
+const RAW_TO_CALL: &[&str] = &[
+    "json_schema",
+    "anyOf",
+    "properties",
+    "calls",
+    "items",
+    "anyOf",
+    "properties",
+];
+
+struct Down<'a>(&'a Value, &'static [&'static str]);
+
+impl Serialize for NameFirst<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let path = if self.0.get("json_schema").is_some() {
+            RAW_TO_CALL
+        } else {
+            TO_CALL
+        };
+        Down(self.0, path).serialize(s)
+    }
+}
+
+impl Serialize for Down<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let Down(value, path) = *self;
+        match (value, path.split_first()) {
+            (Value::Array(items), _) => {
+                let mut seq = s.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&Down(item, path))?;
+                }
+                seq.end()
+            }
+            (Value::Object(fields), Some((next, rest))) => {
+                let mut map = s.serialize_map(Some(fields.len()))?;
+                for (key, field) in fields {
+                    // A schema that requires a call has no choice around it.
+                    if key == next {
+                        map.serialize_entry(key, &Down(field, rest))?;
+                    } else if *next == "anyOf" && rest.first() == Some(&key.as_str()) {
+                        map.serialize_entry(key, &Down(field, &rest[1..]))?;
+                    } else {
+                        map.serialize_entry(key, field)?;
+                    }
+                }
+                map.end()
+            }
+            (Value::Object(fields), None) => {
+                let mut map = s.serialize_map(Some(fields.len()))?;
+                if let Some(name) = fields.get("name") {
+                    map.serialize_entry("name", name)?;
+                }
+                for (key, field) in fields.iter().filter(|(k, _)| *k != "name") {
+                    map.serialize_entry(key, field)?;
+                }
+                map.end()
+            }
+            _ => value.serialize(s),
+        }
+    }
+}
+
+/// The first required argument of `schema` that `arguments` lacks.
+pub(crate) fn missing_argument(schema: &Value, arguments: &str) -> Option<String> {
+    let required = schema["required"].as_array()?;
+    let given: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    required
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|name| schema["properties"].get(*name).is_some() && given.get(*name).is_none())
+        .map(str::to_string)
 }
 
 fn resolve<'a>(root: &'a Value, ptr: &str) -> Option<&'a Value> {

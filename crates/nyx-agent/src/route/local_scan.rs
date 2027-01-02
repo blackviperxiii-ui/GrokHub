@@ -45,9 +45,30 @@ pub(super) fn spans(text: &str, syntaxes: &[CallSyntax], offered: &[&str]) -> Ve
     let mut at = 0;
     // JSON that runs off the end does so from every `{` inside it too.
     let mut json_cut = false;
-    while let Some(step) = text[at..].find(['<', '[', '{', '`', '~']) {
+    let mixed = syntaxes.contains(&CallSyntax::Mixed);
+    let starts: &[char] = if mixed {
+        &['<', '[', '{', '`', '~', 'c']
+    } else {
+        &['<', '[', '{', '`', '~']
+    };
+    while let Some(step) = text[at..].find(starts) {
         at += step;
         let rest = &text[at..];
+        if rest.starts_with('c') {
+            match bare_gemma(text, at, offered) {
+                Some((calls, len)) => {
+                    let end = at + len;
+                    found.push(Span {
+                        at,
+                        end,
+                        kind: Kind::Calls(calls),
+                    });
+                    at = end;
+                }
+                None => at += 1,
+            }
+            continue;
+        }
         if rest.starts_with(['`', '~']) {
             at = after_code(text, at);
             continue;
@@ -71,6 +92,7 @@ pub(super) fn spans(text: &str, syntaxes: &[CallSyntax], offered: &[&str]) -> Ve
                     CallSyntax::Mistral => mistral(rest, offered),
                     CallSyntax::Tags => tags(text, at, offered),
                     CallSyntax::Json => python_tag(text, at),
+                    CallSyntax::Mixed => mixed_call(rest, offered),
                 })
                 // With no tools on offer, markup that can't be read is words.
                 .filter(|(calls, _)| {
@@ -236,11 +258,104 @@ fn function(rest: &str, wrapped: bool) -> Read {
         }
     }
     let len = rest.len() - body.len() + len;
+    let inside = inside.strip_suffix(CLOSE).unwrap_or(inside);
+    if wrapped && inside.trim().is_empty() {
+        // A tool without parameters.
+        return Some((vec![Written::new(name, "")], len));
+    }
     let calls: Vec<Written> = nyx_core::tool_tags::written_calls(&rest[..len])
         .iter()
-        .map(|call| Written::new(&call.name, &call.body))
+        .map(|call| Written {
+            raw: inside.trim().to_string(),
+            ..Written::new(&call.name, &call.body)
+        })
         .collect();
     (!calls.is_empty()).then_some((calls, len))
+}
+
+/// The text of parameter `key` in the body of a `<function=…>` call.
+pub(super) fn xml_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    if !body.starts_with("<parameter=") {
+        return None;
+    }
+    let (_, after) = body.split_once(&format!("<parameter={key}>"))?;
+    let value = after.split_once("</parameter>").map_or(after, |(v, _)| v);
+    let value = value.strip_prefix('\n').unwrap_or(value);
+    Some(value.strip_suffix('\n').unwrap_or(value))
+}
+
+/// A call of any family that `text` starts with, when every call in it can
+/// run.
+fn any_call(text: &str, offered: &[&str]) -> Read {
+    let read = if text.starts_with("<atem:") {
+        let close = if text.starts_with("<atem:function_calls>") {
+            "</atem:function_calls>"
+        } else {
+            "</atem:invoke>"
+        };
+        let end = text.find(close)? + close.len();
+        Some((super::local_calls::atem_calls(&text[..end]), end))
+    } else if text.starts_with("call:") {
+        let mut reader = GemmaArgs { text, at: 0 };
+        let (name, arguments) = reader.call().ok()?;
+        let end = GEMMA_MARKS
+            .iter()
+            .map(|(_, close)| past(text, reader.at, close))
+            .max()
+            .unwrap_or(reader.at);
+        Some((vec![Written::new(&name, &arguments.to_string())], end))
+    } else {
+        gemma(text, offered)
+            .or_else(|| mistral(text, offered))
+            .or_else(|| tags(text, 0, offered))
+            .or_else(|| python_tag(text, 0))
+    };
+    read.filter(|(calls, _)| {
+        !calls.is_empty()
+            && calls
+                .iter()
+                .all(|call| call.arguments.is_ok() && offered_name(&call.name, offered).is_some())
+    })
+}
+
+/// The markers a call of another family can stand in.
+const WRAPPERS: [(&str, &str); 5] = [
+    ("<tool_call>", "</tool_call>"),
+    ("<|tool_call>", "<tool_call|>"),
+    ("<start_function_call>", "<end_function_call>"),
+    ("<|python_tag|>", "<|eom_id|>"),
+    (MISTRAL_MARK, "</s>"),
+];
+
+/// Whether `words`, left after the calls were taken out, hold such a marker.
+pub(super) fn left_wrapper(words: &str) -> bool {
+    WRAPPERS.iter().any(|(open, _)| words.contains(open))
+}
+
+/// One family's marker around another family's call.
+fn mixed_call(rest: &str, offered: &[&str]) -> Read {
+    let (open, close) = WRAPPERS.iter().find(|(open, _)| rest.starts_with(open))?;
+    let inner = &rest[open.len()..];
+    let part = inner.trim_start();
+    let lead = rest.len() - part.len();
+    let (calls, end) = any_call(part, offered)?;
+    Some((calls, lead + past(part, end, close)))
+}
+
+/// A Gemma call that lost its opener: `call:NAME{key:<|"|>value<|"|>}`.
+fn bare_gemma(text: &str, at: usize, offered: &[&str]) -> Read {
+    let rest = &text[at..];
+    if !rest.starts_with("call:") || text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    offered_name(gemma_name(rest)?, offered)?;
+    let (calls, end) = any_call(rest, offered)?;
+    let written = &rest[..end];
+    let marked = ["<|\"|>", "<escape>", "<tool_call|>", "<end_function_call>"]
+        .iter()
+        .any(|mark| written.contains(mark));
+    marked.then_some((calls, end))
 }
 
 /// `<NAME>{…}</NAME>` or `<NAME/>`, for a tool on offer. A one-word name is

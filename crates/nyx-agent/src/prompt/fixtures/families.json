@@ -1,0 +1,170 @@
+{
+ "replies": {
+  "json": "<tool_call>\n{\"name\": \"edit_file\", \"arguments\": {\"path\": \"a.rs\", \"content\": \"fn main() {\\n    println!(\\\"hi\\\");\\n}\", \"line\": 7}}\n</tool_call>\n<tool_call>\n{\"name\": \"edit_file\", \"arguments\": {\"path\": \"b.rs\", \"content\": \"x\", \"line\": 2}}\n</tool_call>",
+  "xml": "<tool_call>\n<function=edit_file>\n<parameter=path>\na.rs\n</parameter>\n<parameter=content>\nfn main() {\n    println!(\"hi\");\n}\n</parameter>\n<parameter=line>\n7\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=edit_file>\n<parameter=path>\nb.rs\n</parameter>\n<parameter=content>\nx\n</parameter>\n<parameter=line>\n2\n</parameter>\n</function>\n</tool_call>",
+  "gemma": "<|tool_call>call:edit_file{content:<|\"|>fn main() {\n    println!(\"hi\");\n}<|\"|>,line:7,path:<|\"|>a.rs<|\"|>}<tool_call|><|tool_call>call:edit_file{content:<|\"|>x<|\"|>,line:2,path:<|\"|>b.rs<|\"|>}<tool_call|>",
+  "mistral": "[TOOL_CALLS]edit_file[ARGS]{\"path\": \"a.rs\", \"content\": \"fn main() {\\n    println!(\\\"hi\\\");\\n}\", \"line\": 7}[TOOL_CALLS]edit_file[ARGS]{\"path\": \"b.rs\", \"content\": \"x\", \"line\": 2}</s>",
+  "muse": "<|start|>assistant to=edit_file<|message|><atem:function_calls>\n<atem:invoke name=\"edit_file\">\n<atem:parameter name=\"path\">a.rs</atem:parameter>\n<atem:parameter name=\"content\">fn main() {\n    println!(\"hi\");\n}</atem:parameter>\n<atem:parameter name=\"line\">7</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=edit_file<|message|><atem:function_calls>\n<atem:invoke name=\"edit_file\">\n<atem:parameter name=\"path\">b.rs</atem:parameter>\n<atem:parameter name=\"content\">x</atem:parameter>\n<atem:parameter name=\"line\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
+  "constrained": "{\"calls\":[{\"name\": \"edit_file\", \"arguments\": {\"path\": \"a.rs\", \"content\": \"fn main() {\\n    println!(\\\"hi\\\");\\n}\", \"line\": 7}},{\"name\": \"edit_file\", \"arguments\": {\"path\": \"b.rs\", \"content\": \"x\", \"line\": 2}}]}"
+ },
+ "profiles": {
+  "qwen3-coder-next": {
+   "family": "QwenXml",
+   "template": "{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}<function={{ name }}>optional reasoning",
+   "reply": "xml",
+   "context": "separate",
+   "thinking": "field",
+   "mode": "native"
+  },
+  "qwen3-coder": {
+   "family": "QwenXml",
+   "template": "{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}<function={{ name }}>optional reasoning",
+   "reply": "xml",
+   "context": "separate",
+   "thinking": "field",
+   "mode": "native"
+  },
+  "qwen4": {
+   "family": "Qwen4",
+   "template": "{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}<function={{ name }}>{{ '<|im_start|>tool\\n' }}{% set enable_thinking = enable_thinking | default(none) %}{% if reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}{% endif %}{% set preserve_thinking = preserve_thinking | default(true) %}{{ message.reasoning_content }}",
+   "reply": "constrained",
+   "context": "separate",
+   "thinking": "field",
+   "mode": "constrained"
+  },
+  "nemotron-cascade3": {
+   "family": "Nemotron",
+   "template": "{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}<function={{ name }}>{% set enable_thinking = enable_thinking if enable_thinking is defined else True %}{% set truncate_history_thinking = truncate_history_thinking if truncate_history_thinking is defined else True %}{% set ns = namespace(last_user_idx = -1) %}{{ message.reasoning_content }}",
+   "reply": "xml",
+   "context": "separate",
+   "thinking": "field",
+   "mode": "native",
+   "keep": {
+    "truncate_history_thinking": false
+   }
+  },
+  "nemotron3.5": {
+   "family": "Nemotron",
+   "template": "{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}<function={{ name }}>{% set enable_thinking = enable_thinking if enable_thinking is defined else True %}{% set truncate_history_thinking = truncate_history_thinking if truncate_history_thinking is defined else True %}{% set ns = namespace(last_user_idx = -1) %}{{ message.reasoning_content }}",
+   "reply": "xml",
+   "context": "separate",
+   "thinking": "field",
+   "mode": "native",
+   "keep": {
+    "truncate_history_thinking": false
+   }
+  },
+  "qwen3.6": {
+   "family": "QwenXml",
+   "template": "{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}<function={{ name }}>{% if enable_thinking is defined and enable_thinking is false %}<think>{% endif %}{{ message.reasoning_content }}{% set ns = namespace(last_query_index=0) %}{% if (preserve_thinking is defined and preserve_thinking is true) %}{% endif %}",
+   "reply": "xml",
+   "context": "separate",
+   "thinking": "field",
+   "mode": "native",
+   "keep": {
+    "preserve_thinking": true
+   }
+  },
+  "qwen3.5": {
+   "family": "QwenXml",
+   "template": "{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}<function={{ name }}>{% if enable_thinking is defined and enable_thinking is true %}<think>{% endif %}{{ message.reasoning_content }}{% set ns = namespace(last_query_index=0) %}",
+   "reply": "xml",
+   "context": "joined",
+   "thinking": "field",
+   "mode": "native"
+  },
+  "qwen3": {
+   "family": "Qwen",
+   "template": "{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}{% if enable_thinking is defined and enable_thinking is false %}<think>{% endif %}{{ message.reasoning_content }}{% set ns = namespace(last_query_index=0) %}",
+   "reply": "json",
+   "context": "joined",
+   "thinking": "field",
+   "mode": "native"
+  },
+  "qwen3-vl": {
+   "family": "Qwen",
+   "template": "{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}",
+   "reply": "json",
+   "context": "separate",
+   "thinking": "none",
+   "mode": "native"
+  },
+  "qwen2.5-coder": {
+   "family": "Qwen",
+   "template": "{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}",
+   "reply": "json",
+   "context": "separate",
+   "thinking": "none",
+   "mode": "native"
+  },
+  "nanbeige": {
+   "family": "Nanbeige",
+   "template": "{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}<function={{ name }}>{% if enable_thinking is defined and enable_thinking is false %}<think>{% endif %}{{ message.reasoning_content }}{% set ns = namespace(last_query_index=0) %}{% set tool_call_format = tool_call_format if tool_call_format is defined else 'xml' %}{% if (preserve_thinking is defined and preserve_thinking is false) %}{% endif %}",
+   "reply": "xml",
+   "context": "separate",
+   "thinking": "field",
+   "mode": "native",
+   "keep": {
+    "preserve_thinking": true
+   }
+  },
+  "hermes4": {
+   "family": "Hermes",
+   "template": "{% set thinking_prompt = 'Think in <think> tags.' %}{% if not thinking is defined %}{% set thinking = false %}{% endif %}{% if not keep_cots is defined %}{% set keep_cots = false %}{% endif %}{% if thinking %}{% endif %}{{ '<|im_start|>' }}{% if tools %}<tool_call>{% endif %}",
+   "reply": "json",
+   "context": "separate",
+   "thinking": "inline",
+   "mode": "native",
+   "keep": {
+    "keep_cots": true
+   },
+   "vendor": "Think in <think> tags."
+  },
+  "hermes4.3": {
+   "family": "HermesSeed",
+   "template": "{% set thinking_prompt = 'Think in <think> tags.' %}{% if not thinking is defined %}{% set thinking = false %}{% endif %}{% if not keep_cots is defined %}{% set keep_cots = false %}{% endif %}{% if thinking %}{% endif %}{{ '<|start_header_id|>' }}{% if tools %}<tool_call>{% endif %}",
+   "reply": "json",
+   "context": "separate",
+   "thinking": "inline",
+   "mode": "native",
+   "keep": {
+    "keep_cots": true
+   },
+   "vendor": "Think in <think> tags."
+  },
+  "gemma4": {
+   "family": "Gemma4",
+   "template": "<|turn>{% if tools %}<|tool_call>{% endif %}{% if enable_thinking is defined and enable_thinking %}{% endif %}{% set ns_turn = namespace(last_user_idx=-1) %}{{ message.reasoning_content }}",
+   "reply": "gemma",
+   "context": "joined",
+   "thinking": "field",
+   "mode": "native"
+  },
+  "muse-glimmer": {
+   "family": "Muse",
+   "template": "{% set reasoning_effort = reasoning_effort | default('xhigh', true) %}{% set m = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} %}{% if tools %}<atem:function_calls><atem:invoke>{% endif %}{{ message.reasoning_content }}",
+   "reply": "muse",
+   "context": "separate",
+   "thinking": "field",
+   "mode": "native",
+   "named": true
+  },
+  "devstral": {
+   "family": "Mistral",
+   "template": "{%- set default_system_message = 'You are a coding agent.' %}[SYSTEM_PROMPT][TOOL_CALLS]{{ raise_exception('conversation roles must alternate') }}",
+   "reply": "mistral",
+   "context": "joined",
+   "thinking": "none",
+   "mode": "native"
+  },
+  "ministral3-reasoning": {
+   "family": "Mistral",
+   "template": "{%- set default_system_message = '# HOW TO THINK\\n\\nUse [THINK]notes[/THINK].' %}[SYSTEM_PROMPT][TOOL_CALLS]{{ '[THINK]' + block['thinking'] + '[/THINK]' }}{{ raise_exception('conversation roles must alternate') }}",
+   "reply": "mistral",
+   "context": "joined",
+   "thinking": "field",
+   "mode": "native",
+   "vendor": "# HOW TO THINK\n\nUse [THINK]notes[/THINK]."
+  }
+ }
+}
