@@ -1,0 +1,91 @@
+{
+  "about": "Todos in the model's own words are enough to finish a fix.",
+  "area": "finish",
+  "finding": "B1",
+  "fix": "F1",
+  "recorded": "pass",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "Fix the bug in a.go so the tests pass.",
+      "steps": [
+        {
+          "call": "todo_write",
+          "args": {
+            "todos": [
+              {
+                "id": "1",
+                "content": "Update the Add operator",
+                "status": "in_progress"
+              },
+              {
+                "id": "2",
+                "content": "Verify with go test",
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        },
+        {
+          "call": "todo_write",
+          "args": {
+            "todos": [
+              {
+                "id": "1",
+                "content": "Update the Add operator",
+                "status": "completed",
+                "findings": [
+                  "done"
+                ]
+              },
+              {
+                "id": "2",
+                "content": "Verify with go test",
+                "status": "in_progress"
+              }
+            ],
+            "merge": true
+          }
+        },
+        {
+          "sh": "go test ./..."
+        },
+        {
+          "call": "todo_write",
+          "args": {
+            "todos": [
+              {
+                "id": "2",
+                "content": "Verify with go test",
+                "status": "completed",
+                "findings": [
+                  "done"
+                ]
+              }
+            ],
+            "merge": true
+          }
+        }
+      ],
+      "reply": "Add now sums its arguments and the tests pass."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "todos": {
+        "1": "completed",
+        "2": "completed"
+      }
+    }
+  ]
+}

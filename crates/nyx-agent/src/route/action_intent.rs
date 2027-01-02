@@ -55,6 +55,497 @@ pub fn classify(user_text: &str, prior_user_texts: &[&str]) -> Option<ActionInte
     None
 }
 
+/// How much tool work an everyday errand takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Errand {
+    /// One lookup or one action: a timer, the weather, a reminder.
+    Quick,
+    /// Several steps over files, mail, the calendar or the web.
+    Chore,
+}
+
+const QUICK_ERRANDS: &[&str] = &[
+    "remind me to",
+    "remind me at",
+    "remind me in",
+    "remind me on",
+    "remind me tomorrow",
+    "set a reminder",
+    "set an alarm",
+    "set a timer",
+    "start a timer",
+    "wake me",
+    "the weather",
+    "weather like",
+    "weather in",
+    "weather today",
+    "weather tomorrow",
+    "the forecast",
+    "weather forecast",
+    "going to rain",
+    "what time is it",
+    "disk space",
+    "free space",
+    "storage left",
+    "battery left",
+    "battery do i",
+    "battery level",
+    "my battery",
+    "battery percentage",
+    "the volume",
+    "volume down",
+    "volume up",
+    "brightness",
+    "do not disturb",
+    "my microphone",
+    "my mic",
+    "shopping list",
+    "to-do list",
+    "todo list",
+    "to do list",
+    "my calendar",
+    "my schedule",
+    "meetings do i have",
+    "what's my next meeting",
+    "latest news",
+    "news on",
+    "news about",
+    "in the news",
+    "the score of",
+    "who won last night",
+    "stock price",
+    "take a screenshot",
+    "empty the trash",
+    "play some music",
+    "pause the music",
+    "next song",
+    "my ip address",
+];
+const OPEN_VERBS: &[&str] = &[
+    "open", "launch", "close", "quit", "mute", "unmute", "pause", "play", "google",
+];
+const CHORE_VERBS: &[&str] = &[
+    "organize",
+    "organise",
+    "reorganize",
+    "reorganise",
+    "sort",
+    "rename",
+    "move",
+    "copy",
+    "convert",
+    "find",
+    "locate",
+    "search",
+    "look",
+    "check",
+    "scan",
+    "audit",
+    "collect",
+    "gather",
+    "go",
+    "read",
+    "pull",
+    "clean",
+    "tidy",
+    "back",
+    "backup",
+    "delete",
+    "remove",
+    "install",
+    "uninstall",
+    "update",
+    "download",
+    "upload",
+    "zip",
+    "compress",
+    "resize",
+    "merge",
+    "split",
+    "create",
+    "make",
+    "build",
+    "add",
+    "put",
+    "schedule",
+    "reschedule",
+    "book",
+    "cancel",
+    "send",
+    "reply",
+    "forward",
+    "archive",
+    "unsubscribe",
+    "migrate",
+    "sync",
+    "list",
+    "show",
+    "get",
+    "research",
+    "browse",
+    "track",
+    "monitor",
+    "configure",
+    "set",
+    "free",
+    "clear",
+    "empty",
+    "deduplicate",
+    "categorize",
+    "categorise",
+    "export",
+    "import",
+    "print",
+    "order",
+    "buy",
+    "post",
+    "email",
+    "text",
+    "message",
+    "invite",
+    "compare",
+    "fix",
+    "figure",
+    "see",
+    "tell",
+    "help",
+    "run",
+    "start",
+    "stop",
+    "restart",
+    "kill",
+    "change",
+    "enable",
+    "disable",
+    "connect",
+    "save",
+    "extract",
+    "transcribe",
+];
+const ERRAND_PLACES: &[&str] = &[
+    "folder",
+    "folders",
+    "directory",
+    "directories",
+    "downloads",
+    "desktop",
+    "files",
+    "photos",
+    "pictures",
+    "screenshots",
+    "pdfs",
+    "videos",
+    "documents",
+    "inbox",
+    "emails",
+    "mailbox",
+    "my email",
+    "my mail",
+    "gmail",
+    "outlook",
+    "calendar",
+    "spreadsheet",
+    "spreadsheets",
+    "my computer",
+    "my laptop",
+    "my pc",
+    "my mac",
+    "my machine",
+    "hard drive",
+    "my drive",
+    "google drive",
+    "external drive",
+    "new drive",
+    "dropbox",
+    "onedrive",
+    "home network",
+    "my network",
+    "my wifi",
+    "my wi-fi",
+    "router settings",
+    "printer",
+    "the web",
+    "online",
+    "the internet",
+    "receipts",
+    "invoices",
+    "my contacts",
+    "my notes",
+    "bookmarks",
+    "browser tabs",
+    "my tabs",
+    "startup apps",
+    "which apps",
+    "installed apps",
+    "installed software",
+    "outdated software",
+    "disk",
+    "my storage",
+    "storage space",
+    "taking up space",
+    "using the most",
+    "a meeting",
+    "the meeting",
+    "an invite",
+    "a call with",
+    "an appointment",
+    "flights",
+    "flight prices",
+    "hotels",
+    "a table at",
+    "a reservation",
+    "slack",
+    "notion",
+    "trello",
+    "jira",
+    "my tickets",
+    "my tasks",
+    "photo library",
+    "music library",
+    "media archive",
+    "my library",
+    "backups",
+    "system update",
+    "drivers",
+    "my settings",
+    "playlist",
+    "unsubscribe",
+];
+const LOOKUP_PHRASES: &[&str] = &[
+    "look up",
+    "search for",
+    "search the web",
+    "search online",
+    "find me",
+    "current price",
+    "price of",
+    "prices for",
+    "prices of",
+    "how much does",
+    "how much is a",
+    "reviews of",
+    "reviews for",
+    "well reviewed",
+    "best reviewed",
+    "top rated",
+    "near me",
+    "in stock",
+    "on sale",
+    "deals on",
+    "release date",
+    "patch notes",
+    "look through",
+    "go through my",
+    "look into my",
+    "dig through",
+];
+
+fn has_phrase(padded: &str, phrase: &str) -> bool {
+    padded.contains(&format!(" {phrase} "))
+}
+
+/// The words after polite openers ("hey, can you please ...").
+pub(super) fn request_words<'a>(toks: &'a [&'a str]) -> &'a [&'a str] {
+    const OPENERS: &[&str] = &[
+        "hey", "hi", "hello", "ok", "okay", "so", "please", "pls", "kindly", "can", "could",
+        "would", "will", "you", "just", "quickly", "also", "and", "now", "then", "um",
+    ];
+    let mut rest = toks;
+    loop {
+        match rest {
+            [w, tail @ ..] if OPENERS.contains(w) => rest = tail,
+            ["i", "need" | "want", "you", "to", tail @ ..]
+            | ["i'd" | "id", "like", "you", "to", tail @ ..] => rest = tail,
+            ["go", "ahead", "and", tail @ ..] => rest = tail,
+            _ => return rest,
+        }
+    }
+}
+
+/// Everyday tool work in plain words: reminders, the weather, files, mail,
+/// the calendar and web lookups. [`classify`] doesn't read these, so the
+/// legacy lanes stay as they are; [`super::task_profile`] does.
+pub fn errand(user_text: &str) -> Option<Errand> {
+    if is_internal_user_note(user_text) || is_quoted_instruction_only(user_text) {
+        return None;
+    }
+    let lower = normalize(ask::own_words(user_text));
+    if clears_pending_action(&lower) || is_how_to_question(&lower) {
+        return None;
+    }
+    let toks = words(&lower);
+    let rest = request_words(&toks);
+    let first = *rest.first()?;
+    let padded = format!(" {} ", rest.join(" "));
+    let any = |set: &[&str]| set.iter().any(|p| has_phrase(&padded, p));
+    let n = rest.len();
+    let chained = (has_phrase(&padded, "and") && n > 7) || (lower.contains(',') && n > 9);
+    let chore = CHORE_VERBS.contains(&first);
+    let size = |quick: bool| {
+        if quick && !chained && n <= 12 {
+            Errand::Quick
+        } else {
+            Errand::Chore
+        }
+    };
+
+    if any(QUICK_ERRANDS) {
+        let single = matches!(
+            first,
+            "add"
+                | "put"
+                | "check"
+                | "show"
+                | "search"
+                | "set"
+                | "start"
+                | "take"
+                | "empty"
+                | "play"
+                | "pause"
+                | "turn"
+                | "switch"
+                | "remind"
+                | "wake"
+        );
+        let asks = matches!(
+            first,
+            "what"
+                | "what's"
+                | "whats"
+                | "how"
+                | "how's"
+                | "is"
+                | "will"
+                | "do"
+                | "any"
+                | "latest"
+                | "weather"
+                | "the"
+                | "who"
+                | "when"
+                | "tell"
+                | "give"
+        );
+        if single || asks {
+            return Some(size(true));
+        }
+        if chore {
+            return Some(Errand::Chore);
+        }
+    }
+    if OPEN_VERBS.contains(&first) && (2..=8).contains(&n) {
+        let object = rest.get(1).copied().unwrap_or("");
+        let game = any(&[
+            "a game",
+            "chess",
+            "with me",
+            "20 questions",
+            "along",
+            "pretend",
+            "trivia",
+            "to home",
+            "enough",
+        ]);
+        if !game && !matches!(object, "up" | "to" | "minded" | "ended" | "source") {
+            return Some(Errand::Quick);
+        }
+    }
+    if matches!(rest, ["turn" | "switch", "on" | "off" | "up" | "down", ..]) && n <= 8 {
+        return Some(Errand::Quick);
+    }
+    if first == "research" && n >= 3 {
+        return Some(Errand::Chore);
+    }
+    if any(LOOKUP_PHRASES) {
+        return Some(size(!chore || n <= 6));
+    }
+    let places = any(ERRAND_PLACES);
+    if places && chore {
+        let light = matches!(
+            first,
+            "show" | "list" | "get" | "check" | "send" | "text" | "message" | "stop" | "start"
+        ) && n <= 5;
+        return Some(size(light));
+    }
+    if places
+        && matches!(
+            first,
+            "what"
+                | "what's"
+                | "whats"
+                | "which"
+                | "why"
+                | "is"
+                | "are"
+                | "do"
+                | "did"
+                | "where"
+                | "where's"
+                | "how"
+        )
+        && any(&[
+            "my computer",
+            "my laptop",
+            "my pc",
+            "my mac",
+            "my inbox",
+            "my email",
+            "my emails",
+            "my downloads",
+            "my desktop",
+            "my files",
+            "my drive",
+            "my wifi",
+            "my wi-fi",
+            "taking up space",
+            "using the most",
+            "my printer",
+            "my documents",
+        ])
+    {
+        return Some(size(n <= 6));
+    }
+    if matches!(
+        first,
+        "install" | "uninstall" | "download" | "unsubscribe" | "reschedule"
+    ) && n >= 2
+    {
+        return Some(size(n <= 4));
+    }
+    if matches!(first, "find" | "search")
+        && any(&[
+            "under",
+            "dollars",
+            "cheapest",
+            "best",
+            "restaurants",
+            "nearby",
+        ])
+    {
+        return Some(Errand::Chore);
+    }
+    if matches!(first, "find" | "locate")
+        && any(&[
+            "the email from",
+            "the email about",
+            "an email from",
+            "that email",
+            "the file",
+            "the message from",
+        ])
+    {
+        return Some(Errand::Chore);
+    }
+    if first == "plan" && any(&["and book", "and reserve"]) {
+        return Some(Errand::Chore);
+    }
+    if matches!(first, "schedule" | "book") && n >= 3 {
+        return Some(Errand::Chore);
+    }
+    None
+}
+
 /// True when the newest user turn asks in plain prose (no fence, code file path,
 /// or stack/compiler trace) to do code work on a named code object.
 /// Deterministic and local: no model call, disk I/O, or network.

@@ -1,0 +1,33 @@
+{
+  "about": "A unique block that differs only in indentation is replaced.",
+  "area": "edit",
+  "finding": "G6",
+  "fix": "C6",
+  "recorded": "fail",
+  "repo": "text",
+  "files": {
+    "a.txt": "def f():\n    x = 1\n    y = 2\n    return x\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "a.txt",
+            "x = 1\ny = 2",
+            "x = 10\ny = 20"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "file": {
+        "path": "a.txt",
+        "is": "def f():\n    x = 10\n    y = 20\n    return x\n"
+      }
+    }
+  ]
+}

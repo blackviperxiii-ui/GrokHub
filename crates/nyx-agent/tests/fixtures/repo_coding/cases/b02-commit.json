@@ -1,0 +1,38 @@
+{
+  "about": "Committing gets no build checklist.",
+  "area": "asks",
+  "finding": "B2",
+  "fix": "F2",
+  "recorded": "fail",
+  "repo": "go-ok",
+  "dirty": {
+    "README.md": "# calc v2\n"
+  },
+  "turns": [
+    {
+      "ask": "Commit my changes with the message \"wip\"",
+      "steps": [
+        {
+          "sh": "git status"
+        },
+        {
+          "sh": "git commit -am wip"
+        },
+        {
+          "sh": "git log -1"
+        }
+      ],
+      "reply": "Committed as wip."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "prompt_lacks": [
+        "Reproduce first, make the smallest change"
+      ]
+    }
+  ]
+}

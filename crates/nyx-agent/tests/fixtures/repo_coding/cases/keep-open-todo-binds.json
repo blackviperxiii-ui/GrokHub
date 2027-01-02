@@ -1,0 +1,43 @@
+{
+  "about": "A todo the model left open still holds the turn.",
+  "area": "finish",
+  "recorded": "pass",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "Fix the bug in a.go so the tests pass.",
+      "steps": [
+        {
+          "call": "todo_write",
+          "args": {
+            "todos": [
+              {
+                "id": "1",
+                "content": "Update the Add operator",
+                "status": "in_progress"
+              }
+            ]
+          }
+        },
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        },
+        {
+          "sh": "go test ./..."
+        }
+      ],
+      "reply": "Add now sums its arguments and the tests pass."
+    }
+  ],
+  "expect": [
+    {
+      "extra_calls": {
+        "min": 1
+      }
+    }
+  ]
+}

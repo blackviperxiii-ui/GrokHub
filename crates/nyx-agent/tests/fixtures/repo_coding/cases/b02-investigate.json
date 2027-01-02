@@ -1,0 +1,35 @@
+{
+  "about": "Investigating code gets no web-research rubric.",
+  "area": "asks",
+  "finding": "B2",
+  "fix": "F2",
+  "recorded": "fail",
+  "repo": "go-ok",
+  "turns": [
+    {
+      "ask": "Investigate how the Add function is used across this codebase and summarize",
+      "steps": [
+        {
+          "read": "a.go"
+        },
+        {
+          "call": "grep",
+          "args": {
+            "pattern": "Add"
+          }
+        }
+      ],
+      "reply": "Add is defined in a.go and used only by TestAdd."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "prompt_lacks": [
+        "Gather sources until enough agree"
+      ]
+    }
+  ]
+}

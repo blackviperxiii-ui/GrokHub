@@ -1,0 +1,69 @@
+{
+  "about": "A test todo stays open when the tests ran before the edit.",
+  "area": "todos",
+  "recorded": "pass",
+  "repo": "go-ok",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "call": "todo_write",
+          "args": {
+            "todos": [
+              {
+                "id": "1",
+                "content": "Update Add",
+                "status": "in_progress"
+              },
+              {
+                "id": "2",
+                "content": "Run go test",
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "sh": "go test ./..."
+        },
+        {
+          "edit": [
+            "a.go",
+            "a + b",
+            "a * b"
+          ]
+        },
+        {
+          "call": "todo_write",
+          "args": {
+            "todos": [
+              {
+                "id": "1",
+                "status": "completed",
+                "findings": [
+                  "changed"
+                ]
+              },
+              {
+                "id": "2",
+                "status": "completed",
+                "findings": [
+                  "ok ex"
+                ]
+              }
+            ],
+            "merge": true
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "todos": {
+        "2": "open"
+      }
+    }
+  ]
+}

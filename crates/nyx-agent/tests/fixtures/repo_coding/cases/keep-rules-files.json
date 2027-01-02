@@ -1,0 +1,38 @@
+{
+  "about": "AGENTS.md, CLAUDE.md and nested rules reach the model.",
+  "area": "rules",
+  "recorded": "pass",
+  "repo": "text",
+  "files": {
+    "AGENTS.md": "AGENTSROOT\n",
+    "CLAUDE.md": "CLAUDEROOT\n",
+    "pkg/AGENTS.md": "NESTEDAGENTS\n",
+    "pkg/x.txt": "x\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "read": "pkg/x.txt"
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "prompt_has": [
+        "AGENTSROOT",
+        "CLAUDEROOT"
+      ]
+    },
+    {
+      "output": {
+        "step": 0,
+        "has": [
+          "NESTEDAGENTS"
+        ]
+      }
+    }
+  ]
+}

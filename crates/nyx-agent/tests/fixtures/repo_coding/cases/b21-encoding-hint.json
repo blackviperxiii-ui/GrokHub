@@ -1,0 +1,32 @@
+{
+  "about": "A Latin-1 text file is not called binary.",
+  "area": "hints",
+  "finding": "B21",
+  "fix": "F14",
+  "recorded": "fail",
+  "repo": "text",
+  "latin1": {
+    "c.txt": "café\nline\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "read": "c.txt"
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "output": {
+        "step": 0,
+        "lacks": [
+          "file is binary",
+          "That path failed to read"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "about": "A go.mod edit is checked.",
+  "area": "scope",
+  "finding": "B12",
+  "fix": "F6",
+  "recorded": "fail",
+  "repo": "go-ok",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "go.mod",
+            "1.21",
+            "1.22"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "checks": {
+        "min": 1
+      }
+    }
+  ]
+}

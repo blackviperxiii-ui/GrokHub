@@ -1,0 +1,42 @@
+{
+  "about": "A repo map query finds a symbol beyond the first files sampled.",
+  "area": "navigate",
+  "finding": "B23",
+  "fix": "F13",
+  "recorded": "fail",
+  "files": {
+    "Cargo.toml": "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    "zz/ledger.rs": "pub fn zebra_billing_ledger() -> u32 { 7 }\n"
+  },
+  "generate": [
+    {
+      "path": "src/m{i}.rs",
+      "count": 1000,
+      "line": "pub fn item_{i}_{j}() -> u32 { {j} }\n",
+      "lines": 4
+    }
+  ],
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "call": "repo_map",
+          "args": {
+            "query": "zebra_billing_ledger"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "output": {
+        "step": 0,
+        "has": [
+          "zebra_billing_ledger"
+        ]
+      }
+    }
+  ]
+}

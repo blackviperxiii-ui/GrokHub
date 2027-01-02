@@ -1,0 +1,29 @@
+{
+  "about": "A plan-only ask gets no build checklist.",
+  "area": "asks",
+  "finding": "B2",
+  "fix": "F2",
+  "recorded": "fail",
+  "repo": "go-ok",
+  "turns": [
+    {
+      "ask": "Make a plan for adding a cache layer to this service, do not change any code yet",
+      "steps": [
+        {
+          "read": "a.go"
+        }
+      ],
+      "reply": "1. Add a map. 2. Wrap Add."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "prompt_lacks": [
+        "Reproduce first, make the smallest change"
+      ]
+    }
+  ]
+}

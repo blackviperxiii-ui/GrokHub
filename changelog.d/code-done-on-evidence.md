@@ -1,0 +1,1 @@
+- Coding: a turn you start in a project chat now ends once its changes are checked and its own todos are closed, with no generic checklist or findings card required.
