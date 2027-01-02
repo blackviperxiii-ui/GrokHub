@@ -1348,6 +1348,16 @@ pub fn discovered_model_meta(
 /// Discovered and user-added GGUFs that have no catalog chat row: not
 /// blocked, not a helper (drafter / mmproj), and not already listed.
 fn uncatalogued_local_models(config_dir: &std::path::Path) -> Vec<ModelMeta> {
+    uncatalogued_files(config_dir)
+        .into_iter()
+        .filter_map(|f| discovered_model_meta(&f.path, f.sha256.as_deref(), f.bytes))
+        .collect()
+}
+
+/// The files behind [`uncatalogued_local_models`].
+pub(super) fn uncatalogued_files(
+    config_dir: &std::path::Path,
+) -> Vec<nyx_core::local_discover::FoundModel> {
     use std::collections::BTreeSet;
 
     let home = match nyx_core::paths::user_home() {
@@ -1399,9 +1409,7 @@ fn uncatalogued_local_models(config_dir: &std::path::Path) -> Vec<ModelMeta> {
         if super::local_swap::catalog_for(&f.path).is_some_and(|m| m.is_chat()) {
             continue;
         }
-        if let Some(meta) = discovered_model_meta(&f.path, f.sha256.as_deref(), f.bytes) {
-            out.push(meta);
-        }
+        out.push(f);
     }
     out
 }
@@ -2241,6 +2249,7 @@ pub(super) fn serve_request_streaming(
         }
     };
     note_task_reply(kind, &out, cancel);
+    super::local_ladder::records::note_turn(&out, cancel.is_cancelled());
     if own == Own::NewTurn || own == Own::Step {
         if let (Ok(o), false) = (&out, cancel.is_cancelled()) {
             super::light_start::note_reply(
