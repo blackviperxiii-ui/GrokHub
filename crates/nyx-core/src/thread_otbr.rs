@@ -25,6 +25,10 @@ pub const OTBR_LAUNCHD_LABEL: &str = "org.openthread.otbr-agent";
 /// Upstream macOS LaunchDaemon plist path.
 pub const OTBR_LAUNCHD_PLIST_PATH: &str = "/Library/LaunchDaemons/org.openthread.otbr-agent.plist";
 
+/// Upstream guide for building and installing `otbr-agent`. No stock Linux
+/// distribution packages it.
+pub const OTBR_GUIDE_URL: &str = "https://openthread.io/guides/border-router/build-native";
+
 // HDLC framing constants (RFC 1662).
 const HDLC_FLAG: u8 = 0x7E;
 const HDLC_ESCAPE: u8 = 0x7D;
@@ -131,20 +135,19 @@ pub enum OtbrDecision {
         network_name: String,
         reason: String,
     },
-    /// Linux: install (if needed via one OS privilege prompt) and start `otbr-agent.service`.
-    LinuxInstallAndStart {
+    /// Linux: start the installed `otbr-agent.service`.
+    LinuxStart {
         device_path: String,
         defaults_content: String,
-        unit_installed: bool,
-        needs_privilege_prompt: bool,
         summary: String,
     },
-    /// macOS: offer the upstream LaunchDaemon when ready.
+    /// macOS: start the installed upstream LaunchDaemon.
     MacOsLaunchDaemon {
         device_path: String,
-        launchd_ready: bool,
         summary: String,
     },
+    /// The service is missing; the user installs it from the upstream guide.
+    InstallGuide { summary: String, guide_url: String },
     /// Windows: cannot run a native or Docker Desktop OTBR; explain and suggest.
     WindowsUnsupported {
         message: String,
@@ -560,37 +563,34 @@ pub fn decide_otbr(
 
     if let Some(rcp) = rcp_candidates.first() {
         return match os {
-            TargetOs::Linux => OtbrDecision::LinuxInstallAndStart {
+            TargetOs::Linux if !linux_unit_installed => OtbrDecision::InstallGuide {
+                summary: format!(
+                    "Detected {} at {}, but {OTBR_SYSTEMD_UNIT} is not installed on this PC. Install OpenThread Border Router first.",
+                    rcp.product, rcp.port
+                ),
+                guide_url: OTBR_GUIDE_URL.into(),
+            },
+            TargetOs::Linux => OtbrDecision::LinuxStart {
                 device_path: rcp.port.clone(),
                 defaults_content: generate_defaults_file(&rcp.port, infra_if),
-                unit_installed: linux_unit_installed,
-                needs_privilege_prompt: !linux_unit_installed,
-                summary: if linux_unit_installed {
-                    format!(
-                        "Detected {} at {}. Ready to start {OTBR_SYSTEMD_UNIT}.",
-                        rcp.product, rcp.port
-                    )
-                } else {
-                    format!(
-                        "Detected {} at {}. One OS privilege prompt will install {OTBR_SYSTEMD_UNIT} and start it automatically.",
-                        rcp.product, rcp.port
-                    )
-                },
+                summary: format!(
+                    "Detected {} at {}. Ready to start {OTBR_SYSTEMD_UNIT}.",
+                    rcp.product, rcp.port
+                ),
+            },
+            TargetOs::MacOs if !macos_launchd_ready => OtbrDecision::InstallGuide {
+                summary: format!(
+                    "Detected {} at {}, but the {OTBR_LAUNCHD_LABEL} service is not installed on this Mac. Install OpenThread Border Router first.",
+                    rcp.product, rcp.port
+                ),
+                guide_url: OTBR_GUIDE_URL.into(),
             },
             TargetOs::MacOs => OtbrDecision::MacOsLaunchDaemon {
                 device_path: rcp.port.clone(),
-                launchd_ready: macos_launchd_ready,
-                summary: if macos_launchd_ready {
-                    format!(
-                        "Detected {} at {}. Ready to offer upstream LaunchDaemon ({OTBR_LAUNCHD_LABEL}).",
-                        rcp.product, rcp.port
-                    )
-                } else {
-                    format!(
-                        "Detected {} at {}. Install OpenThread Border Router (otbr-agent) so the upstream LaunchDaemon path is ready.",
-                        rcp.product, rcp.port
-                    )
-                },
+                summary: format!(
+                    "Detected {} at {}. Ready to offer upstream LaunchDaemon ({OTBR_LAUNCHD_LABEL}).",
+                    rcp.product, rcp.port
+                ),
             },
             TargetOs::Windows => OtbrDecision::WindowsUnsupported {
                 message: "Use your existing Google or Apple border router. Nyx Agent cannot run a Thread border router on Windows because OpenThread Border Router has no native Windows port and Docker Desktop cannot send IPv6 Router Advertisements onto the LAN. If you have no border router yet, use WSL2 (with usbipd-win) or a cheap Raspberry Pi.".into(),
@@ -1077,35 +1077,29 @@ mod tests {
             model: RcpModel::ConnectZbt1,
         }];
 
-        // Linux: privilege prompt when unit not installed; no prompt once installed.
-        let linux_new = decide_otbr(TargetOs::Linux, &empty, &rcp, false, false, false, "wlan0");
-        assert!(matches!(
-            linux_new,
-            OtbrDecision::LinuxInstallAndStart {
-                unit_installed: false,
-                needs_privilege_prompt: true,
-                ..
+        // Linux and macOS: point at the upstream guide while the service is missing.
+        for (os, service) in [
+            (TargetOs::Linux, "otbr-agent.service"),
+            (TargetOs::MacOs, "org.openthread.otbr-agent"),
+        ] {
+            match decide_otbr(os, &empty, &rcp, false, false, false, "wlan0") {
+                OtbrDecision::InstallGuide { summary, guide_url } => {
+                    assert!(summary.contains(service), "{summary}");
+                    assert!(summary.contains("is not installed"), "{summary}");
+                    assert_eq!(
+                        guide_url,
+                        "https://openthread.io/guides/border-router/build-native"
+                    );
+                }
+                other => panic!("expected the install guide, got {other:?}"),
             }
-        ));
+        }
         let linux_ready = decide_otbr(TargetOs::Linux, &empty, &rcp, false, true, false, "wlan0");
-        assert!(matches!(
-            linux_ready,
-            OtbrDecision::LinuxInstallAndStart {
-                unit_installed: true,
-                needs_privilege_prompt: false,
-                ..
-            }
-        ));
+        assert!(matches!(linux_ready, OtbrDecision::LinuxStart { .. }));
 
         // macOS: LaunchDaemon offer when ready.
         let mac = decide_otbr(TargetOs::MacOs, &empty, &rcp, false, false, true, "en0");
-        assert!(matches!(
-            mac,
-            OtbrDecision::MacOsLaunchDaemon {
-                launchd_ready: true,
-                ..
-            }
-        ));
+        assert!(matches!(mac, OtbrDecision::MacOsLaunchDaemon { .. }));
 
         // Windows: leads with existing Google/Apple BR, lists WSL2 and Raspberry Pi.
         let win = decide_otbr(TargetOs::Windows, &empty, &rcp, false, false, false, "");

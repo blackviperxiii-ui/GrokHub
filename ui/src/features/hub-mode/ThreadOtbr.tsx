@@ -1,5 +1,6 @@
 import { errorText } from "../../errorText";
 import { useEffect, useState } from "react";
+import { ExternalLink } from "../../ui";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import { enableThreadOtbr, getThreadOtbr, type OtbrView } from "./api";
 
@@ -55,10 +56,7 @@ export function ThreadOtbr({ onNote }: { onNote: (text: string) => void }) {
   }
   if (view.action === "none") return null;
 
-  const canOfferStart =
-    view.action === "install_and_start" ||
-    view.action === "start_unit" ||
-    view.action === "launch_daemon";
+  const canOfferStart = view.action === "start_unit" || view.action === "launch_daemon";
 
   return (
     <div className="thread-otbr" role="group" aria-label="Thread border router">
@@ -79,11 +77,14 @@ export function ThreadOtbr({ onNote }: { onNote: (text: string) => void }) {
           ))}
         </ul>
       )}
+      {view.guideUrl && (
+        <p className="note">
+          <ExternalLink href={view.guideUrl}>OpenThread setup guide</ExternalLink>
+        </p>
+      )}
       {canOfferStart && (
         <button type="button" disabled={busy} onClick={() => void runEnable()}>
-          {view.action === "install_and_start"
-            ? "Install and start Thread border router"
-            : "Start Thread border router"}
+          Start Thread border router
         </button>
       )}
     </div>
