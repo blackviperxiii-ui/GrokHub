@@ -274,7 +274,14 @@ impl HubShare {
         if let Some(ref err) = cleanup_err {
             eprintln!("hub: {err}");
         }
-        let mut state = load_hub_state(&path).unwrap_or_else(HubState::empty);
+        let mut state = load_hub_state(&path).unwrap_or_else(|| {
+            let mut fresh = HubState::empty();
+            // A computer that only joined keeps the id it paired under.
+            if let Some(id) = nyx_core::mesh_collections::local_hub_device_id(config_dir) {
+                fresh.device_id = id;
+            }
+            fresh
+        });
         state.sharing = false;
         state.pair = None;
         // A hand-off from an earlier launch is old news and nobody asked to

@@ -267,6 +267,48 @@ impl Beliefs {
         self.map.iter()
     }
 
+    /// Takes a belief another computer learned. The user's own rulings here
+    /// stay, and a newer line wins over an older one.
+    pub(crate) fn adopt(&mut self, key: Subject, mut other: Belief) {
+        let sane = match other.shape {
+            Shape::Rate { yes, no } => yes.is_finite() && no.is_finite() && yes >= 0.0 && no >= 0.0,
+            Shape::Level { mean, n } => mean.is_finite() && n.is_finite() && n >= 0.0,
+        };
+        if !sane
+            || (other.standing == Standing::Pinned && matches!(other.shape, Shape::Level { .. }))
+        {
+            return;
+        }
+        if other.standing == Standing::Live && self.predates_forget(other.last_ms) {
+            return;
+        }
+        let Some(mine) = self.map.get(&key) else {
+            if self.map.len() < BELIEF_CAP {
+                self.map.insert(key, other);
+            }
+            return;
+        };
+        let gone = match mine.standing {
+            Standing::Forgotten { at_ms } => at_ms.max(mine.forgotten_ms),
+            _ => mine.forgotten_ms,
+        };
+        let takes = match (mine.standing, other.standing) {
+            (Standing::Wrong, _) => false,
+            (_, Standing::Wrong) => true,
+            (Standing::Forgotten { .. }, Standing::Forgotten { .. }) => false,
+            (Standing::Forgotten { .. }, _) => other.last_ms > gone,
+            (Standing::Pinned, Standing::Live) => false,
+            (Standing::Live, Standing::Pinned) => true,
+            (_, Standing::Forgotten { at_ms }) => at_ms >= mine.last_ms,
+            _ => other.last_ms > mine.last_ms,
+        };
+        if takes {
+            other.forgotten_ms = other.forgotten_ms.max(gone);
+            other.seen = mine.seen.clone();
+            self.map.insert(key, other);
+        }
+    }
+
     /// Learns from one signal under the signal's own subject. Says whether
     /// a belief changed.
     pub fn apply(&mut self, s: &Signal) -> bool {

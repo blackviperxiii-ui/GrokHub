@@ -347,6 +347,15 @@ pub fn flush() {
     let _ = super::context_log::flush();
 }
 
+/// Picks up beliefs synced from another computer into `config_dir`.
+pub(crate) fn refresh(config_dir: &Path) {
+    if let Some(mut e) = engine()
+        && e.config_dir() == config_dir
+    {
+        e.refresh();
+    }
+}
+
 /// Reads the engine, e.g. to list the beliefs. `None` before [`start`].
 pub fn read<R>(f: impl FnOnce(&Engine) -> R) -> Option<R> {
     engine().map(|e| f(&e))
