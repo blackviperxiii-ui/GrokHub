@@ -481,6 +481,175 @@ fn a_failed_turn_votes_one_rung_above_and_k_caps_the_vote() {
     assert_eq!(K, 50);
 }
 
+// ---------------------------------------------------------------- calibration
+
+/// Eight neighbours, one per lane, all voting to raise.
+fn split_vote(sim: f32) -> Vec<Entry> {
+    use AskKind::*;
+    [
+        Greeting, Explain, CodeSmall, CodeMulti, Debug, Plan, Design, Math,
+    ]
+    .into_iter()
+    .map(|k| entry(sim, k, 5, true))
+    .collect()
+}
+
+#[test]
+fn an_unsure_vote_leaves_the_read_exactly_as_it_was() {
+    let read = explain_at_medium(0.2);
+    // Just over the similarity floor and split eight ways.
+    assert_eq!(blend(read.clone(), &Q, &split_vote(0.62), &cx()), read);
+    let got = take_confidence().unwrap();
+    assert_eq!((got.raw, got.calibrated), (125, Some(0)));
+    // Seven ways at 0.7 lands on the 0.375 step, still under the bar.
+    let seven = &split_vote(0.7)[..7];
+    assert_eq!(blend(read.clone(), &Q, seven, &cx()), read);
+    assert_eq!(take_confidence().unwrap().calibrated, Some(375));
+    let image = AskContext {
+        needs_image: true,
+        ..AskContext::default()
+    };
+    assert_eq!(blend(read.clone(), &Q, &split_vote(0.62), &image), read);
+    // The same vote through a mapping that trusts it does change the read.
+    let r = blend_with(&[(0.0, 0.9)], read, &Q, &split_vote(0.62), &cx(), 0);
+    assert_eq!(r.effort, 5);
+}
+
+#[test]
+fn trust_starts_at_exactly_one_half() {
+    let bank = many(6, 0.9, AskKind::Explain, 4);
+    let with = |p: f64| blend_with(&[(0.0, p)], explain_at_medium(0.2), &Q, &bank, &cx(), 0);
+    assert_eq!(with(0.4999), explain_at_medium(0.2));
+    for p in [0.5, 0.8] {
+        let r = with(p);
+        assert_eq!(r.effort, 4);
+        assert_eq!(r.rules, vec!["ask:explain", "ask:effort:high", "knn:raise"]);
+    }
+}
+
+#[test]
+fn an_unsure_vote_never_lowers_a_stakes_turn() {
+    let stakes = AskRead {
+        stakes: Stakes::Security,
+        effort: 4,
+        ..explain_at_medium(0.1)
+    };
+    let mut bank = split_vote(0.62);
+    bank.iter_mut().for_each(|e| e.effort = 0);
+    assert_eq!(blend(stakes.clone(), &Q, &bank, &cx()), stakes);
+}
+
+#[test]
+fn a_non_finite_score_abstains() {
+    let read = explain_at_medium(0.2);
+    let mut bank = many(6, 0.9, AskKind::Explain, 4);
+    assert_eq!(
+        blend(read.clone(), &[f32::NAN, 0.0, 0.0, 0.0], &bank, &cx()),
+        read
+    );
+    assert_eq!(take_confidence(), None);
+    bank[0].v = vec![f32::INFINITY, 0.0, 0.0, 0.0];
+    assert_eq!(blend(read.clone(), &Q, &bank, &cx()), read);
+    assert_eq!(take_confidence(), None);
+    assert_eq!(calibrate(CALIBRATION, f64::NAN), None);
+}
+
+#[test]
+fn isotonic_fit_pools_violators_and_interpolates() {
+    let f = fit(&[(0.1, false), (0.2, true), (0.4, false), (0.8, true)]);
+    assert_eq!(f.fallback, None);
+    assert_eq!(
+        f.points,
+        vec![(0.1, 0.0), (0.2, 0.5), (0.4, 0.5), (0.8, 1.0)]
+    );
+    assert_eq!(calibrate(&f.points, 0.0), Some(0.0));
+    assert_eq!(calibrate(&f.points, 0.3), Some(0.5));
+    assert!((calibrate(&f.points, 0.6).unwrap() - 0.75).abs() < 1e-12);
+    assert_eq!(calibrate(&f.points, 1.0), Some(1.0));
+    // Equal inputs share one point.
+    let f = fit(&[(0.5, true), (0.5, false), (0.9, true)]);
+    assert_eq!(f.points, vec![(0.5, 0.5), (0.9, 1.0)]);
+}
+
+#[test]
+fn unusable_calibration_data_falls_back_and_says_why() {
+    for (data, why) in [
+        (vec![], "no calibration samples"),
+        (
+            vec![(1.5, true), (0.2, false)],
+            "a calibration input is outside 0 to 1",
+        ),
+        (
+            vec![(f64::NAN, true)],
+            "a calibration input is outside 0 to 1",
+        ),
+        (
+            vec![(0.3, true), (0.7, true)],
+            "every calibration sample has the same outcome",
+        ),
+    ] {
+        let f = fit(&data);
+        assert_eq!(f.fallback, Some(why));
+        assert_eq!(f.points, FALLBACK_CALIBRATION);
+    }
+    assert_eq!(calibrate(&[], 0.25), Some(0.25));
+    assert_eq!(calibrate(&[(0.0, 0.9), (1.0, 0.1)], 0.25), Some(0.25));
+}
+
+#[test]
+fn the_fit_is_monotonic_and_reads_only_the_tuning_set() {
+    let model = toy_model();
+    let f = refit(&model);
+    assert_eq!(f.fallback, None);
+    let mut last = 0.0;
+    for i in 0..=100 {
+        let y = calibrate(&f.points, f64::from(i) / 100.0).unwrap();
+        assert!((last..=1.0).contains(&y), "{y} after {last}");
+        last = y;
+    }
+    // Scoring relabeled held-out rows changes their votes' outcome only.
+    let flipped: Vec<_> = HELD_OUT
+        .iter()
+        .map(|r| (r.0, AskKind::Design, r.2, r.3))
+        .collect();
+    assert_ne!(
+        samples(&model, &flipped, SET, false),
+        samples(&model, HELD_OUT, SET, false)
+    );
+    assert_eq!(refit(&model), f);
+    assert_eq!(samples(&model, SET, SET, true).len(), 88);
+    assert_eq!(fit_on(&model, SET), f);
+    let relabeled: Vec<_> = SET
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.0, AskKind::ALL[i % 12], r.2, r.3))
+        .collect();
+    assert_ne!(fit_on(&model, &relabeled), f);
+}
+
+#[test]
+fn confidence_is_captured_only_when_the_bank_voted() {
+    let dir = tmp("capture");
+    let text = "how does ray tracing work?";
+    crate::memory_embed::set_test_model(None);
+    blend_turn(&dir, "", text, 1, &cx(), read_of(text), 1_000);
+    assert_eq!(take_confidence(), None);
+    crate::memory_embed::set_test_model(Some(toy_model()));
+    blend_turn(&dir, "", text, 1, &cx(), read_of(text), 1_000);
+    let got = take_confidence().expect("a vote");
+    let cal = got.calibrated.expect("calibrated");
+    assert!(cal > 0 && cal <= 1_000, "{got:?}");
+    // Words the model has never seen.
+    let odd = "zzqx vvkj";
+    assert_eq!(
+        blend_turn(&dir, "", odd, 2, &cx(), read_of(odd), 1_000),
+        read_of(odd)
+    );
+    assert_eq!(take_confidence(), None);
+    crate::memory_embed::set_test_model(None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // ---------------------------------------------------------------- the bank on disk
 
 fn tmp(tag: &str) -> std::path::PathBuf {
