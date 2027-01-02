@@ -16,7 +16,7 @@ use nyx_core::scheduler_lease::{headless_may_fire, read_lease, shell_may_fire, L
 use nyx_core::LocalClock;
 use serde_json::Value;
 
-use crate::automations::RunResult;
+use crate::automations::{HaltWatch, RunResult, Running, HALTED};
 use crate::scheduler::{Fired, Route};
 
 /// The `Fired` id prefix, so a routine's run never matches an automation.
@@ -27,7 +27,7 @@ pub const FINISHED: &str = "routine";
 pub const REPLANNED: &str = "routine_replan";
 
 /// The routines due on this tick, run one at a time, while `owner` holds
-/// the scheduler lease.
+/// the scheduler lease and Halt doesn't hold. Triggers stay due under Halt.
 pub fn tick(
     owner: LeaseOwner,
     config_dir: &Path,
@@ -45,14 +45,34 @@ pub fn tick(
     ) {
         return Vec::new();
     }
+    if crate::night::halted(config_dir, clock.now_ms) {
+        return Vec::new();
+    }
+    let watch = HaltWatch::start(config_dir);
     routine_triggers::due(config_dir, clock)
         .iter()
-        .map(|start| fired(start, run(config_dir, start, None, route)))
+        .map(|start| {
+            let result = if watch.halted() {
+                halted_result()
+            } else {
+                run(config_dir, start, None, route)
+            };
+            fired(start, result)
+        })
         .collect()
 }
 
+fn halted_result() -> RunResult {
+    RunResult {
+        text: "Stopped by Halt.".into(),
+        error: String::new(),
+        stop: HALTED.into(),
+        delivery: nyx_core::Delivery::NoDestination,
+    }
+}
+
 /// The routine a webhook named `hook` starts, run with its body: `None`
-/// when no routine listens for it.
+/// when no routine listens for it. Under Halt the hook is taken and not run.
 pub fn webhook(
     config_dir: &Path,
     hook: &str,
@@ -68,6 +88,9 @@ pub fn webhook(
         inputs,
         why: format!("webhook {hook}"),
     };
+    if crate::night::halted(config_dir, nyx_core::now_ms()) {
+        return Some(fired(&start, halted_result()));
+    }
     Some(fired(&start, run(config_dir, &start, Some(&words), route)))
 }
 
@@ -110,8 +133,7 @@ pub(crate) fn run_in(
         };
     }
     // One run of a routine at a time: a Run now and a trigger can meet.
-    let Ok(_running) = crate::automations::Running::claim(&format!("{ID_PREFIX}{}", start.name))
-    else {
+    let Ok(_running) = Running::claim_in(config_dir, &format!("{ID_PREFIX}{}", start.name)) else {
         return RunResult {
             text: String::new(),
             error: format!("The routine {} is already running.", start.name),
@@ -119,6 +141,7 @@ pub(crate) fn run_in(
             delivery: nyx_core::Delivery::NoDestination,
         };
     };
+    let watch = HaltWatch::start(config_dir);
     let routed = route().ok();
     let workspace: PathBuf = match &routed {
         Some((_, _, workspace, _)) => workspace.clone(),
@@ -135,7 +158,7 @@ pub(crate) fn run_in(
         conversation_id: format!("routine-{}", start.name),
     });
     let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
-    let stop = || false;
+    let stop = || watch.halted();
     let consent = nyx_agent::routine_consent::approver(config_dir, &start.routine);
     let report = routine_run::run(&RunSpec {
         routine: &start.routine,
@@ -151,6 +174,9 @@ pub(crate) fn run_in(
     });
     nyx_agent::routine_log::record(config_dir, &start.routine, &start.why, &report);
     let text = report.text();
+    if matches!(report.ended, Ended::Stopped { .. } | Ended::Replan { .. }) && stop() {
+        return halted_result();
+    }
     match (&report.ended, routed) {
         // A replan comes only from a repair, which needs the route.
         (Ended::Stopped { .. }, _) | (Ended::Replan { .. }, None) => RunResult {
@@ -160,6 +186,7 @@ pub(crate) fn run_in(
             delivery: nyx_core::Delivery::NoDestination,
         },
         (Ended::Replan { .. }, Some((client, model, workspace, _))) => {
+            let _watch = watch.cancel_on_halt(cancel.clone());
             let done = crate::unattended::run(crate::unattended::Job {
                 client,
                 model,
@@ -172,12 +199,16 @@ pub(crate) fn run_in(
                 cancel,
                 resume: false,
             });
-            RunResult {
+            let mut result = RunResult {
                 text: done.text,
                 error: done.error,
-                stop: REPLANNED.into(),
+                stop: done.stop_reason,
                 delivery: nyx_core::Delivery::NoDestination,
+            };
+            if !result.stopped() {
+                result.stop = REPLANNED.into();
             }
+            result
         }
         _ => RunResult {
             text,

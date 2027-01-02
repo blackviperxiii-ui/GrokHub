@@ -167,21 +167,21 @@ fn service_file_in(home: &Path, xdg_config: Option<&std::ffi::OsStr>) -> Option<
 pub fn installed() -> Result<bool, String> {
     let home = nyx_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
     match service_file(&home) {
-        Some(file) => Ok(file.is_file()),
+        Some(file) => Ok(crate::headless_service::unit_installed(
+            &file,
+            UNIT,
+            systemd_unit,
+        )),
         None => Ok(windows_run_registered() || windows_legacy_task_registered()),
     }
 }
 
 pub fn install() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Couldn't find this app: {e}"))?;
+    let exe = crate::headless_service::service_exe()?;
     let home = nyx_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
     match service_file(&home) {
         Some(file) => {
-            let text = if cfg!(target_os = "macos") {
-                launchd_plist(&exe)
-            } else {
-                systemd_unit(&exe)
-            };
+            let text = crate::headless_service::service_text(&exe, launchd_plist, systemd_unit);
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
@@ -344,6 +344,10 @@ pub fn start_shell_lease(config_dir: PathBuf) {
         },
     );
     std::thread::spawn(move || {
+        // Repairs a unit an older build left pointing into an AppImage mount.
+        if cfg!(target_os = "linux") {
+            let _ = installed();
+        }
         let step = Duration::from_millis(250);
         let beat = Duration::from_millis(FLEET_LEASE_BEAT_MS);
         while !SHELL_LEASE_STOP.load(Ordering::SeqCst) {
@@ -682,5 +686,43 @@ mod tests {
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
         );
         assert!(task().ends_with(" fleet"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_appimage_unit_starts_the_appimage_file() {
+        let dir = std::env::temp_dir().join(format!("svc--fleet-service-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("Nyx.AppImage");
+        std::fs::write(&image, "image").unwrap();
+        let mount = dir.join(".mount_nyxabc");
+        let mounted = mount.join("usr").join("bin").join("nyx-agent");
+        let exe = crate::headless_service::service_exe_from(
+            mounted.clone(),
+            Some(image.clone()),
+            Some(&mount),
+        );
+        let want = format!("ExecStart=\"{}\" --fleet-service\n", image.display());
+        assert!(systemd_unit(&exe).contains(&want), "{}", systemd_unit(&exe));
+
+        // A unit an older build wrote is repaired once.
+        let file = dir.join(UNIT);
+        std::fs::write(&file, systemd_unit(&mounted)).unwrap();
+        assert!(crate::headless_service::repair_unit(
+            &file,
+            &exe,
+            systemd_unit
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            systemd_unit(&image)
+        );
+        assert!(!crate::headless_service::repair_unit(
+            &file,
+            &exe,
+            systemd_unit
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

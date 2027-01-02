@@ -10,13 +10,17 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use nyx_agent::{CancelToken, ModelClient};
 
 use crate::unattended::RunGate;
 pub use nyx_agent::web_origin::RunOrigin;
 use nyx_agent::web_origin::{CardPart, JobWords};
+use nyx_core::desktop_mcp::read_halt_stamp_in;
+use nyx_core::scheduler_lease::{dead_runs, run_held, RunLock};
 use nyx_core::{Automation, LocalClock};
 use serde::{Deserialize, Serialize};
 
@@ -390,18 +394,34 @@ pub struct RunResult {
 /// job is refused.
 static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-pub(crate) struct Running(String);
+const ALREADY_RUNNING: &str = "That automation is already running.";
+
+pub(crate) struct Running {
+    id: String,
+    lock: Option<RunLock>,
+}
 
 impl Running {
+    /// Claim `id` in this process and across processes, so the app and the
+    /// background service never run one job at once.
+    pub(crate) fn claim_in(config_dir: &Path, id: &str) -> Result<Self, String> {
+        let mut held = Self::claim(id)?;
+        held.lock = Some(RunLock::take(config_dir, id).ok_or(ALREADY_RUNNING)?);
+        Ok(held)
+    }
+
     pub(crate) fn claim(id: &str) -> Result<Self, String> {
         let mut running = RUNNING.lock().unwrap_or_else(|err| err.into_inner());
         if !running
             .get_or_insert_with(HashSet::new)
             .insert(id.to_string())
         {
-            return Err("That automation is already running.".into());
+            return Err(ALREADY_RUNNING.into());
         }
-        Ok(Self(id.to_string()))
+        Ok(Self {
+            id: id.to_string(),
+            lock: None,
+        })
     }
 
     fn holds(id: &str) -> bool {
@@ -418,12 +438,96 @@ pub(crate) fn is_running(id: &str) -> bool {
     Running::holds(id)
 }
 
+/// Some process, this one or another, runs automation `id` now.
+pub(crate) fn is_running_in(config_dir: &Path, id: &str) -> bool {
+    Running::holds(id) || run_held(config_dir, id)
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
+        // The lock first, so the next claim here finds it free.
+        self.lock.take();
         let mut running = RUNNING.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(set) = running.as_mut() {
-            set.remove(&self.0);
+            set.remove(&self.id);
         }
+    }
+}
+
+/// The route switches every run reads, from the saved settings. The app
+/// applies them at start and the background service before each run.
+pub fn apply_run_settings(settings: &crate::settings::ShellSettings) {
+    nyx_agent::providers::grok_cli_proxy::set_enabled(settings.grok_cli_proxy);
+    nyx_agent::route::refusal_retry::set_enabled(settings.retry_refused_locally);
+}
+
+/// Home Assistant tools when the user has consented and configured them, and
+/// Matter tools, whose sidecar downloads on first use. A Matter host already
+/// wired keeps its controller.
+pub fn wire_home_tools(config_dir: &Path) {
+    // The token is in the keychain, which is asked only when it is needed.
+    if crate::home_assistant::load_settings(config_dir).ready_for_tools() {
+        crate::home_assistant::register(config_dir.to_path_buf());
+    } else {
+        nyx_agent::clear_home_assistant_host();
+    }
+    if !nyx_agent::home_matter_available() {
+        crate::home_matter::register(config_dir.to_path_buf());
+    }
+}
+
+/// Whether Halt still holds background work. Mobile has no Halt.
+pub(crate) fn halt_holds(config_dir: &Path, now: u64) -> bool {
+    #[cfg(desktop)]
+    {
+        crate::night::halted(config_dir, now)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (config_dir, now);
+        false
+    }
+}
+
+/// The stop reason of a run Halt stopped.
+pub const HALTED: &str = "halted";
+const HALT_POLL: Duration = Duration::from_millis(250);
+
+/// Watches for a Halt pressed after a run started. A Halt from before the
+/// start doesn't stop it, so Run now works during the hold.
+#[derive(Clone)]
+pub(crate) struct HaltWatch {
+    dir: PathBuf,
+    before: Option<u64>,
+}
+
+impl HaltWatch {
+    pub(crate) fn start(config_dir: &Path) -> Self {
+        Self {
+            dir: config_dir.to_path_buf(),
+            before: read_halt_stamp_in(config_dir),
+        }
+    }
+
+    pub(crate) fn halted(&self) -> bool {
+        read_halt_stamp_in(&self.dir).is_some_and(|stamp| Some(stamp) != self.before)
+    }
+
+    /// Cancels `cancel` on a Halt until the returned guard drops. The stamp
+    /// is a file, so a Halt in the app reaches the background service too.
+    pub(crate) fn cancel_on_halt(self, cancel: CancelToken) -> mpsc::Sender<()> {
+        let (guard, done) = mpsc::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("halt-watch".into())
+            .spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) = done.recv_timeout(HALT_POLL) {
+                    if self.halted() {
+                        cancel.cancel();
+                        return;
+                    }
+                }
+            });
+        guard
     }
 }
 
@@ -491,6 +595,8 @@ fn run_on_board(
     let gate = gate_for(config_dir, job, gate);
     let started = nyx_core::now_ms();
     let session_id = format!("shell-auto-{}-{started}", job.id);
+    let cancel = CancelToken::new();
+    let watch = HaltWatch::start(config_dir).cancel_on_halt(cancel.clone());
     let card = board_run_start(config_dir, job, &session_id, model, gate, started, why);
     let done = crate::unattended::run(crate::unattended::Job {
         client,
@@ -500,9 +606,10 @@ fn run_on_board(
         prompt: prompt.to_string(),
         tools_from: Some(job.instructions.clone()),
         gate,
-        cancel: CancelToken::new(),
+        cancel,
         resume: false,
     });
+    drop(watch);
     let mut result = RunResult {
         text: done.text,
         error: done.error,
@@ -521,7 +628,9 @@ fn run_on_board(
 impl RunResult {
     /// Returns the failure detail when a run failed or exhausted code verification.
     pub fn failure_reason(&self) -> Option<&str> {
-        if !self.error.is_empty() {
+        if self.stopped() {
+            None
+        } else if !self.error.is_empty() {
             Some(self.error.as_str())
         } else if let Some(reason) = nyx_core::work_chat::verification_exhausted_reason(&self.stop)
         {
@@ -540,6 +649,16 @@ impl RunResult {
     pub fn failed(&self) -> bool {
         self.failure_reason().is_some()
     }
+
+    /// Halt or Stop ended the run before it finished.
+    pub fn stopped(&self) -> bool {
+        matches!(self.stop.as_str(), "cancelled" | HALTED)
+    }
+
+    /// The run did its job, so what it was shown counts as handled.
+    pub fn finished(&self) -> bool {
+        !self.failed() && !self.stopped()
+    }
 }
 
 fn settle(a: Automation, result: &RunResult) -> Automation {
@@ -549,7 +668,9 @@ fn settle(a: Automation, result: &RunResult) -> Automation {
         _ => result.text.as_str(),
     };
     let a = nyx_core::keep_automation_reply(a, reply);
-    if let Some(reason) = result.failure_reason() {
+    if result.stopped() {
+        nyx_core::mark_automation_stopped(a)
+    } else if let Some(reason) = result.failure_reason() {
         nyx_core::mark_automation_failed(a, reason)
     } else {
         nyx_core::mark_automation_ok(a, result.delivery)
@@ -594,6 +715,8 @@ pub fn run_now_preflight(
         .into_iter()
         .find(|a| a.id == id)
         .ok_or_else(|| "That automation is gone.".to_string())?;
+    // After the lookup, so an unknown id leaves no lock file.
+    let _lock = RunLock::take(config_dir, id).ok_or(ALREADY_RUNNING)?;
     if let Some(why) = run_now_preflight_line(config_dir, &job, &workspace, route_ready) {
         // Run now is not a scheduled claim: mark health only, leave next_run.
         let _ = change(config_dir, id, |list, at| {
@@ -667,7 +790,7 @@ pub fn claim_by_id(
     let mut list = load_unlocked(config_dir)?;
     let before = list.clone();
     let mut claimed = None;
-    if !Running::holds(id) {
+    if !is_running_in(config_dir, id) {
         let is_due = nyx_core::due_automations(&list, clock.now_ms)
             .into_iter()
             .any(|a| a.id == id);
@@ -708,7 +831,7 @@ pub fn claim_due(
         .into_iter()
         .find(|a| {
             !skip.contains(&a.id)
-                && !Running::holds(&a.id)
+                && !is_running_in(config_dir, &a.id)
                 && nyx_core::mesh_collections::local_device_may_run_automation(config_dir, &a.id)
         })
         .map(|a| a.id);
@@ -756,7 +879,7 @@ pub fn next_due(
     let list = load_unlocked(config_dir)?;
     Ok(nyx_core::due_automations(&list, clock.now_ms)
         .into_iter()
-        .find(|a| !skip.contains(&a.id) && !Running::holds(&a.id)))
+        .find(|a| !skip.contains(&a.id) && !is_running_in(config_dir, &a.id)))
 }
 
 /// A check command said to wait: advance the next run without counting a
@@ -894,12 +1017,14 @@ pub(crate) fn board_run_end(
     let now = nyx_core::now_ms();
     let failed = done.failed();
     let reason = done.failure_reason().unwrap_or_default().to_string();
-    let end = if failed {
+    let end = if done.stopped() {
+        RunEnd::Stopped
+    } else if failed {
         RunEnd::Failed(reason.clone())
     } else {
         RunEnd::Done
     };
-    let report = !failed && nyx_core::automation_needs_follow_up(ran.asked, &done.text);
+    let report = done.finished() && nyx_core::automation_needs_follow_up(ran.asked, &done.text);
     let title = if job.name.trim().is_empty() {
         &job.instructions
     } else {
@@ -965,16 +1090,44 @@ pub(crate) fn board_run_end(
     delivered
 }
 
-/// KB-03: at shell startup no shell run is live, so every Doing card a shell
-/// run left behind is Interrupted, with a log line. Cabin runs are left alone.
+/// KB-03: at shell startup every Doing card a shell run left behind is
+/// Interrupted, with a log line. A run the background service still has
+/// going, and cabin runs, are left alone.
 pub fn interrupt_board_orphans(config_dir: &Path) -> Vec<String> {
     use nyx_core::{work_resume as res, work_run as wr};
     let now = nyx_core::now_ms();
+    let _dead = dead_runs(config_dir);
     let cut = wr::edit_board_file(&wr::board_path(config_dir), now, |cards| {
-        res::interrupt_orphans(cards, res::HOST_SHELL, &[], now)
+        let held = |id: &str| run_held(config_dir, id);
+        res::interrupt_unlocked_orphans(cards, res::HOST_SHELL, &held, now)
     })
     .unwrap_or_default();
-    for id in &cut {
+    log_cut(config_dir, &cut, now);
+    cut
+}
+
+/// While this process runs: cards whose run died with its process (the
+/// background service, or the app) are Interrupted. Runs going now in any
+/// process are left alone.
+pub fn interrupt_dead_runs(config_dir: &Path) -> Vec<String> {
+    use nyx_core::{work_resume as res, work_run as wr};
+    let dead = dead_runs(config_dir);
+    if dead.is_empty() {
+        return Vec::new();
+    }
+    let now = nyx_core::now_ms();
+    let ids: Vec<String> = dead.iter().map(|(owner, _)| owner.id.clone()).collect();
+    let cut = wr::edit_board_file(&wr::board_path(config_dir), now, |cards| {
+        res::interrupt_dead_runs(cards, res::HOST_SHELL, &ids, now)
+    })
+    .unwrap_or_default();
+    log_cut(config_dir, &cut, now);
+    cut
+}
+
+fn log_cut(config_dir: &Path, cut: &[String], now: u64) {
+    use nyx_core::{work_resume as res, work_run as wr};
+    for id in cut {
         let _ = nyx_core::work_item::append_work_log(
             &wr::work_dir(config_dir),
             id,
@@ -983,7 +1136,6 @@ pub fn interrupt_board_orphans(config_dir: &Path) -> Vec<String> {
             &format!("interrupted: {}", res::InterruptCause::Restart.text()),
         );
     }
-    cut
 }
 
 #[cfg(test)]
