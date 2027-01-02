@@ -47,10 +47,10 @@ pub(super) fn is_loaded(c: &Candidate, world: &World) -> bool {
 }
 
 /// `keep` applied to `pool`, unless that would empty it.
-pub(super) fn prefer<'a>(
-    pool: Vec<&'a Candidate>,
+pub(super) fn prefer(
+    pool: Vec<&Candidate>,
     keep: impl Fn(&Candidate) -> bool,
-) -> Vec<&'a Candidate> {
+) -> Vec<&Candidate> {
     if pool.iter().any(|c| keep(c)) {
         pool.into_iter().filter(|c| keep(c)).collect()
     } else {
