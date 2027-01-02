@@ -132,7 +132,7 @@ import { useChipRow } from "./Chips";
 import { MicPrivacyIndicator } from "./MicPrivacyIndicator";
 import { RecordIndicator } from "./RecordIndicator";
 import { HALT_DONE, HALT_FAILED, HaltButton, HaltNote, haltShown, isHaltKey } from "./Halt";
-import { COMPOSER_SLASH, NO_SOURCES, shellKeys, type CommandRunners, type PaletteAction } from "./features/rail/paletteShell";
+import { COMPOSER_SLASH, NO_CHATS, NO_SOURCES, SAVED_CHATS, shellKeys, type CommandRunners, type PaletteAction } from "./features/rail/paletteShell";
 import {
   loadRailPrefs,
   RAIL_PREFS_EVENT,
@@ -166,6 +166,7 @@ import {
   VIEW_ORDER,
   dockableViews,
   hasPage,
+  isDesktopApp,
   isDockable,
   preloadViews,
   type View,
@@ -388,14 +389,24 @@ export function App() {
     enabled: Boolean(caps.autoSetup && caps.localAi),
     firstRun: auto.reply?.firstRun === true,
   });
-  // Halt is the computer's own: phones and the web app have no desktop control.
-  const canHalt = caps.desktopControl && !caps.remote;
+  // Halt is the computer's own: phones and the web app have none.
+  const canHalt = isDesktopApp(caps);
   /** No system title bar: the top bar drags the window and holds its buttons. */
   const drags = Boolean(caps.windowControls) && !caps.remote;
   const busy = Object.values(activity).some((item) => item.status === "running" || item.status === "waiting");
-  // The open chat for the Agents page: the conversation the window last heard from.
+  // The conversation the window last heard from, for when Chat hasn't said which is open.
   const [openChat, setOpenChat] = useState<string>();
   const [chatSession, setChatSession] = useState<string>();
+  const [chatLaunch, setChatLaunch] = useState<"loading" | "start">();
+  const noteChatSession = useCallback((id: string, launch?: "loading" | "start") => {
+    setChatSession(id);
+    setChatLaunch(launch);
+  }, []);
+  // The chat Home, Objectives and Running now follow: the one open in Chat.
+  const followedChat = (chatLaunch === "loading" ? undefined : chatSession) ?? openChat;
+  // On the start chat Home keeps its default scope, which the app resolves to
+  // that same chat, so the saved Home page shows at once on launch.
+  const homeChat = chatLaunch ? undefined : followedChat;
   // Settings → Behavior → Dockable panels: off, the pages render as they
   // always have; on (desktop shell only), they sit in the dock's panes.
   const [dockPanels, setDockPanels] = useState(false);
@@ -1387,7 +1398,7 @@ export function App() {
                 prefill={prefill}
                 open={open}
                 deleted={deleted}
-                onConversation={setChatSession}
+                onConversation={noteChatSession}
                 active={active}
                 remote={Boolean(caps.remote)}
                 grokSignIn={Boolean(caps.grokSignIn)}
@@ -1445,7 +1456,7 @@ export function App() {
         return opened.has("home") ? (
           <Page key="home" shown={shown}>
             <Home
-              conversationId={openChat}
+              conversationId={homeChat}
               remote={Boolean(caps.remote)}
               onOpen={openView}
               onOpenChat={openSaved}
@@ -1474,7 +1485,7 @@ export function App() {
         return opened.has("objectives") ? (
           <Page key="objectives" shown={shown}>
             <Objectives
-              conversationId={openChat}
+              conversationId={followedChat}
               remote={Boolean(caps.remote)}
               onOpenChat={openSaved}
               onHome={() => setView("home")}
@@ -1669,7 +1680,7 @@ export function App() {
         return opened.has("agents") ? (
           <Page key="agents" shown={shown}>
             <Agents
-              conversationId={openChat}
+              conversationId={followedChat}
               onOpenChat={() => setView("chat")}
               onRun={(prompt, threadId) => runQueued(prompt, threadId)}
             />
@@ -1875,6 +1886,7 @@ export function App() {
               ...NO_SOURCES,
               runners,
               signedOut,
+              chats: caps.remote ? NO_CHATS : SAVED_CHATS,
               slash: COMPOSER_SLASH,
               chips: paletteChips.chips,
               onChip: paletteChips.picked,

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import {
+  appendComposerDraft,
   clearComposerDrafts,
   COMPOSER_DRAFTS_KEY,
   readComposerDraft,
@@ -24,6 +25,16 @@ describe("composerDrafts", () => {
     expect(readComposerDraft("a")).toEqual({ text: " one\n two ", untyped: ["@x"], unsent: false });
     expect(readComposerDraft("b")?.text).toBe("bee");
     expect(readComposerDraft("c")).toBeNull();
+  });
+
+  it("adds lines under a chat's draft and keeps what the window put there", () => {
+    expect(appendComposerDraft("a", ["one", "two"], ["two"])).toEqual({ text: "one\n\ntwo", untyped: ["two"] });
+    appendComposerDraft("a", ["three"], []);
+    expect(readComposerDraft("a")).toEqual({ text: "one\n\ntwo\n\nthree", untyped: ["two"], unsent: false });
+    expect(appendComposerDraft("b", ["next"], [], { text: "mine ", untyped: ["x"] })).toEqual({
+      text: "mine\n\nnext",
+      untyped: ["x"],
+    });
   });
 
   it("clears on blank text and leaves no key behind", () => {

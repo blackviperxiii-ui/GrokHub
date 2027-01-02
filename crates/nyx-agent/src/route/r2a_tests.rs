@@ -640,7 +640,9 @@ fn the_live_path_keeps_an_episode_on_its_model_and_pauses_with_no_route() {
         "It failed 3 times in a row (server errors or timeouts), so it rests for a while."
     );
     // The wait's check finds grok-4.6 answering again: the paused step goes out on it, unasked.
-    let back = super::wait::recheck(&dir, "grok-4.7", NOW + 60_000, &mut |m| m.id == "grok-4.6");
+    let back = super::wait::recheck(&dir, "grok-4.7", NOW + 60_000, &mut |m| {
+        Some(m.id == "grok-4.6")
+    });
     assert_eq!(back.as_deref(), Some("grok-4.6"));
     let f = std::fs::File::options()
         .write(true)

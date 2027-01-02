@@ -3,11 +3,16 @@ import { errorText } from "../../errorText";
 import { chatModelPreview } from "./api";
 import { modelFormatOf } from "./decode";
 import { PreviewBoundary } from "./PreviewBoundary";
+import { SkippedPreview } from "./SkippedPreview";
 import "./ActivePrintCard.css";
 import type { Object3D } from "three";
 import type { ModelPose, ViewportScene } from "./ViewportScene";
 
-type Preview = { scene: typeof ViewportScene; object: Object3D; pose: ModelPose };
+type ArtifactState =
+  | { kind: "loading" }
+  | { kind: "ready"; scene: typeof ViewportScene; object: Object3D; pose: ModelPose }
+  | { kind: "skipped"; thumbnail: string | null }
+  | { kind: "failed"; text: string };
 const Z_UP: ModelPose = { rx: 0, ry: 0, rz: 0 };
 /** GLB files are Y-up, and the preview camera is Z-up. */
 const Y_UP: ModelPose = { rx: Math.PI / 2, ry: 0, rz: 0 };
@@ -18,8 +23,7 @@ export function ModelArtifactPreview({ path }: { path: string }) {
 }
 
 function ArtifactPreview({ path }: { path: string }) {
-  const [preview, setPreview] = useState<Preview | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [state, setState] = useState<ArtifactState>({ kind: "loading" });
   useEffect(() => {
     let live = true;
     let dispose: (() => void) | undefined;
@@ -29,16 +33,26 @@ function ArtifactPreview({ path }: { path: string }) {
         if (!live) return;
         const format = modelFormatOf(path);
         if (!format) throw new Error("Unsupported 3D model format.");
-        const { object } = await opener.openModel(format, bytes, closed.signal);
-        dispose = () => loader.disposeMesh(object);
-        if (!live) { dispose(); return; }
-        setPreview({ scene: scene.ViewportScene, object, pose: format === "glb" ? Y_UP : Z_UP });
+        try {
+          const { object } = await opener.openModel(format, bytes, closed.signal);
+          dispose = () => loader.disposeMesh(object);
+          if (!live) { dispose(); return; }
+          setState({ kind: "ready", scene: scene.ViewportScene, object, pose: format === "glb" ? Y_UP : Z_UP });
+        } catch (err) {
+          if (!live) return;
+          if (loader.isPreviewTooLargeError(err)) {
+            setState({ kind: "skipped", thumbnail: err.thumbnail });
+          } else {
+            setState({ kind: "failed", text: errorText(err) });
+          }
+        }
       })
-      .catch((err) => { if (live) setError(errorText(err)); });
+      .catch((err) => { if (live) setState({ kind: "failed", text: errorText(err) }); });
     return () => { live = false; closed.abort(); dispose?.(); };
   }, [path]);
-  if (error !== null) return <p role="alert">{error}</p>;
-  if (!preview) return <p role="status">Loading 3D preview…</p>;
-  const Scene = preview.scene;
-  return <PreviewBoundary hint="Open the original file instead."><Scene object={preview.object} pose={preview.pose} artifact /></PreviewBoundary>;
+  if (state.kind === "failed") return <p role="alert">{state.text}</p>;
+  if (state.kind === "skipped") return <SkippedPreview model={path} thumbnail={state.thumbnail} variant="artifact" />;
+  if (state.kind === "loading") return <p role="status">Loading 3D preview…</p>;
+  const Scene = state.scene;
+  return <PreviewBoundary hint="Open the original file instead."><Scene object={state.object} pose={state.pose} artifact /></PreviewBoundary>;
 }

@@ -1,0 +1,3 @@
+- Print Lab: a CAD script that fails or doesn't fit the bed now returns its error, and parts other than an L-bracket need a script.
+- Print Lab: OpenSCAD and UVtools download automatically the first time they are needed, including on macOS, and older OpenSCAD installs work.
+- Print Lab: 3D generation and build123d are offered only when the local backend supports them.

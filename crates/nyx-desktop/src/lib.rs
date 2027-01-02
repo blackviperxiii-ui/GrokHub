@@ -120,6 +120,13 @@ pub fn run_cua_stdio() -> i32 {
             proxy.restart();
             on = now;
         }
+        if let Some(why) = bot_screen_down(&dir, &on) {
+            proxy.restart();
+            if let Some(call) = harness_gate::parse_call(&line) {
+                emit(&harness_gate::refusal_reply(&call.id, why));
+                continue;
+            }
+        }
         let cfg = crate::host::settings();
         let mut halted = || read_halt_stamp().is_some_and(|ms| stamp_halts(ms, started));
         let gate = hx::CuaGate {
@@ -181,7 +188,27 @@ fn start_cua_child(dir: &std::path::Path) -> Result<nyx_agent::harness::StdioChi
     let bin = hx::find_cua_driver(&crate::host::settings().cua_driver_path)
         .ok_or_else(|| hx::CUA_MISSING_MSG.to_string())?;
     hx::verify_cua_driver(&bin)?;
-    hx::spawn_cua_child(&bin, dir, &bot_screen_env(dir))
+    let env = bot_screen_env(dir);
+    if let Some(why) = bot_screen_down(dir, &env) {
+        return Err(why.into());
+    }
+    hx::spawn_cua_child(&bin, dir, &env)
+}
+
+/// Why a program with `env` must not start: Settings has the Bot Desktop on
+/// and `env` would put it on the user's screen.
+fn bot_screen_down(
+    config_dir: &std::path::Path,
+    env: &[(&'static str, Option<String>)],
+) -> Option<&'static str> {
+    if !cfg!(target_os = "linux") || !env.is_empty() {
+        return None;
+    }
+    let saved = std::fs::read_to_string(config_dir.join("shell.json")).ok()?;
+    let saved: serde_json::Value = serde_json::from_str(&saved).ok()?;
+    (saved["botDesktop"] == true).then_some(
+        "The Bot Desktop isn't running, so nothing was done. Turn it off and on again in Settings.",
+    )
 }
 
 /// The shared Bot Desktop's folder under the config folder.
@@ -865,9 +892,9 @@ impl NativeDesktop {
 }
 
 /// The desktop tools the app's chats get: the user's screen, or the shared
-/// Bot Desktop while it runs ([`bot_desktop::start_shared`]). Each call
+/// Bot Desktop while it is wanted ([`bot_desktop::start_shared`]). Each call
 /// checks, so switching the Bot Desktop on or off takes effect at the next
-/// step of a running chat.
+/// step of a running chat. A wanted screen that can't start fails the step.
 pub struct AppDesktop {
     user: NativeDesktop,
     #[cfg(target_os = "linux")]
@@ -889,32 +916,53 @@ impl AppDesktop {
         }
     }
 
-    /// Runs `f` on the tools for the screen in use now.
-    fn with<T>(&self, f: impl FnOnce(&NativeDesktop) -> T) -> T {
-        #[cfg(target_os = "linux")]
-        if let Some(tools) = self.bot_tools() {
-            return f(&tools);
+    /// The tools with `backend` standing in for the user's screen.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_user(backend: Box<dyn DesktopBackend>) -> Self {
+        let app = Self::new();
+        {
+            let mut server = app.user.inner.lock().unwrap();
+            server.backend_mut().inner = Some(backend);
+            server.backend_mut().tried = true;
         }
-        f(&self.user)
+        app
+    }
+
+    /// Runs `f` on the tools for the screen in use now.
+    fn with<T>(&self, f: impl FnOnce(&NativeDesktop) -> T) -> Result<T, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(tools) = self.bot_tools()? {
+            return Ok(f(&tools));
+        }
+        Ok(f(&self.user))
     }
 
     /// The Bot Desktop's tools, built once per screen it starts.
     #[cfg(target_os = "linux")]
-    fn bot_tools(&self) -> Option<std::rc::Rc<NativeDesktop>> {
-        let desk = bot_desktop::shared();
+    fn bot_tools(&self) -> Result<Option<std::rc::Rc<NativeDesktop>>, String> {
+        let desk = bot_desktop::wanted_shared();
         let mut slot = self.bot.borrow_mut();
-        let Some(desk) = desk else {
-            *slot = None;
-            return None;
+        let desk = match desk {
+            Ok(Some(desk)) => desk,
+            Ok(None) => {
+                *slot = None;
+                return Ok(None);
+            }
+            Err(e) => {
+                *slot = None;
+                return Err(format!(
+                    "The Bot Desktop isn't running ({e}), so nothing was done. Turn it off in Settings to use your own screen."
+                ));
+            }
         };
         if let Some((built_for, tools)) = slot.as_ref()
             && std::sync::Arc::ptr_eq(built_for, &desk)
         {
-            return Some(tools.clone());
+            return Ok(Some(tools.clone()));
         }
         let tools = std::rc::Rc::new(NativeDesktop::on_bot_desktop(desk.clone()));
         *slot = Some((desk, tools.clone()));
-        Some(tools)
+        Ok(Some(tools))
     }
 }
 
@@ -931,15 +979,17 @@ impl nyx_agent::DesktopOps for AppDesktop {
     }
 
     fn locked(&self) -> bool {
-        self.with(|tools| tools.locked())
+        self.with(|tools| tools.locked()).unwrap_or(false)
     }
 
     fn call(&self, name: &str, args: &serde_json::Value) -> nyx_agent::ToolOutput {
         self.with(|tools| tools.call(name, args))
+            .unwrap_or_else(nyx_agent::ToolOutput::err)
     }
 
     fn hint(&self, name: &str, args: &serde_json::Value) -> serde_json::Value {
         self.with(|tools| tools.hint(name, args))
+            .unwrap_or_else(|_| args.clone())
     }
 }
 
@@ -1182,6 +1232,26 @@ mod tests {
         drop(desk);
         assert!(bot_desktop::stop_shared());
         assert_eq!(bot_screen_env(&config), Vec::new());
+        let _ = std::fs::remove_dir_all(&config);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_cua_child_stays_off_the_users_screen_while_the_bot_desktop_is_down() {
+        let config = test_root("cua-down");
+        std::fs::create_dir_all(&config).unwrap();
+        assert_eq!(bot_screen_down(&config, &[]), None);
+        std::fs::write(config.join("shell.json"), r#"{"botDesktop":false}"#).unwrap();
+        assert_eq!(bot_screen_down(&config, &[]), None);
+        std::fs::write(config.join("shell.json"), r#"{"botDesktop":true}"#).unwrap();
+        assert_eq!(
+            bot_screen_down(&config, &bot_screen_env(&config)),
+            Some("The Bot Desktop isn't running, so nothing was done. Turn it off and on again in Settings.")
+        );
+        assert_eq!(
+            bot_screen_down(&config, &[("DISPLAY", Some(":90".into()))]),
+            None
+        );
         let _ = std::fs::remove_dir_all(&config);
     }
 

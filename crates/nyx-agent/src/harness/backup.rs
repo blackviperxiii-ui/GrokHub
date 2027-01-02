@@ -579,6 +579,27 @@ fn reject_symlinked_parents(target: &Path, workspace: Option<&Path>) -> Result<(
     Ok(())
 }
 
+/// `path` as a backup keeps it: as written when a restore would accept it,
+/// else with its parent folders resolved, so `../x` and a path through a
+/// linked folder can be restored. The last part stays as it is, so a link
+/// is still kept as a link.
+fn restorable_path(path: &Path, workspace: Option<&Path>) -> PathBuf {
+    use std::path::Component;
+    let ends_oddly = !matches!(path.components().next_back(), Some(Component::Normal(_)));
+    if !ends_oddly && reject_symlinked_parents(path, workspace).is_ok() {
+        return path.to_path_buf();
+    }
+    let Ok(abs) = std::path::absolute(path) else {
+        return path.to_path_buf();
+    };
+    match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) if !ends_oddly => {
+            crate::tools::canonical_prefix(parent).join(name)
+        }
+        _ => crate::tools::canonical_prefix(&abs),
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -701,6 +722,17 @@ fn snapshot_directory_recursive(
             fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
         let child_rel = rel_prefix.join(entry.file_name());
         if meta.file_type().is_symlink() {
+            let link_dest = fs::read_link(&path)
+                .map_err(|e| format!("read symlink {}: {e}", path.display()))?;
+            out.push(BackedUpPath {
+                original_path: path.to_string_lossy().to_string(),
+                snapshot_rel: child_rel.to_string_lossy().replace('\\', "/"),
+                existed: true,
+                is_dir: false,
+                symlink_target: Some(link_dest.to_string_lossy().to_string()),
+                sha256: None,
+                bytes: 0,
+            });
             continue;
         }
         if meta.is_dir() {
@@ -786,6 +818,7 @@ fn snapshot_paths_at(
         let mut total_bytes = 0u64;
         for (idx, path) in paths.iter().enumerate() {
             let rel_name = sanitize_rel_component(&path.to_string_lossy(), idx);
+            let path = &restorable_path(path, workspace);
             let meta = match fs::symlink_metadata(path) {
                 Ok(m) => m,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -900,6 +933,31 @@ fn snapshot_paths_at(
     Ok(manifest)
 }
 
+/// A patch `git apply` can put back whole, binary files included, whatever
+/// the person's diff settings say.
+const GIT_DIFF_ARGS: &[&str] = &[
+    "-c",
+    "diff.relative=false",
+    "diff",
+    "--binary",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "HEAD",
+];
+
+/// The top folder of the repository `dir` is in.
+fn git_top_level(dir: &Path) -> Option<PathBuf> {
+    if dir.join(".git").exists() {
+        return Some(dir.to_path_buf());
+    }
+    let out = git_within(dir, &["rev-parse", "--show-toplevel"], SNAPSHOT_TIMEOUT).ok()?;
+    let top = out.stdout.trim_end_matches(['\r', '\n']);
+    (out.success && !top.is_empty()).then(|| PathBuf::from(top))
+}
+
 /// Captures the current git HEAD ref (and creates `refs/loadout-backups/<action-id>`)
 /// before executing a `MergeWork` or git-mutating operation.
 pub fn snapshot_git_ref(
@@ -983,13 +1041,25 @@ pub fn snapshot_git_ref(
     let mut total_bytes = 0u64;
     let diff_out = output_whole(
         nyx_core::proc_util::command("git")
-            .args(["diff", "HEAD"])
+            .args(GIT_DIFF_ARGS)
             .current_dir(repo_root),
         GIT_RESTORE_TIMEOUT,
         SNAPSHOT_CAP,
     )
     .map_err(|e| format!("git diff HEAD backup failed: {e}"))?;
-    if diff_out.status.success() && !diff_out.stdout.is_empty() {
+    if !diff_out.status.success() {
+        let _ = fs::remove_dir_all(&dir);
+        let _ = git_within(
+            repo_root,
+            &["update-ref", "-d", &backup_ref],
+            GIT_REF_TIMEOUT,
+        );
+        return Err(format!(
+            "git diff HEAD backup failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        ));
+    }
+    if !diff_out.stdout.is_empty() {
         let patch_path = payload_dir.join("worktree.patch");
         fs::write(&patch_path, &diff_out.stdout)
             .map_err(|e| format!("write git patch backup: {e}"))?;
@@ -1486,6 +1556,21 @@ pub fn extract_action_targets(
 ) -> Vec<PathBuf> {
     let mut targets = Vec::new();
     let parsed: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+    // The harness runs a typed delete itself, on every path kept here.
+    if class == HardClass::Delete && is_typed_delete_tool(tool) {
+        let mapped = super::cua::cua_as_desk(tool, &parsed).map(|(_, args)| args);
+        let text = mapped
+            .as_ref()
+            .unwrap_or(&parsed)
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        for raw in super::hard::typed_delete_targets(text).unwrap_or_default() {
+            push_resolved_target(&mut targets, &raw, workspace);
+        }
+        targets.retain(|t| !whole_tree(t) && !whole_tree(&restorable_path(t, workspace)));
+        return targets;
+    }
     // A command's own paths start at the folder it runs in.
     let run_in = parsed
         .get("working_directory")
@@ -1726,11 +1811,12 @@ pub fn prepare_tool_backup(
     match strategy {
         BackupStrategy::GitRefCheckpoint => {
             let repo = workspace
-                .filter(|w| !w.as_os_str().is_empty() && w.join(".git").exists())
+                .filter(|w| !w.as_os_str().is_empty())
+                .and_then(git_top_level)
                 .ok_or_else(|| {
                     format!("{summary}: git repository workspace required for backup")
                 })?;
-            snapshot_git_ref(config_dir, repo, class, tool, &summary)
+            snapshot_git_ref(config_dir, &repo, class, tool, &summary)
         }
         BackupStrategy::RegistryExport => {
             let key = extract_registry_key(arguments)
@@ -1964,7 +2050,80 @@ pub fn undo_backup(
     action_id: &str,
     _ask: UndoAsk,
 ) -> Result<UndoBackupResult, String> {
-    undo_manifest_inner(config_dir, action_id)
+    let manifest = load_backup(config_dir, action_id)?;
+    let kept = keep_before_git_undo(config_dir, &manifest)?;
+    let mut undone = undo_manifest_inner(config_dir, action_id)?;
+    if let Some(kept) = kept {
+        undone.summary = format!("{} (replaced work saved as {kept})", undone.summary);
+    }
+    Ok(undone)
+}
+
+const BEFORE_UNDO: &str = "Before undo: ";
+
+/// A git undo resets the branch and the working files, so what they hold now
+/// is saved as a backup of its own first. Returns that backup's id.
+fn keep_before_git_undo(
+    config_dir: &Path,
+    manifest: &BackupManifest,
+) -> Result<Option<String>, String> {
+    let Some(git) = &manifest.git_backup else {
+        return Ok(None);
+    };
+    let repo = Path::new(&git.repo_root);
+    let what = manifest.summary.strip_prefix(BEFORE_UNDO);
+    let what = what.unwrap_or(&manifest.summary);
+    let save = |summary: String, moved: Option<(&str, &str)>| -> Result<String, String> {
+        let mut kept = snapshot_git_ref(
+            config_dir,
+            repo,
+            HardClass::MergeWork,
+            "undo_backup",
+            &summary,
+        )?;
+        let dir = backup_dir(config_dir, &kept.action_id)?;
+        if let (Some((branch, tip)), Some(now)) = (moved, kept.git_backup.as_mut()) {
+            let out = git_within(
+                repo,
+                &["update-ref", &now.backup_ref, tip],
+                SNAPSHOT_TIMEOUT,
+            )?;
+            if !out.success {
+                return Err(out.stderr.trim().to_string());
+            }
+            now.head_oid = tip.to_string();
+            now.branch_name = Some(branch.to_string());
+            now.patch_rel = None;
+            kept.total_bytes = 0;
+        }
+        // Its own key, so pruning keeps the newest of each kind.
+        kept.target_key = format!("undo:{}", kept.target_key);
+        write_manifest(&dir, &kept)?;
+        Ok(kept.action_id)
+    };
+    let keep = || -> Result<String, String> {
+        // `checkout -B` also moves the saved branch when another is checked out.
+        if let Some(branch) = git.branch_name.as_deref() {
+            let now = git_within(repo, &["symbolic-ref", "--short", "HEAD"], SNAPSHOT_TIMEOUT)?;
+            let full = format!("refs/heads/{branch}");
+            let tip = git_within(
+                repo,
+                &["rev-parse", "--verify", "--quiet", &full],
+                SNAPSHOT_TIMEOUT,
+            )?;
+            let tip = tip.stdout.trim();
+            if now.stdout.trim() != branch && !tip.is_empty() && tip != git.head_oid {
+                save(
+                    format!("{BEFORE_UNDO}{what} (branch {branch})"),
+                    Some((branch, tip)),
+                )?;
+            }
+        }
+        save(format!("{BEFORE_UNDO}{what}"), None)
+    };
+    keep()
+        .map(Some)
+        .map_err(|e| format!("nothing was undone; could not save the current work first: {e}"))
 }
 
 /// Non-interactive rollback helper used strictly for automatic post-check
@@ -2089,109 +2248,198 @@ fn restore_manifest_files(
         .map(Path::new);
     let mut restored_paths = 0usize;
     let mut removed_created = 0usize;
+    let mut failed: Vec<String> = Vec::new();
 
-    for entry in &manifest.entries {
-        let target = PathBuf::from(&entry.original_path);
-        reject_symlinked_parents(&target, workspace)?;
-        if !entry.existed {
-            match fs::symlink_metadata(&target) {
-                Ok(meta) => {
-                    if is_symlink_or_junction(&target, &meta) {
-                        remove_symlink_path(&target)?;
-                    } else if meta.is_dir() {
-                        fs::remove_dir_all(&target)
-                            .map_err(|e| format!("remove created dir {}: {e}", target.display()))?;
-                    } else {
-                        fs::remove_file(&target).map_err(|e| {
-                            format!("remove created file {}: {e}", target.display())
-                        })?;
-                    }
-                    removed_created += 1;
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(format!("stat created path {}: {e}", target.display()));
-                }
-            }
-            continue;
+    // Files and folders first, so a link finds what it points at.
+    let (links, plain): (Vec<&BackedUpPath>, Vec<&BackedUpPath>) = manifest
+        .entries
+        .iter()
+        .partition(|e| e.existed && e.symlink_target.is_some());
+    for entry in plain.into_iter().chain(links) {
+        let done = restore_entry(
+            entry,
+            &payload_root,
+            workspace,
+            &mut restored_paths,
+            &mut removed_created,
+        );
+        if let Err(err) = done {
+            failed.push(err);
         }
-        if let Some(link_dest) = &entry.symlink_target {
-            match fs::symlink_metadata(&target) {
-                Ok(meta) if is_symlink_or_junction(&target, &meta) => {
-                    remove_symlink_path(&target)?;
-                }
-                Ok(_) => {
-                    return Err(format!(
-                        "refusing to overwrite non-symlink {} with symlink",
-                        target.display()
-                    ));
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("stat {}: {e}", target.display())),
-            }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create parent {}: {e}", parent.display()))?;
-            }
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(link_dest, &target)
-                .map_err(|e| format!("restore symlink {} -> {link_dest}: {e}", target.display()))?;
-            #[cfg(windows)]
-            {
-                let link_res = if Path::new(link_dest).is_dir() {
-                    std::os::windows::fs::symlink_dir(link_dest, &target)
-                } else {
-                    std::os::windows::fs::symlink_file(link_dest, &target)
-                };
-                link_res.map_err(|e| {
-                    format!("restore symlink {} -> {link_dest}: {e}", target.display())
-                })?;
-            }
-            restored_paths += 1;
-            continue;
+    }
+    match failed.len() {
+        0 => Ok((restored_paths, removed_created)),
+        1 if manifest.entries.len() == 1 => Err(failed.remove(0)),
+        n => {
+            let more = if n > 5 {
+                format!("; and {} more", n - 5)
+            } else {
+                String::new()
+            };
+            failed.truncate(5);
+            Err(format!(
+                "restored {} of {} paths; could not restore: {}{more}",
+                manifest.entries.len() - n,
+                manifest.entries.len(),
+                failed.join("; ")
+            ))
         }
-        if entry.is_dir {
-            if let Ok(meta) = fs::symlink_metadata(&target) {
+    }
+}
+
+fn restore_entry(
+    entry: &BackedUpPath,
+    payload_root: &Path,
+    workspace: Option<&Path>,
+    restored_paths: &mut usize,
+    removed_created: &mut usize,
+) -> Result<(), String> {
+    let target = PathBuf::from(&entry.original_path);
+    reject_symlinked_parents(&target, workspace)?;
+    if !entry.existed {
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
                 if is_symlink_or_junction(&target, &meta) {
-                    return Err(format!(
-                        "refusing to restore directory through symlink {}",
-                        target.display()
-                    ));
+                    remove_symlink_path(&target)?;
+                } else if meta.is_dir() {
+                    fs::remove_dir_all(&target)
+                        .map_err(|e| format!("remove created dir {}: {e}", target.display()))?;
+                } else {
+                    fs::remove_file(&target)
+                        .map_err(|e| format!("remove created file {}: {e}", target.display()))?;
                 }
+                *removed_created += 1;
             }
-            fs::create_dir_all(&target)
-                .map_err(|e| format!("restore dir {}: {e}", target.display()))?;
-            restored_paths += 1;
-            continue;
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("stat created path {}: {e}", target.display()));
+            }
         }
-        let src = resolve_payload_path(&payload_root, &entry.snapshot_rel, true)?;
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if is_symlink_or_junction(&target, &meta) {
+        return Ok(());
+    }
+    if let Some(link_dest) = &entry.symlink_target {
+        match fs::symlink_metadata(&target) {
+            // Left in place: Windows may not let the app make it again.
+            Ok(meta)
+                if is_symlink_or_junction(&target, &meta)
+                    && fs::read_link(&target).is_ok_and(|d| d == Path::new(link_dest)) =>
+            {
+                *restored_paths += 1;
+                return Ok(());
+            }
+            Ok(meta) if is_symlink_or_junction(&target, &meta) => {
+                remove_symlink_path(&target)?;
+            }
+            Ok(_) => {
                 return Err(format!(
-                    "refusing to restore file through symlink {}",
+                    "refusing to overwrite non-symlink {} with symlink",
                     target.display()
                 ));
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("stat {}: {e}", target.display())),
         }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create parent {}: {e}", parent.display()))?;
         }
-        fs::copy(&src, &target)
-            .map_err(|e| format!("restore {} -> {}: {e}", src.display(), target.display()))?;
-        if let Some(expected_hash) = &entry.sha256 {
-            let (actual_hash, _) = sha256_file(&target)
-                .map_err(|e| format!("verify restored {}: {e}", target.display()))?;
-            if &actual_hash != expected_hash {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(link_dest, &target)
+            .map_err(|e| format!("restore symlink {} -> {link_dest}: {e}", target.display()))?;
+        #[cfg(windows)]
+        {
+            let link_res = if target
+                .parent()
+                .unwrap_or(Path::new(""))
+                .join(link_dest)
+                .is_dir()
+            {
+                std::os::windows::fs::symlink_dir(link_dest, &target)
+            } else {
+                std::os::windows::fs::symlink_file(link_dest, &target)
+            };
+            link_res
+                .map_err(|e| format!("restore symlink {} -> {link_dest}: {e}", target.display()))?;
+        }
+        *restored_paths += 1;
+        return Ok(());
+    }
+    if entry.is_dir {
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if is_symlink_or_junction(&target, &meta) {
                 return Err(format!(
-                    "restored hash mismatch on {} (expected {expected_hash}, got {actual_hash})",
+                    "refusing to restore directory through symlink {}",
                     target.display()
                 ));
             }
         }
-        restored_paths += 1;
+        fs::create_dir_all(&target)
+            .map_err(|e| format!("restore dir {}: {e}", target.display()))?;
+        *restored_paths += 1;
+        return Ok(());
     }
-    Ok((restored_paths, removed_created))
+    let src = resolve_payload_path(payload_root, &entry.snapshot_rel, true)?;
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if is_symlink_or_junction(&target, &meta) {
+            return Err(format!(
+                "refusing to restore file through symlink {}",
+                target.display()
+            ));
+        }
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create parent {}: {e}", parent.display()))?;
+    }
+    replace_file(&src, &target)
+        .map_err(|e| format!("restore {} -> {}: {e}", src.display(), target.display()))?;
+    if let Some(expected_hash) = &entry.sha256 {
+        let (actual_hash, _) = sha256_file(&target)
+            .map_err(|e| format!("verify restored {}: {e}", target.display()))?;
+        if &actual_hash != expected_hash {
+            return Err(format!(
+                "restored hash mismatch on {} (expected {expected_hash}, got {actual_hash})",
+                target.display()
+            ));
+        }
+    }
+    *restored_paths += 1;
+    Ok(())
+}
+
+/// Copies `src` over `target`. A read-only `target` is replaced by a copy
+/// written beside it and renamed over it.
+fn replace_file(src: &Path, target: &Path) -> io::Result<()> {
+    let locked = fs::symlink_metadata(target)
+        .ok()
+        .filter(|m| m.is_file() && m.permissions().readonly());
+    let (Some(locked), Some(parent)) = (locked, target.parent()) else {
+        return fs::copy(src, target).map(|_| ());
+    };
+    let beside = parent.join(format!(".nyx-restore-{}", new_action_id()));
+    let done = fs::copy(src, &beside).and_then(|_| {
+        // Windows refuses to rename over a read-only file.
+        if cfg!(windows) {
+            let mut perms = locked.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(target, perms)?;
+        }
+        fs::rename(&beside, target)
+    });
+    if done.is_err() {
+        if cfg!(windows) {
+            let _ = fs::set_permissions(target, locked.permissions());
+            if let Ok(meta) = fs::metadata(&beside) {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&beside, perms);
+            }
+        }
+        let _ = fs::remove_file(&beside);
+    }
+    done
 }
 
 fn restore_manifest_git(

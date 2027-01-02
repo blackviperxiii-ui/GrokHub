@@ -265,6 +265,13 @@ pub fn may_start(now_ms: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Close the crash-loop breaker: the user asked for another try.
+pub fn reset_breaker() {
+    if let Ok(mut g) = gov().lock() {
+        g.breaker = CrashBreaker::default();
+    }
+}
+
 /// A start failed or a running sidecar was found dead.
 pub fn start_failed(now_ms: u64) {
     if let Ok(mut g) = gov().lock() {

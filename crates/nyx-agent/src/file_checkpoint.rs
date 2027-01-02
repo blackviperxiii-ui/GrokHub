@@ -1104,16 +1104,14 @@ fn check_no_symlinks_abs(
                     .as_deref()
                     .and_then(|c| path.strip_prefix(c).ok().map(|rel| (c, rel)))
             });
-        let Some((base, rel)) = matched else {
-            return Err(format!(
-                "refusing to restore path outside snapshot root: {}",
-                path.display()
-            ));
-        };
-        if rel.as_os_str().is_empty() {
-            return Err(format!("invalid restore path: {}", path.display()));
+        // A file written outside the snapshot's folder in the same step is
+        // checked like one in a step with no snapshot.
+        if let Some((base, rel)) = matched {
+            if rel.as_os_str().is_empty() {
+                return Err(format!("invalid restore path: {}", path.display()));
+            }
+            return check_no_symlinks_under(base, rel, check_leaf);
         }
-        return check_no_symlinks_under(base, rel, check_leaf);
     }
 
     let limit = if check_leaf {
@@ -3271,20 +3269,23 @@ mod tests {
         assert!(fs::symlink_metadata(&created_link).is_err());
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
 
-        // 5. entry.path outside manifest.snapshot.root is refused
+        // 5. An entry outside manifest.snapshot.root is checked like one in a
+        // step with no snapshot: a symlinked parent is refused.
         fs::write(ws.join("seed.txt"), b"s").unwrap();
         let s5 = begin_step("conv-step-outside-root").unwrap();
         assert_eq!(before_shell(&ws, "rm -f seed.txt"), 1);
         let dir5 = step_dir("conv-step-outside-root", s5);
         let mut m5 = load_manifest(&dir5).unwrap();
+        let away = base.join("away");
+        std::os::unix::fs::symlink(&outside, &away).unwrap();
         m5.files.push(FileEntry {
-            path: path_key(&victim),
+            path: path_key(&away.join(victim.file_name().unwrap())),
             kind: EntryKind::Created,
             blob: None,
         });
         save_manifest(&dir5, &m5).unwrap();
         let err = restore_step("conv-step-outside-root", s5).unwrap_err();
-        assert!(err.contains("outside snapshot root"), "{err}");
+        assert!(err.contains("through symlink"), "{err}");
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
 
         let _ = fs::remove_dir_all(&base);
