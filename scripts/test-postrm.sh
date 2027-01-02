@@ -12,6 +12,9 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 POSTRM="$root/src-tauri/linux/postrm.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+# Keep the wipe away from this machine's own app and keychain.
+export NYX_APP_BIN="" XDG_RUNTIME_DIR="$TMP/no-run"
+unset DBUS_SESSION_BUS_ADDRESS NYX_KEEP_MODELS NYX_KEEP_PROJECTS
 
 pass=0
 failed=0
@@ -109,7 +112,7 @@ MODE_SU="$TMP/su-wipe.mode"
 seed_home "$HOME_SU"
 make_common_stubs "$BIN_SU" "$HOME_SU"
 
-for tool in mktemp cat chmod rm cut bash env stat seq sed tr dirname; do
+for tool in mktemp cat chmod rm rmdir cut bash env stat seq sed tr dirname; do
   if tool_path="$(command -v "$tool" 2>/dev/null)"; then
     ln -sf "$tool_path" "$BIN_SU/$tool"
   fi
