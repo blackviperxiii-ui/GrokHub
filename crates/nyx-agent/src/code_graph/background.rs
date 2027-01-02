@@ -10,6 +10,7 @@ use rusqlite::Connection;
 
 use super::query::{self, ExploreMode, ExploreRequest};
 use super::schema;
+use super::search;
 use super::sync::{self, Candidate, Control, Progress, SyncStats};
 
 /// How long a query waits, in all, before it answers from part of the index.
@@ -425,6 +426,10 @@ fn scan<'a>(
             .collect();
         return scan;
     }
+    if req.mode == ExploreMode::Search {
+        scan_concepts(&mut scan, &files, &req.query, until, stop);
+        return scan;
+    }
     let name = needle(&req.query);
     if name.is_empty() {
         return scan;
@@ -475,6 +480,62 @@ fn scan_all<'a>(
         scan.scanned += chunk.len();
         scan.found.extend(hits.into_iter().flatten());
     }
+}
+
+/// Files that hold the most, and the rarest, of a concept query's words.
+fn scan_concepts<'a>(
+    scan: &mut Scan<'a>,
+    files: &[&'a Candidate],
+    query: &str,
+    until: Instant,
+    stop: &dyn Fn() -> bool,
+) {
+    let words = search::scan_words(query);
+    if words.is_empty() {
+        return;
+    }
+    let mut seen: Vec<(&'a Candidate, Vec<bool>)> = Vec::new();
+    for chunk in files.chunks(64) {
+        if Instant::now() >= until || stop() {
+            break;
+        }
+        let hits = sync::in_parallel(chunk, |file| {
+            let bytes = std::fs::read(&file.1).ok()?;
+            let mut hay = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+            hay.push_str(&file.0.to_ascii_lowercase());
+            let has: Vec<bool> = words
+                .iter()
+                .map(|forms| forms.iter().any(|w| hay.contains(w.as_str())))
+                .collect();
+            has.contains(&true).then_some((*file, has))
+        });
+        scan.scanned += chunk.len();
+        seen.extend(hits.into_iter().flatten());
+    }
+    let weight: Vec<f64> = (0..words.len())
+        .map(|i| {
+            let n = seen.iter().filter(|(_, has)| has[i]).count() as f64;
+            ((scan.scanned as f64 + 1.0) / (n + 1.0)).ln() + 0.1
+        })
+        .collect();
+    let score = |has: &[bool]| -> f64 {
+        has.iter()
+            .zip(&weight)
+            .filter(|(h, _)| **h)
+            .map(|(_, w)| w)
+            .sum()
+    };
+    let mut ranked: Vec<(f64, &Candidate)> = seen.iter().map(|(f, has)| (score(has), *f)).collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1 .0.cmp(&b.1 .0)));
+    scan.found = ranked
+        .into_iter()
+        .take(WANTED_MAX)
+        .map(|(_, file)| Found {
+            file,
+            defines: true,
+            lines: Vec::new(),
+        })
+        .collect();
 }
 
 fn has_symbol(conn: &Connection, query: &str, path: Option<&str>) -> bool {
@@ -531,8 +592,13 @@ fn partial(
     let scan = scan(rest, req, Instant::now() + budget.scan, stop);
     let wanted: Vec<&Candidate> = scan.found.iter().take(WANTED_MAX).map(|f| f.file).collect();
 
-    let name = needle(query_text);
-    let asks_edges = !name.is_empty() && req.mode != ExploreMode::Outline;
+    let searching = req.mode == ExploreMode::Search;
+    let name = if searching {
+        query_text.to_string()
+    } else {
+        needle(query_text)
+    };
+    let asks_edges = !name.is_empty() && !searching && req.mode != ExploreMode::Outline;
     job.update(|p| {
         p.wanted.extend(wanted.iter().map(|c| c.0.clone()));
         if asks_edges {
@@ -595,6 +661,34 @@ fn partial(
         .copied()
         .filter(|c| !have.contains(&c.0))
         .collect();
+    if searching {
+        let mut found = match &reader {
+            Some(conn) => search::find(conn, query_text, path)?,
+            None => Vec::new(),
+        };
+        if !missing.is_empty() {
+            let scratch = schema::open_scratch()?;
+            sync::fill_scratch(&scratch, &missing)?;
+            let more = search::find(&scratch, query_text, path)?;
+            // Scores from two indexes differ in scale: compare shares.
+            let scale = |list: &mut Vec<search::Found>| {
+                let top = list.first().map_or(1.0, |f| f.score);
+                for f in list {
+                    f.score = f.score / top * (0.5 + f.covered);
+                }
+            };
+            let mut more = more;
+            scale(&mut found);
+            scale(&mut more);
+            found.extend(more);
+            found = search::merge(found);
+        }
+        let req = ExploreRequest {
+            max_chars: Some(query::budget_chars(total, req.max_chars).saturating_sub(head.len())),
+            ..req.clone()
+        };
+        return Ok(head + &query::render_search(root, &req, &stats, &found));
+    }
     let in_index = reader.as_ref().is_some_and(|conn| {
         if req.mode == ExploreMode::Outline {
             have.iter().any(|rel| under(rel, path))

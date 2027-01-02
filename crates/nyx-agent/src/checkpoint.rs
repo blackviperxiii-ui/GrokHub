@@ -523,6 +523,11 @@ enum Kind {
 /// comment and a here-document's body are data, so a word in them is never
 /// read as a command: `git commit -m "fix test"` runs no test.
 fn shell_steps(cmd: &str) -> Vec<Step> {
+    shell_steps_in(cmd, false)
+}
+
+/// [`shell_steps`]; in a `project` chat, git bookkeeping is no change to check.
+fn shell_steps_in(cmd: &str, project: bool) -> Vec<Step> {
     let code = crate::shell_redirect::code(cmd);
     let lower = code.to_ascii_lowercase();
     let ws = words(&lower);
@@ -545,7 +550,10 @@ fn shell_steps(cmd: &str) -> Vec<Step> {
     let mut kinds: Vec<(usize, Kind, String)> = Vec::new();
     let mut before = Kind::Setup;
     for (at, piped) in commands(&code) {
-        let read = command_kind(&cmd[at.clone()], &code[at.clone()]);
+        let mut read = command_kind(&cmd[at.clone()], &code[at.clone()]);
+        if project && read.kind == Kind::Change && code_done::bookkeeping(&read) {
+            read.kind = Kind::Setup;
+        }
         // `echo hi > out.txt` writes its output, so nobody sees it, and
         // `npm install | tail` shows the install's own lines, not its result.
         let unseen = read.kind == Kind::Look
@@ -971,7 +979,13 @@ impl Fresh {
 
     /// Note one tool call that ran without failing.
     pub fn note(&mut self, name: &str, args: &Value) {
-        for step in classify(name, args) {
+        let steps = match args.get("command").and_then(Value::as_str) {
+            Some(cmd) if self.on_evidence && name == "run_terminal_command" => {
+                shell_steps_in(cmd.trim(), true)
+            }
+            _ => classify(name, args),
+        };
+        for step in steps {
             match step {
                 Step::Change {
                     what,

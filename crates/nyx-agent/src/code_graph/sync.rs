@@ -14,6 +14,7 @@ use super::extract::{self, Lang};
 use super::resolve;
 use super::sampling;
 use super::schema;
+use super::search;
 
 const MAX_FILES: usize = 50_000;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -326,6 +327,7 @@ struct Fresh {
     size: i64,
     hash: String,
     parsed: Option<extract::ExtractedFile>,
+    words: Vec<search::Words>,
 }
 
 enum Read {
@@ -375,13 +377,32 @@ fn read_candidate(
             }
         });
     }
+    let parsed = parse_bytes(&bytes, *lang);
+    let words = match (&parsed, std::str::from_utf8(&bytes)) {
+        (Some(parsed), Ok(src)) => {
+            let spans: Vec<search::Span> = parsed
+                .symbols
+                .iter()
+                .map(|s| search::Span {
+                    name: &s.name,
+                    qualified: &s.qualified,
+                    kind: &s.kind,
+                    start_line: s.start_line,
+                    end_line: s.end_line,
+                })
+                .collect();
+            search::words_for(src, *lang, &spans)
+        }
+        _ => Vec::new(),
+    };
     Ok(Read::Fresh(Box::new(Fresh {
         rel: rel.clone(),
         lang: *lang,
         mtime,
         size,
         hash,
-        parsed: parse_bytes(&bytes, *lang),
+        parsed,
+        words,
     })))
 }
 
@@ -444,6 +465,9 @@ fn sync_files(
     dirty: &HashSet<String>,
     control: &Control,
 ) -> Result<Option<SyncStats>, String> {
+    if !backfill_search(conn, workspace, control)? {
+        return Ok(None);
+    }
     let stored = load_stored(conn)?;
     let now = now_ms();
     let last_hash = meta(conn, "last_full_hash_ms")?.and_then(|v| v.parse::<i64>().ok());
@@ -593,6 +617,7 @@ fn sync_files(
                             fresh.size,
                             &fresh.hash,
                             &parsed,
+                            &fresh.words,
                         )?;
                         changes.files.insert(file_id);
                         changes
@@ -679,6 +704,71 @@ fn sync_files(
     set_meta(&tx, "last_sync_ms", &now.to_string())?;
     tx.commit().map_err(err)?;
     Ok(Some(stats))
+}
+
+/// Fill the concept search columns of files an older cache holds, in
+/// committed batches. `false` when cancelled.
+fn backfill_search(conn: &Connection, root: &Path, control: &Control) -> Result<bool, String> {
+    let files: Vec<(i64, String)> = conn
+        .prepare("SELECT f.id, f.path FROM search_backfill b JOIN files f ON f.id = b.file_id")
+        .and_then(|mut s| {
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()
+        })
+        .map_err(err)?;
+    type Row = (i64, String, String, String, i64, i64);
+    for chunk in files.chunks(BATCH * 2) {
+        if control.cancelled() {
+            return Ok(false);
+        }
+        let mut work: Vec<(&str, Vec<Row>)> = Vec::new();
+        for (id, rel) in chunk {
+            let rows = conn
+                .prepare_cached(
+                    "SELECT id, name, qualified, kind, start_line, end_line FROM symbols WHERE file_id = ?1",
+                )
+                .and_then(|mut s| {
+                    s.query_map([id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                    })?
+                    .collect::<Result<Vec<Row>, _>>()
+                })
+                .map_err(err)?;
+            work.push((rel, rows));
+        }
+        let filled = in_parallel(&work, |(rel, rows)| {
+            let path = root.join(rel);
+            let lang = Lang::from_path(&path)?;
+            let src = std::fs::read_to_string(&path).ok()?;
+            let spans: Vec<search::Span> = rows
+                .iter()
+                .map(|r| search::Span {
+                    name: &r.1,
+                    qualified: &r.2,
+                    kind: &r.3,
+                    start_line: r.4 as usize,
+                    end_line: r.5 as usize,
+                })
+                .collect();
+            Some((search::words_for(&src, lang, &spans), search::place(rel)))
+        });
+        let tx = conn.unchecked_transaction().map_err(err)?;
+        for (((_, rows), filled), (id, _)) in work.iter().zip(filled).zip(chunk) {
+            if let Some((words, place)) = filled {
+                for (row, w) in rows.iter().zip(words) {
+                    tx.prepare_cached(
+                        "UPDATE symbols SET terms = ?1, doc = ?2, body = ?3, place = ?4 WHERE id = ?5",
+                    )
+                    .and_then(|mut s| s.execute(params![w.terms, w.doc, w.body, place, row.0]))
+                    .map_err(err)?;
+                }
+            }
+            tx.execute("DELETE FROM search_backfill WHERE file_id = ?1", [id])
+                .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+    }
+    Ok(true)
 }
 
 /// The files a sync still has to read, those a query wants first.
@@ -865,6 +955,7 @@ fn insert_file(
     size: i64,
     hash: &str,
     parsed: &extract::ExtractedFile,
+    words: &[search::Words],
 ) -> Result<i64, String> {
     conn.prepare_cached(
         "INSERT INTO files(path, lang, mtime_ns, size, hash) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -873,14 +964,15 @@ fn insert_file(
     .map_err(err)?;
     let file_id = conn.last_insert_rowid();
     let path_toks = schema::path_tokens(rel);
+    let place = search::place(rel);
     let mut ids: Vec<i64> = Vec::with_capacity(parsed.symbols.len());
     let mut symbol = conn
         .prepare_cached(
-            "INSERT INTO symbols(file_id, name, qualified, kind, signature, start_line, end_line, parent_id, exported, path_tokens)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO symbols(file_id, name, qualified, kind, signature, start_line, end_line, parent_id, exported, path_tokens, terms, doc, body, place)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )
         .map_err(err)?;
-    for sym in &parsed.symbols {
+    for (sym, w) in parsed.symbols.iter().zip(words) {
         symbol
             .execute(params![
                 file_id,
@@ -892,7 +984,11 @@ fn insert_file(
                 sym.end_line as i64,
                 sym.parent.and_then(|p| ids.get(p).copied()),
                 i64::from(sym.exported),
-                path_toks
+                path_toks,
+                w.terms,
+                w.doc,
+                w.body,
+                place
             ])
             .map_err(err)?;
         ids.push(conn.last_insert_rowid());
@@ -948,6 +1044,7 @@ pub fn fill_scratch(conn: &Connection, files: &[&Candidate]) -> Result<(), Strin
                 fresh.size,
                 &fresh.hash,
                 &parsed,
+                &fresh.words,
             )?;
         }
     }
