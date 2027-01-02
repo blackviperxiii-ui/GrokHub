@@ -1,5 +1,6 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import type { PlanMeta, PlanStateWire, TodoWire } from "../../api";
+import { SteerDraftsContext, useChatSteerDrafts } from "./steerDrafts";
 
 export interface ChatPlanContextValue {
   conversationId: string;
@@ -25,8 +26,27 @@ export interface ChatPlanContextValue {
   onOpenObjectives?: () => void;
 }
 
-export const ChatPlanContext = createContext<ChatPlanContextValue | null>(null);
+const PlanContext = createContext<ChatPlanContextValue | null>(null);
+
+/** Holds Steer drafts above the plan views, because Chat swaps the live plan
+ * for a separate summary when a run ends. */
+function ChatPlanProvider({
+  value,
+  children,
+}: {
+  value: ChatPlanContextValue | null;
+  children?: ReactNode;
+}) {
+  const drafts = useChatSteerDrafts(value?.conversationId);
+  return (
+    <PlanContext.Provider value={value}>
+      <SteerDraftsContext.Provider value={drafts}>{children}</SteerDraftsContext.Provider>
+    </PlanContext.Provider>
+  );
+}
+
+export const ChatPlanContext = { Provider: ChatPlanProvider };
 
 export function useChatPlan(): ChatPlanContextValue | null {
-  return useContext(ChatPlanContext);
+  return useContext(PlanContext);
 }
